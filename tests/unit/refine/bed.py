@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 import h5py
@@ -22,7 +23,7 @@ from anri.simulate.stages import simulate_sparse
 from tests.gonio import nscope_pars
 
 
-def _map_inputs(seed, n, fluence, omega_range, ostep):
+def _map_inputs(seed, n, fluence, omega_range, ostep, *, rings=5, dty_step=1.0):
     """Build the truth, the independently indexed start, and the inputs for simulate_sparse."""
     step = 1.0  # micrometres
     radius = (n - 1) * step / 2
@@ -54,11 +55,23 @@ def _map_inputs(seed, n, fluence, omega_range, ostep):
     strain = (right_t.swapaxes(1, 2) * (1 / stretch - 1)[:, None, :]) @ right_t
 
     wl = HC / 54.0
-    hkls = structure.reflections(lattice, 225, wl, np.sqrt(12) / lattice[0])["hkl"]
+    if not isinstance(rings, (int, np.integer)) or not 1 <= rings <= 20:
+        raise ValueError("supply 1 to 20 fcc rings")
+    if not np.isfinite(dty_step) or dty_step <= 0:
+        raise ValueError("dty_step must be finite and positive")
+    # Squared indices through 64 cover the first twenty distinct fcc powder lines.
+    table = structure.reflections(lattice, 225, wl, np.sqrt(12 if rings <= 5 else 64) / lattice[0])
+    shell, _ = structure.rings(table["ds"])
+    keep = shell < rings
+    hkls = table["hkl"][keep]
     f2 = structure.structure_factors(crystal, hkls, wl)
-    f2 *= fluence / f2.max()
+    f2 *= fluence * dty_step / f2[shell[keep] < 5].max()
     # At 54 keV and 150 mm the 222 ring has radius 451 pixels.
     size = 1024
+    if rings > 5:
+        # Grow the active area in whole pixels, retaining the first rings' subpixel centres.
+        radius_px = 150e3 / 75 * np.tan(np.deg2rad(table["tth"][keep].max()))
+        size = max(size, 256 * int(np.ceil((radius_px * 1.02 + 8) / 128)))
     pars = {
         "y_center": size / 2,
         "z_center": size / 2,
@@ -88,7 +101,7 @@ def _map_inputs(seed, n, fluence, omega_range, ostep):
         pol_factor=0.9,
     )
     edge = (np.ceil(radius / step) + 2) * step
-    omega, dty = motor_grid(omega_range, ostep, (-edge, edge), step)
+    omega, dty = motor_grid(omega_range, ostep, (-edge, edge), dty_step)
     entries = {"pos": pos, "ubi": ubi, "density": np.ones(len(pos)), "sig_rot": ph["sig_rot"][inside]}
     return {
         "entries": entries,
@@ -105,26 +118,26 @@ def _map_inputs(seed, n, fluence, omega_range, ostep):
         "det_shape": (size, size),
         "omega": omega,
         "dty": dty,
-        "ybinedges": np.r_[dty[:, 0] - step / 2, edge + step / 2],
+        "ybinedges": np.r_[dty[:, 0] - dty_step / 2, dty[-1, 0] + dty_step / 2],
     }
 
 
-@jax.jit
-def _widest_omega(ubi, pos, hkls, sig, geom):
-    """Largest diffracting omega sd over distinct cells, reflections and both branches."""
+@partial(jax.jit, static_argnames="detector")
+def _widest_omega(ubi, pos, hkls, sig, geom, *, detector=False):
+    """Largest diffracting omega sd, optionally with the slow and fast pixel sds."""
 
     def variance(u, p, h, spread, sign):
         _, shape, valid = _peak_shape(u, p, h, sign, spread, {"dty_mid": geom["y0"]}, geom)
-        return jnp.where(valid, shape[2], 0.0)
+        return jnp.where(valid, jnp.stack(shape[:3]) if detector else shape[2], 0.0)
 
     branches = jax.vmap(variance, (None, None, None, None, 0))
     reflections = jax.vmap(branches, (None, None, 0, None, None))
 
     def widest_in_cell(cell):
         u, p, spread = cell
-        return jnp.max(reflections(u, p, hkls, spread, jnp.array([1.0, -1.0])))
+        return jnp.max(reflections(u, p, hkls, spread, jnp.array([1.0, -1.0])), axis=(0, 1))
 
-    return jnp.sqrt(jnp.max(jax.lax.map(widest_in_cell, (ubi, pos, sig))))
+    return jnp.sqrt(jnp.max(jax.lax.map(widest_in_cell, (ubi, pos, sig)), axis=0))
 
 
 def _finish_row(scans, i, parts, omega, dty, shape, cut, pixels_in_spot):
@@ -149,8 +162,19 @@ def _finish_row(scans, i, parts, omega, dty, shape, cut, pixels_in_spot):
 def _render_window(bed, ostep):
     ent = bed["entries"]
     _, first = np.unique(np.column_stack((bed["grain"], bed["cell"])), axis=0, return_index=True)
-    sd = _widest_omega(ent["ubi"][first], ent["pos"][first], bed["hkls"], ent["sig_rot"][first], bed["geom"])
-    return (2 * int(np.ceil(3 * float(sd) / ostep)) + 1, 5, 5)
+    wide = np.any(np.sum(bed["hkls"] ** 2, axis=1) > 12)
+    sd = _widest_omega(
+        ent["ubi"][first], ent["pos"][first], bed["hkls"], ent["sig_rot"][first], bed["geom"], detector=bool(wide)
+    )
+    if wide:
+        slow, fast, omega = np.asarray(sd)
+        # A half-width of ceil(3.2 sigma) covers the displaced subpixel centre.
+        return (
+            2 * int(np.ceil(3 * omega / ostep)) + 1,
+            max(5, 2 * int(np.ceil(3.2 * slow)) + 1),
+            max(5, 2 * int(np.ceil(3.2 * fast)) + 1),
+        )
+    return 2 * int(np.ceil(3 * float(sd) / ostep)) + 1, 5, 5
 
 
 def expected_cells(bed):
@@ -178,6 +202,8 @@ def small_map(
     omega_range=(-180.0, 180.0),
     ostep=0.05,
     window=None,
+    rings=5,
+    dty_step=1.0,
 ):
     """Write one ImageD11 sparse count file and return its motor grids, geometry, truth and indexed start.
 
@@ -191,9 +217,12 @@ def small_map(
     integrates the parts of all peaks that enter its exposures. The sweeps join in file order.
     Per-row peak diagnostics count a source in both sweeps when it reaches their common edge.
     The simulator draws and thresholds every count. ImageD11's group rule uses sparse pixels.
+    ``rings`` selects the lowest fcc powder lines in d*. Extra rings enlarge the detector
+    at the same distance and pixel pitch. ``dty_step`` is in µm and scales the per-row
+    exposure, keeping the fluence per unit translation distance fixed.
     """
     with float64():
-        bed = _map_inputs(seed, n, fluence, omega_range, ostep)
+        bed = _map_inputs(seed, n, fluence, omega_range, ostep, rings=rings, dty_step=dty_step)
         if window is None:
             window = _render_window(bed, ostep)
         omega, dty = bed["omega"], bed["dty"]
