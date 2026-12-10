@@ -1,7 +1,5 @@
 """Linear closure and complete-count validation of the fixed-window map solve."""
 
-from time import perf_counter
-
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -83,6 +81,21 @@ def test_whiteners():
     assert np.isfinite(empty).all()
 
 
+def test_outer_step_volume_units():
+    # Changing a population's integrated-moment units also rescales its uncertainty.
+    # Neither the renderer's mean step nor its standardised step should change.
+    with float64():
+        x = jnp.zeros((2, 16)).at[:, 0].set(1).at[0, 1].set(0.01).at[1, 5].set(-0.02)
+        factor = jnp.array([3.0, 0.25])
+        cov = jnp.broadcast_to(jnp.eye(16), (2, 16, 16)).at[1, 0, 5].set(0.4).at[1, 5, 0].set(0.4)
+        old = jnp.broadcast_to(jnp.eye(3), (2, 3, 3))
+        mean, invalid, absolute, sd = solve._update_mean(x, old, cov)
+        rescaled = solve._update_mean(x * factor[:, None], old, cov * factor[:, None, None]**2)
+    np.testing.assert_array_equal(mean, rescaled[0])
+    np.testing.assert_array_equal(invalid, rescaled[1])
+    np.testing.assert_allclose((absolute, sd), rescaled[2:], rtol=8 * np.finfo(float).eps, atol=0)
+
+
 def test_frozen_map_closure():
     with float64():
         bed = _map_inputs(0, 7, 400, (-180, 180), 0.25)
@@ -131,71 +144,31 @@ def _errors(rotation, strain, reference_rotation, reference_strain):
     return angle, difference[:, (0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1)]
 
 
-def _summary(errors, selection):
-    r, e = (a[selection] for a in errors)
-    return np.sqrt(np.mean(r**2)), np.max(r), np.sqrt(np.mean(e**2)), np.max(abs(e))
+@pytest.fixture(scope="module")
+def complete_bed(tmp_path_factory):
+    path = tmp_path_factory.mktemp("solve") / "bed.h5"
+    return small_map(path, n=7, omega_range=(-90, 90), cut=0, pixels_in_spot=1)
 
 
-def _diagnose(bed, fit, errors):
-    worst = np.argmax(np.max(abs(errors[1]), axis=1))
-    print("Largest strain error: voxel", worst, "position", bed["pos"][worst], "grain", bed["grain"][worst])
-    eig = np.asarray(fit["normal_eigenvalues"])[worst]
-    direction = np.asarray(fit["weakest_direction"])[worst]
-    print("Local min/max eigenvalue ratio", eig[0] / eig[-1], "weakest V, D, E norms",
-          [np.linalg.norm(v) for v in (direction[:1], direction[1:10], direction[10:])])
-    source = catalogue.sources(bed["reference_ubi"], bed["hkls"])
-    src = fit["src"]
-    reflection = source["refl"][src]
-    group = bed["grain"][source["pop"][src]] == bed["grain"][worst]
-    energy = np.sum(np.asarray(fit["residual"]) ** 2, axis=1)
-    counts = np.bincount(reflection[group], minlength=len(bed["hkls"]))
-    total = np.bincount(reflection[group], weights=energy[group], minlength=len(counts))
-    order = np.argsort(total / np.maximum(counts, 1))[-3:][::-1]
-    print("Largest mean whitened squared residual by hkl in that grain",
-          [(bed["hkls"][i].tolist(), round(total[i] / max(counts[i], 1), 3)) for i in order])
-
-
-def test_complete_counts(tmp_path):
-    started = perf_counter()
-    bed = small_map(tmp_path / "bed.h5", n=7, omega_range=(-90, 90), cut=0, pixels_in_spot=1)
-    print(f"Bed simulation {perf_counter() - started:.2f} s, {bed['photons']} photons", flush=True)
-    grain = bed["grain"]
+@pytest.mark.parametrize("width,tolerance", [(0.025, None), (0.050, None), (0.025, 1e-7)])
+def test_complete_counts(complete_bed, width, tolerance):
+    bed = complete_bed
     start = {**bed["entries"], "ubi": bed["reference_ubi"]}
     truth = bed["true_rotation"], bed["true_strain"]
     initial = _errors(np.broadcast_to(np.eye(3), truth[0].shape), np.zeros_like(truth[1]), *truth)
-    groups = [(str(i), grain == i) for i in np.unique(grain)] + [("all", np.ones(len(grain), bool))]
-    fits, errors = [], []
-    for width in (0.025, 0.050):
-        kernels = (solve.block._nodes, solve._render_lit, refmap._accumulate, solve._preconditioner,
-                   solve._rhs, solve._solve_frozen, solve._update_mean)
-        before = np.array([fn._cache_size() for fn in kernels])
-        compile_counts = []
-
-        def log(message, kernels=kernels, before=before, compile_counts=compile_counts):
-            print(message, flush=True)
-            if "delayed energy" in message:
-                compile_counts.append(np.array([fn._cache_size() for fn in kernels]) - before)
-
-        chunks = stream_sparse(bed["path"], bed["ybinedges"], "rot_center", "dty", 4096, dtype=np.float64)
-        fit = solve.refine_map(None, None, start, bed, bed["geom"], chunks=chunks, rel_width=width, reach=6,
-                               tolerance=1e-7, epsilon=0.1, etacut=0, log=log)
-        print("New outer JIT shapes (nodes, render, block normals, inverse, rhs, solve, update)", compile_counts[-1])
-        assert np.all(compile_counts[-1] <= 1)
-        err = _errors(fit["polar_rotation"], fit["effective_strain"], *truth)
-        fits.append(fit)
-        errors.append(err)
-        print(f"Width {width}, {fit['status']}; {np.count_nonzero(fit['flagged'])} flagged")
-        print("grain | start rotation rms/max (deg), strain rms/max (µε) | fit rotation rms/max, strain rms/max")
-        for label, selection in groups:
-            print(label, *(f"{v:.6g}" for v in (*_summary(initial, selection), *_summary(err, selection))))
-        print("Median rotation error, start/fit (deg)", np.median(initial[0]), np.median(err[0]), flush=True)
-        _diagnose(bed, fit, err)
-    delta = _errors(fits[1]["polar_rotation"], fits[1]["effective_strain"], fits[0]["polar_rotation"],
-                    np.asarray(fits[0]["effective_strain"]))
-    print("Width difference: grain, rotation rms/max (deg), strain rms/max (µε)")
-    for label, selection in groups:
-        print(label, *(f"{v:.6g}" for v in _summary(delta, selection)))
-    for fit, err in zip(fits, errors):
-        assert fit["converged"], fit["status"]
-        assert np.median(err[0]) <= np.median(initial[0]) / 3
-        assert np.mean(err[1] ** 2) < np.mean(initial[1] ** 2)
+    kernels = (solve.block._nodes, solve._render_lit, refmap._accumulate, solve._preconditioner,
+               solve._rhs, solve._solve_frozen, solve._update_mean)
+    before = np.array([fn._cache_size() for fn in kernels])
+    chunks = stream_sparse(bed["path"], bed["ybinedges"], "rot_center", "dty", 4096, dtype=np.float64)
+    fit = solve.refine_map(None, None, start, bed, bed["geom"], chunks=chunks, rel_width=width, reach=6,
+                           tolerance=tolerance, epsilon=0.1, etacut=0)
+    print(f"width {width}, cap {tolerance}, outer steps {len(fit['changes'])}, final change "
+          f"{fit['changes'][-1]:.5g} ({fit['changes_sd'][-1]:.5g} sd)")
+    assert np.all(np.array([fn._cache_size() for fn in kernels]) - before <= 1)
+    assert fit["converged"], fit["status"]
+    assert fit["changes_sd"][-1] <= 0.1
+    if tolerance is not None:
+        assert fit["changes"][-1] <= tolerance
+    err = _errors(fit["polar_rotation"], fit["effective_strain"], *truth)
+    assert np.median(err[0]) <= np.median(initial[0]) / 3
+    assert np.mean(err[1] ** 2) < np.mean(initial[1] ** 2)

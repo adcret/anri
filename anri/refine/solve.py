@@ -215,12 +215,21 @@ def _render_lit(plan: tuple, source: dict, entries: dict, hkls: jax.Array, f2: j
 
 
 @jax.jit
-def _update_mean(x: jax.Array, previous: jax.Array) -> tuple:
+def _update_mean(x: jax.Array, previous: jax.Array, inverse: jax.Array) -> tuple:
     volume = x[:, 0]
-    mean = jnp.eye(3) + x[:, 1:10].reshape(-1, 3, 3) / jnp.where(volume > 0, volume, 1)[:, None, None]
+    scale = jnp.where(volume > 0, volume, 1)[:, None]
+    d = x[:, 1:10] / scale
+    mean = jnp.eye(3) + d.reshape(-1, 3, 3)
     valid = (volume > 0) & jnp.isfinite(mean).all(axis=(1, 2)) & (jnp.linalg.det(mean) > 0)
     updated = jnp.where(valid[:, None, None], mean, previous)
-    return updated, ~valid, jnp.max(jnp.abs(updated - previous))
+    # Differential of D/V: (dD - (D/V) dV)/V. Include the volume cross covariance.
+    variance = (
+        jnp.diagonal(inverse, axis1=1, axis2=2)[:, 1:10] - 2 * d * inverse[:, 0, 1:10] + d**2 * inverse[:, :1, 0]
+    ) / scale**2
+    change = jnp.abs(updated - previous).reshape(-1, 9)
+    sd = jnp.sqrt(jnp.maximum(variance, 0))
+    ratio = change / jnp.where(change == 0, 1.0, sd)
+    return updated, ~valid, change.max(), ratio.max()
 
 
 _read_physical = jax.jit(jax.vmap(rays._physical))
@@ -228,7 +237,7 @@ _read_physical = jax.jit(jax.vmap(rays._physical))
 
 def refine_map(
     stats: ArrayLike | None, var: ArrayLike | None, start: dict, scan: dict, geom: dict, *,
-    rel_width: float, reach: float, tolerance: float, epsilon: float = 0.1, max_outer: int = 50,
+    rel_width: float, reach: float, tolerance: float | None = None, epsilon: float = 0.1, max_outer: int = 50,
     min_mass: float = 1e-7, etacut: float = 0.2, batch: int = 32, chunk: int = 256,
     block_size: int = 4096, delay: int = 10, max_iter: int = 2000, chunks: Iterable | None = None,
     log: Callable | None = None,
@@ -241,12 +250,16 @@ def refine_map(
     that catalogue's window order. Alternatively pass both as None and supply a one-pass sparse cell
     iterable via chunks, including raw counts for monitor-normalised data as for reading.map_statistics.
 
-    The absolute component tolerance applies to the change in the mean reciprocal deformation. Nonpositive
+    Each change in a component of the mean reciprocal deformation must be within epsilon times its
+    local standard deviation under the weights, estimated from the inverse preconditioner block.
+    A supplied tolerance also caps its absolute change. Nonpositive
     volumes and improper means retain the previous renderer mean. The physical readouts use the local
     block rank, which cannot diagnose dependencies between populations. The residual is W (A x - stats)
     at the last solved linearisation. Timings are wall seconds, including compilation and device work.
     """
-    if not (np.isfinite(epsilon) and epsilon > 0 and np.isfinite(tolerance) and tolerance > 0):
+    if not (np.isfinite(epsilon) and epsilon > 0) or (
+        tolerance is not None and not (np.isfinite(tolerance) and tolerance > 0)
+    ):
         raise ValueError("epsilon and tolerance must be finite and positive")
     if min(max_outer, max_iter, delay, block_size, chunk, batch) < 1 or not np.isfinite(reach) or reach < 0:
         raise ValueError("iteration and batch sizes must be positive and reach finite and nonnegative")
@@ -257,9 +270,6 @@ def refine_map(
         raise ValueError("at least one indexed population is required")
     n = len(refs)
     entries = {**start, "ubi": refs, "density": np.ones(n)}
-    omega, dty = (np.asarray(scan[k], np.float64) for k in ("omega", "dty"))
-    window, shape = (tuple(scan[k]) for k in ("window", "det_shape"))
-    timings: dict = {"outer": []}
 
     def report(message: str) -> None:
         if log is not None:
@@ -267,8 +277,27 @@ def refine_map(
 
     report("Building the fixed catalogue")
     begin = perf_counter()
-    system = catalogue.assemble(refs, entries, scan["hkls"], scan["f2"], omega, dty, geom, shape, window,
+    system = catalogue.assemble(refs, entries, scan["hkls"], scan["f2"], scan["omega"], scan["dty"], geom,
+                                tuple(scan["det_shape"]), tuple(scan["window"]),
                                 min_mass, batch, rel_width, reach + 1, etacut)
+    fit, _ = _fit_catalogue(system, entries, scan, geom, stats, var, chunks, begin=begin, report=report,
+                            reach=reach, epsilon=epsilon, tolerance=tolerance, batch=batch, chunk=chunk,
+                            block_size=block_size, delay=delay, max_iter=max_iter, max_outer=max_outer)
+    return fit
+
+
+def _fit_catalogue(
+    system: dict, entries: dict, scan: dict, geom: dict, stats: ArrayLike | None, var: ArrayLike | None,
+    chunks: Iterable | None, *, begin: float, report: Callable, reach: float, epsilon: float, tolerance: float | None,
+    batch: int, chunk: int, block_size: int, delay: int, max_iter: int, max_outer: int,
+    initial_mean: ArrayLike | None = None,
+) -> tuple:  # fmt: skip
+    """Fit fixed windows. Also return the last linearisation for small-system uncertainty studies."""
+    refs = entries["ubi"]
+    n = len(refs)
+    omega, dty = (np.asarray(scan[k], np.float64) for k in ("omega", "dty"))
+    window, shape = (tuple(scan[k]) for k in ("window", "det_shape"))
+    timings: dict = {"outer": []}
     length = len(system["row"])
     if length == 0:
         raise ValueError("no lit measurement windows in the scan")
@@ -301,35 +330,38 @@ def refine_map(
         report(f"Reading and whitening {timings['reading']:.3f} s")
 
         identity = jnp.broadcast_to(jnp.eye(3), (n, 3, 3))
-        state = identity
+        state = identity if initial_mean is None else jnp.asarray(initial_mean, jnp.float64)
         group, share = jnp.arange(n, dtype=jnp.int32), jnp.ones(n)
         x = jnp.zeros((n, 16)).at[:, 0].set(1)
-        changes, history = [], []
+        changes, changes_sd, history = [], [], []
         status = "outer iteration limit"
         for step in range(1, max_outer + 1):
             report(f"Outer {step} started")
             begin = perf_counter()
             ubi, anchor = block._nodes(state, identity, refs, group, share, n)
+            if step == 1 and initial_mean is not None:
+                x = x.at[:, 1:].set(anchor)
             # assemble already rendered this exact start at unit volume.
-            if step > 1:
+            if step > 1 or initial_mean is not None:
                 mass, mean, cov = _render_lit(plan, sources, {**ent, "ubi": ubi}, h, f, geo, window, shape)
                 operator.update(mass=mass, mean=mean, cov=cov)
             normal = refmap.normal_blocks(anchor, operator, n, metric, chunk)
             inverse, nulls, eigenvalues, weakest = _preconditioner(normal)
             rhs = _rhs(operator, anchor, w, data, repeat, x, chunk)
             x, info = _solve_frozen(operator, anchor, metric, rhs, x, inverse, epsilon, chunk, delay, max_iter)
-            state, invalid, change = _update_mean(x, state)
-            change, info = jax.device_get((change, info))
+            state, invalid, change, change_sd = _update_mean(x, state, inverse)
+            change, change_sd, info = jax.device_get((change, change_sd, info))
             changes.append(float(change))
+            changes_sd.append(float(change_sd))
             history.append({k: v.item() for k, v in info.items()})
             elapsed = perf_counter() - begin
             timings["outer"].append(elapsed)
-            report(f"Outer {step} {elapsed:.3f} s, change {change:.4g}, PCG {info['iterations']}, "
+            report(f"Outer {step} {elapsed:.3f} s, change {change:.4g} ({change_sd:.4g} sd), PCG {info['iterations']}, "
                    f"delayed energy {info['estimate_squared']:.4g}, converged {info['converged']}")
             if not info["converged"]:
                 status = "PCG iteration limit" if info["iterations"] >= max_iter else "PCG breakdown"
                 break
-            if change <= tolerance:
+            if change_sd <= epsilon and (tolerance is None or change <= tolerance):
                 status = "converged"
                 break
 
@@ -341,6 +373,6 @@ def refine_map(
             "flagged": invalid | ~determined, "null_directions": nulls, "discarded_features": feature_nulls,
             "normal_eigenvalues": eigenvalues, "weakest_direction": weakest,
             "row": system["row"], "src": system["src"], "residual": residual,
-            "changes": np.asarray(changes), "pcg": history, "timings": timings,
+            "changes": np.asarray(changes), "changes_sd": np.asarray(changes_sd), "pcg": history, "timings": timings,
             "converged": status == "converged", "status": status,
-        }
+        }, (operator, anchor, metric)

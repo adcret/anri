@@ -13,7 +13,7 @@ from Dans_Diffraction import Crystal
 from anri import phantom
 from anri.crystal import structure
 from anri.crystal.lattice import U_B_to_UBI
-from anri.fwd.render import _peak_shape
+from anri.fwd.render import _peak_shape, make_row, render_row
 from anri.io.imaged11 import geom_from_pars, motor_grid, segment, write_scan
 from anri.io.params import HC
 from anri.maths.rotation import mean_rotation
@@ -146,6 +146,27 @@ def _finish_row(scans, i, parts, omega, dty, shape, cut, pixels_in_spot):
     return written, int(counts.sum(dtype=np.uint64))
 
 
+def _render_window(bed, ostep):
+    ent = bed["entries"]
+    _, first = np.unique(np.column_stack((bed["grain"], bed["cell"])), axis=0, return_index=True)
+    sd = _widest_omega(ent["ubi"][first], ent["pos"][first], bed["hkls"], ent["sig_rot"][first], bed["geom"])
+    return (2 * int(np.ceil(3 * float(sd) / ostep)) + 1, 5, 5)
+
+
+def expected_cells(bed):
+    """Yield merged, unrounded truth light before recording, in the map reader's native chunk format."""
+    for r, (omega, dty) in enumerate(zip(bed["omega"], bed["dty"])):
+        # The bed renders in two sweeps. The split also bounds the memory of the pixel merge.
+        for indices in np.array_split(np.arange(len(omega)), 2 if len(omega) >= 4 else 1):
+            with float64():
+                frame, pixel, lam, _ = render_row(
+                    bed["entries"], bed["hkls"], bed["f2"], bed["geom"], make_row(omega[indices], dty[indices]),
+                    bed["det_shape"], bed["window"], batch=32, min_value=0,
+                )
+            slow, fast = np.divmod(pixel, bed["det_shape"][1])
+            yield slow, fast, omega[indices[frame]], np.full(len(frame), r, np.int32), lam
+
+
 def small_map(
     path,
     seed=0,
@@ -174,10 +195,7 @@ def small_map(
     with float64():
         bed = _map_inputs(seed, n, fluence, omega_range, ostep)
         if window is None:
-            ent = bed["entries"]
-            _, first = np.unique(np.column_stack((bed["grain"], bed["cell"])), axis=0, return_index=True)
-            sd = _widest_omega(ent["ubi"][first], ent["pos"][first], bed["hkls"], ent["sig_rot"][first], bed["geom"])
-            window = (2 * int(np.ceil(3 * float(sd) / ostep)) + 1, 5, 5)
+            window = _render_window(bed, ostep)
         omega, dty = bed["omega"], bed["dty"]
         rows, frames = omega.shape
         parts = 2 if frames >= 4 else 1
