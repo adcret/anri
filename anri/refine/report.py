@@ -1,8 +1,9 @@
-"""Coupled uncertainties of physical readouts and region contrasts on small maps."""
+"""Coupled uncertainties of physical readouts, block means and region contrasts."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -13,7 +14,7 @@ from scipy import linalg, sparse
 
 from anri.maths.rotation import skew
 from anri.maths.utils import float64
-from anri.refine import catalogue, rays
+from anri.refine import catalogue, rays, solve
 from anri.refine import map as refmap
 
 _PAIRS = jax.jit(refmap._pairs)
@@ -187,6 +188,25 @@ def readout_jacobian(x: ArrayLike) -> jax.Array:
         return _jacobians(jnp.asarray(x, jnp.float64))
 
 
+def _known(c: np.ndarray, indices: np.ndarray, null: np.ndarray | None, dimension: int) -> np.ndarray:
+    if null is None or not null.shape[1]:
+        return np.ones(len(c), bool)
+    return np.linalg.norm(c @ null[indices], axis=1) <= dimension * np.finfo(float).eps * np.linalg.norm(c, axis=1)
+
+
+def _mean_contrast(x: np.ndarray, y: np.ndarray, jac: np.ndarray | None, present: np.ndarray) -> tuple:
+    # Leading axes enumerate blocks, the penultimate axis of y their (possibly padded) members.
+    volume = np.where(present, x[..., 0], 0)
+    total = volume.sum(axis=-1, keepdims=True)
+    weight = volume / total
+    mean = np.einsum("...k,...ki->...i", weight, y)
+    if jac is None:
+        return mean, None
+    c = weight[..., None, None] * jac
+    c[..., 0] += (y - mean[..., None, :]) * (present / total)[..., None]
+    return mean, c.swapaxes(-3, -2)
+
+
 def region_means(fit: dict, labels: ArrayLike | Sequence, covariance: dict | ArrayLike) -> dict:
     """Volume-weighted region means and population deviations in the units of :func:`readout_jacobian`.
 
@@ -212,25 +232,17 @@ def region_means(fit: dict, labels: ArrayLike | Sequence, covariance: dict | Arr
     if not (np.isfinite(y).all() and np.isfinite(jac).all()):
         raise ValueError("population readouts must be defined at the supplied moments")
 
-    def determined(c: np.ndarray, indices: np.ndarray) -> np.ndarray:
-        if null is None or not null.shape[1]:
-            return np.ones(9, bool)
-        return np.linalg.norm(c @ null[indices], axis=1) <= x.size * np.finfo(float).eps * np.linalg.norm(c, axis=1)
-
     means, mean_cov, mean_sd = [], [], []
     deviation_sd = np.empty_like(y)
     for group in range(len(groups)):
         ids = np.flatnonzero(membership == group)
-        weight = x[ids, 0] / x[ids, 0].sum()
-        mean = weight @ y[ids]
-        c = weight[:, None, None] * jac[ids]
-        c[:, :, 0] += (y[ids] - mean) / x[ids, 0].sum()
-        contrast = c.transpose(1, 0, 2).reshape(9, -1)
+        mean, c = _mean_contrast(x[ids], y[ids], jac[ids], np.ones(len(ids), bool))
+        contrast = c.reshape(9, -1)
         indices = (16 * ids[:, None] + np.arange(16)).ravel()
         local = cov[np.ix_(indices, indices)]
         projected = contrast @ local
         region_cov = projected @ contrast.T
-        known = determined(contrast, indices)
+        known = _known(contrast, indices, null, x.size)
         means.append(mean)
         mean_cov.append(np.where(known[:, None] & known, region_cov, np.nan))
         mean_sd.append(np.where(known, np.sqrt(np.maximum(0, region_cov.diagonal())), np.inf))
@@ -242,7 +254,9 @@ def region_means(fit: dict, labels: ArrayLike | Sequence, covariance: dict | Arr
             difference = -contrast.copy()
             difference[:, block] += jac[i]
             variance = np.sum(difference * (jac[i] @ local[block] - projected), axis=1)
-            deviation_sd[i] = np.where(determined(difference, indices), np.sqrt(np.maximum(0, variance)), np.inf)
+            deviation_sd[i] = np.where(
+                _known(difference, indices, null, x.size), np.sqrt(np.maximum(0, variance)), np.inf
+            )
     means = np.asarray(means)
     return {
         "labels": groups,
@@ -252,3 +266,400 @@ def region_means(fit: dict, labels: ArrayLike | Sequence, covariance: dict | Arr
         "deviation": y - means[membership],
         "deviation_sd": deviation_sd,
     }
+
+
+def _operator(fn: Callable) -> Callable:
+    # Partial lets operators carry device arrays as dynamic jit arguments.
+    return fn if isinstance(fn, jax.tree_util.Partial) else jax.tree_util.Partial(fn)
+
+
+def _solver_options(null: ArrayLike | None, size: int, rtol: float, max_iter: int) -> jax.Array | None:
+    if not (0 < rtol < 1) or max_iter < 1:
+        raise ValueError("rtol must be between zero and one and max_iter positive")
+    if null is None:
+        return None
+    basis = jnp.asarray(null, jnp.float64)
+    if basis.ndim != 2 or basis.shape[0] != size:
+        raise ValueError("null must contain orthonormal columns in flattened moment coordinates")
+    return basis if basis.shape[1] else None
+
+
+def _inverse_action(
+    rhs: jax.Array, normal: Callable, precondition: Callable, null: jax.Array | None, rtol: float, max_iter: int
+) -> tuple:
+    def project(v: jax.Array) -> jax.Array:
+        return v if null is None else v - (null @ (null.T @ v.ravel())).reshape(v.shape)
+
+    if null is None:
+        product, pre, b = normal, precondition, rhs
+    else:
+        # Complete the projected system by an identity on the known null space.
+        # Roundoff in a Krylov residual can otherwise encounter zero curvature,
+        # especially when the preconditioner mixes range and null coordinates.
+        def product(v: jax.Array) -> jax.Array:
+            return project(normal(project(v))) + (null @ (null.T @ v.ravel())).reshape(v.shape)
+
+        def pre(v: jax.Array) -> jax.Array:
+            return project(precondition(project(v))) + (null @ (null.T @ v.ravel())).reshape(v.shape)
+
+        b = project(rhs)
+        floor = rhs.size * jnp.finfo(rhs.dtype).eps * jnp.linalg.norm(rhs)
+        b = jnp.where(jnp.linalg.norm(b) <= floor, 0, b)
+    # pcg's energy tolerance is absolute. Normalise each right-hand side in the
+    # preconditioned norm, then check the true residual in the original coordinates.
+    norm2 = jnp.vdot(b, pre(b))
+    scale = jnp.sqrt(jnp.where(norm2 > 0, norm2, 1))
+    v, info = solve.pcg(product, b / scale, pre, jnp.zeros_like(b), rtol, 6, max_iter)
+    v = project(v * scale)
+    residual = jnp.linalg.norm(b - normal(v))
+    good = info["converged"] & (residual <= rtol * jnp.linalg.norm(b))
+    return v, good
+
+
+@partial(jax.jit, static_argnames="max_iter")
+def _variances(
+    c: jax.Array, normal: Callable, precondition: Callable, null: jax.Array | None, rtol: float, max_iter: int
+) -> tuple:
+    def one(row: jax.Array) -> tuple:
+        v, good = _inverse_action(row, normal, precondition, null, rtol, max_iter)
+        return jnp.vdot(row, v), good
+
+    return jax.lax.map(one, c)
+
+
+def _check_solve(good: ArrayLike) -> None:
+    if not np.all(np.asarray(good)):
+        raise ArithmeticError("covariance PCG failed its convergence or relative residual test")
+
+
+def contrast_variance(
+    contrasts: ArrayLike, apply_normal: Callable, precondition: Callable, *, null: ArrayLike | None = None,
+    rtol: float = 1e-8, max_iter: int = 2000,
+) -> jax.Array:  # fmt: skip
+    """Return one deterministic inverse-normal quadratic form per contrast.
+
+    Each row of the batch has the shape accepted by the two PCG operators (usually
+    population × 16). One converged solve gives each exact linearised variance up to
+    numerical solve error. Supply a positive-definite normal, or its complete orthonormal
+    null basis. In the latter case the result is the projected Moore-Penrose quadratic
+    form even for a nonestimable row. :func:`block_means` flags such rows in physical units.
+    Both operators must be JAX-traceable. Large operator arrays can be bound as dynamic
+    arguments with ``jax.tree_util.Partial``. An unsuccessful solve raises ArithmeticError.
+    """
+    with float64():
+        rows = jnp.asarray(contrasts, jnp.float64)
+        if rows.ndim < 2:
+            raise ValueError("supply a leading batch of contrasts")
+        basis = _solver_options(null, int(np.prod(rows.shape[1:])), rtol, max_iter)
+        variance, good = _variances(rows, _operator(apply_normal), _operator(precondition), basis, rtol, max_iter)
+        _check_solve(good)
+        return variance
+
+
+@partial(jax.jit, static_argnames=("data_shape", "probes", "max_iter"))
+def _probe(
+    x: jax.Array, normal: Callable, precondition: Callable, adjoint: Callable, data_shape: tuple, key: jax.Array,
+    probes: int, null: jax.Array | None, rtol: float, max_iter: int, groups: tuple | None = None,
+) -> tuple:  # fmt: skip
+    shape = (len(x), 9) if groups is None else (len(groups[1]), 9, 9)
+    if groups is not None:
+        member, volume, mean = groups
+        offset = _readouts(x) - mean[member]
+
+    def accumulate(i: int, state: tuple) -> tuple:
+        total, good = state
+        signs = jax.random.rademacher(jax.random.fold_in(key, i), data_shape, dtype=x.dtype)
+        v, ok = _inverse_action(adjoint(signs), normal, precondition, null, rtol, max_iter)
+        # Jv for every physical readout, without storing P copies of a 9-by-16 Jacobian.
+        _, dy = jax.jvp(_readouts, (x,), (v,))
+        if groups is None:
+            sample = dy**2
+        else:
+            # Populations sharing a voxel/region see the same probe. Keep the
+            # cross terms and the derivative of their fitted volume weights.
+            dm = jax.ops.segment_sum(x[:, :1] * dy + offset * v[:, :1], member, len(volume)) / volume[:, None]
+            sample = dm[:, :, None] * dm[:, None, :]
+        return total + sample, good & ok
+
+    total, good = jax.lax.fori_loop(0, probes, accumulate, (jnp.zeros(shape, x.dtype), jnp.bool_(True)))
+    return total / probes, good
+
+
+def probe_diagonal(
+    fit: dict, apply_normal: Callable, precondition: Callable, whitened_transpose: Callable, data_shape: tuple, *,
+    probes: int = 32, seed: int = 0, null: ArrayLike | None = None, rtol: float = 1e-8, max_iter: int = 2000,
+) -> dict:  # fmt: skip
+    """Estimate all nine marginal physical variances per population with one solve per sign probe.
+
+    With B = WA, supply the adjoint of B acting on ``data_shape`` whitened readings
+    and the normal B.T B. Each independent Rademacher draw z gives dy = J H⁺ B.T z.
+    Its elementwise square averages to diag(J H⁺ J.T). For exact solves the relative
+    standard error of each positive *variance* is at most sqrt(2/probes), by
+    :eq:`rf-probe`. This is a one-standard-error bound, not a simultaneous confidence
+    interval. The result uses the fit's working noise model. As for :func:`contrast_variance`,
+    supply the complete null basis for a singular normal. Nonestimable variances are infinite.
+    """
+    if not isinstance(probes, (int, np.integer)) or probes < 1:
+        raise ValueError("probes must be a positive integer")
+    with float64():
+        x = jnp.asarray(fit["x"], jnp.float64)
+        if x.ndim != 2 or x.shape[1] != 16 or not len(x):
+            raise ValueError("supply a nonempty population by 16 fit")
+        basis = _solver_options(null, x.size, rtol, max_iter)
+        value, good = _probe(
+            x,
+            _operator(apply_normal),
+            _operator(precondition),
+            _operator(whitened_transpose),
+            tuple(data_shape),
+            jax.random.PRNGKey(seed),
+            probes,
+            basis,
+            rtol,
+            max_iter,
+        )
+        _check_solve(good)
+        variance = np.array(value)
+        if not np.isfinite(variance).all():
+            raise ValueError("population readouts must be defined at the supplied moments")
+        if basis is not None:
+            directions = np.asarray(basis)
+            for ids, padded in catalogue._batches(np.arange(len(x)), min(256, len(x))):
+                jac = np.asarray(readout_jacobian(x[padded]))[: len(ids)]
+                for i, c in zip(ids, jac):
+                    known = _known(c, 16 * i + np.arange(16), directions, x.size)
+                    variance[i, ~known] = np.inf
+    return {"variance": variance, "relative_se_bound": np.sqrt(2 / probes), "probes": probes}
+
+
+@partial(jax.jit, static_argnames=("n", "max_iter"))
+def _block_solves(
+    indices: jax.Array, contrasts: jax.Array, n: int, normal: Callable, precondition: Callable,
+    null: jax.Array | None, rtol: float, max_iter: int,
+) -> tuple:  # fmt: skip
+    def one(args: tuple) -> tuple:
+        ids, c = args
+
+        def column(row: jax.Array) -> tuple:
+            rhs = jnp.zeros((n, 16), row.dtype).at[ids].add(row)
+            v, good = _inverse_action(rhs, normal, precondition, null, rtol, max_iter)
+            return jnp.einsum("ikd,kd->i", c, v[ids]), good
+
+        return jax.lax.map(column, c)
+
+    return jax.lax.map(one, (indices, contrasts))
+
+
+def _block_layouts(pos: np.ndarray, labels: np.ndarray, block: int | Sequence[int], voxel_size: ArrayLike) -> Iterator:
+    eps = np.finfo(pos.dtype).eps if pos.dtype.kind == "f" else np.finfo(float).eps
+    pos = np.asarray(pos, np.float64)
+    pitch = np.asarray(voxel_size, float)
+    if (
+        pitch.shape not in ((), (2,))
+        or not np.isfinite(pitch).all()
+        or np.any(pitch <= 0)
+        or not np.isfinite(pos).all()
+    ):
+        raise ValueError("positions must be finite and voxel_size a positive finite scalar or xy pair")
+    origin = pos[:, :2].min(axis=0)
+    grid = (pos[:, :2] - origin) / pitch
+    # A translated physical map may already have rounded both coordinates to
+    # float32. Propagate their precision through the subtraction and division.
+    rounding = eps * (np.abs(pos[:, :2]) + np.abs(origin)) / pitch + 4 * np.finfo(float).eps * (1 + np.abs(grid))
+    distance = np.abs(grid - np.rint(grid))
+    if np.any(distance > rounding) or np.any(1 - distance <= rounding):
+        raise ValueError("positions must identify unique sites on the specified voxel lattice")
+    xy = np.rint(grid).astype(np.int64)
+    z, layer = np.unique(pos[:, 2] if pos.shape[1] == 3 else np.zeros(len(pos)), return_inverse=True)
+    names, region = np.unique(labels, return_inverse=True)
+    scalar = isinstance(block, (int, np.integer))
+    widths = [block] if scalar else list(block)
+    if any(not isinstance(b, (int, np.integer)) or b < 1 or int(b) & (int(b) - 1) for b in widths):
+        raise ValueError("block widths must be positive powers of two")
+    widths = [1 << i for i in range(int(widths[0]).bit_length())] if scalar else sorted({1, *widths})
+
+    for width in widths:
+        keys = np.column_stack((region.ravel(), layer.ravel(), xy // width))
+        tiles, membership, count = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+        yield (
+            width,
+            {
+                "labels": names[tiles[:, 0]],
+                "slice": z[tiles[:, 1]],
+                "tile": tiles[:, 2:],
+                "membership": membership.ravel(),
+                "count": count,
+            },
+        )
+
+
+def _member_batches(membership: np.ndarray, count: np.ndarray) -> Iterator:
+    # Each block gathers only its own populations. Bucket the ragged edge
+    # blocks so the readout and PCG kernels reuse their compiled shapes.
+    order = np.argsort(membership, kind="stable")
+    starts = np.cumsum(count) - count
+    capacity = np.left_shift(1, np.ceil(np.log2(count)).astype(int))
+    for k in np.unique(capacity):
+        groups = np.flatnonzero(capacity == k)
+        batch = min(len(groups), 64, max(1, 1024 // int(k)))
+        offset = np.arange(k)
+        for live, padded in catalogue._batches(groups, batch):
+            present = offset < count[padded, None]
+            ids = order[starts[padded, None] + np.where(present, offset, 0)]
+            yield live, ids, present
+
+
+def block_means(
+    fit: dict, positions: ArrayLike | Sequence, labels: Sequence | ArrayLike, block: int | Sequence[int],
+    covariance_or_solver: dict | ArrayLike | tuple, *, voxel_size: ArrayLike = 1.0,
+    null: ArrayLike | None = None, rtol: float = 1e-8, max_iter: int = 2000,
+    voxel_probes: int = 0, whitened_transpose: Callable | None = None, data_shape: tuple | None = None, seed: int = 0,
+) -> dict:  # fmt: skip
+    """Return region-restricted square block means and their full linearised 9 × 9 covariances.
+
+    An integer requests dyadic widths from 1 through that width. A sequence selects
+    individual dyadic widths. The lattice starts at the map's minimum x and y. Supply
+    planar coordinates in voxel units or give their physical pitch (scalar or xy pair).
+    An optional third coordinate identifies distinct slices. Each occupied (tile, slice,
+    region label) has its own mean, including partial tiles and repeated populations.
+    Labels must distinguish phases and grains. Rotations use the indexed references,
+    in radians, and strain uses xx, yy, zz, yz, xz, xy as in :func:`readout_jacobian`.
+
+    For each width the result contains mean, mean_cov, mean_sd, labels, tile (xy
+    indices), slice (coordinate), count (populations) and membership (block index for
+    every input population). The contrast differentiates both the physical readouts
+    and their fitted volume weights. Give the dense :func:`covariance` result, a known
+    full-rank covariance, or (apply_normal, precondition) for nine exact contrast solves
+    per block. For a singular normal supply its orthonormal null columns. Nonestimable
+    components have infinite sd and NaN covariance entries.
+
+    With a solver, optional ``voxel_probes`` independent sign solves estimate every
+    b = 1 covariance together. Supply the whitened adjoint and its data shape as in
+    :func:`probe_diagonal`. The voxel level records the probe count and relative
+    standard-error bound on its variances. Wider blocks still use exact solves.
+
+    **Filter:** A block mean removes variation finer than the block within its region.
+    The b = 1 voxel values are always reported beside it. All widths report contrasts
+    of the same unfiltered fitted population moments.
+    """
+    x = np.asarray(fit["x"], np.float64)
+    pos, labels = np.asarray(positions), np.asarray(labels)
+    if (
+        x.ndim != 2
+        or x.shape[1] != 16
+        or not len(x)
+        or np.any(x[:, 0] <= 0)
+        or labels.shape != (len(x),)
+        or pos.shape not in ((len(x), 2), (len(x), 3))
+    ):
+        raise ValueError("supply planar positions, one label and positive fitted volume per population")
+
+    solver = (
+        isinstance(covariance_or_solver, tuple) and len(covariance_or_solver) == 2 and callable(covariance_or_solver[0])
+    )
+    dense = None
+    if not isinstance(voxel_probes, (int, np.integer)) or voxel_probes < 0:
+        raise ValueError("voxel_probes must be a nonnegative integer")
+    if voxel_probes and (not solver or whitened_transpose is None or data_shape is None):
+        raise ValueError("voxel probes require a solver pair, whitened_transpose and data_shape")
+    if solver:
+        normal, pre = map(_operator, covariance_or_solver)
+    else:
+        cov = covariance_or_solver
+        if isinstance(cov, dict):
+            null = cov.get("null", null)
+            cov = cov["matrix"]
+        dense = np.asarray(cov, np.float64)
+        if dense.shape != (x.size, x.size):
+            raise ValueError("covariance must have one row and column per integrated moment")
+
+    result = {}
+    with float64():
+        basis = _solver_options(null, x.size, rtol, max_iter)
+        directions = None if basis is None else np.asarray(basis)
+        for width, layout in _block_layouts(pos, labels, block, voxel_size):
+            probing = width == 1 and voxel_probes > 0
+            membership, count = layout["membership"], layout["count"]
+            mean = np.empty((len(count), 9))
+            covs = np.empty((0 if probing else len(count), 9, 9))
+            known = np.ones_like(mean, bool)
+            for live, ids, present in _member_batches(membership, count):
+                local = x[ids]
+                moments = jnp.asarray(local.reshape(-1, 16))
+                y = np.asarray(_readouts(moments)).reshape(*ids.shape, 9)
+                jac = (
+                    None
+                    if probing and directions is None
+                    else np.asarray(_jacobians(moments)).reshape(*ids.shape, 9, 16)
+                )
+                m, c = _mean_contrast(local, y, jac, present)
+                if not np.isfinite(m).all() or (c is not None and not np.isfinite(c).all()):
+                    raise ValueError("population readouts must be defined at the supplied moments")
+                mean[live] = m[: len(live)]
+                if solver and not probing:
+                    values, good = _block_solves(ids, c, len(x), normal, pre, basis, rtol, max_iter)
+                    _check_solve(good)
+                    covs[live] = np.asarray(values)[: len(live)]
+                if dense is not None or directions is not None:
+                    for j, g in enumerate(live):
+                        size = count[g]
+                        ix = (16 * ids[j, :size, None] + np.arange(16)).ravel()
+                        row = c[j, :, :size].reshape(9, -1)
+                        known[g] = _known(row, ix, directions, x.size)
+                        if dense is not None:
+                            covs[g] = (row @ dense[np.ix_(ix, ix)]) @ row.T
+            sampling = {}
+            if probing:
+                assert whitened_transpose is not None and data_shape is not None
+                total = np.bincount(membership, weights=x[:, 0])
+                values, good = _probe(
+                    jnp.asarray(x),
+                    normal,
+                    pre,
+                    _operator(whitened_transpose),
+                    data_shape,
+                    jax.random.PRNGKey(seed),
+                    voxel_probes,
+                    basis,
+                    rtol,
+                    max_iter,
+                    (membership, total, mean),
+                )
+                _check_solve(good)
+                covs = np.asarray(values) if directions is None else np.array(values)
+                sampling = {"probes": voxel_probes, "relative_variance_se_bound": np.sqrt(2 / voxel_probes)}
+            else:
+                for start in range(0, len(covs), 1024):
+                    tile = covs[start : start + 1024]
+                    tile[:] = (tile + tile.swapaxes(1, 2)) * 0.5
+            sd = np.sqrt(np.maximum(0, covs.diagonal(axis1=1, axis2=2)))
+            if not known.all():
+                covs[~known] = np.nan
+                covs.swapaxes(1, 2)[~known] = np.nan
+                sd[~known] = np.inf
+            result[width] = {
+                **sampling,
+                **layout,
+                "mean": mean,
+                "mean_cov": covs,
+                "mean_sd": sd,
+            }
+    return result
+
+
+def resolution_map(blocks: dict, target: float = 1e-4) -> np.ndarray:
+    """Smallest tested width meeting a strict SD target in all six strains, in input population order.
+
+    Each width uses its own region-restricted support and reported SDs. A voxel-level
+    decision made with sign probes inherits their sampling uncertainty. Returns NaN
+    where no tested block qualifies. Coincident populations in distinct regions
+    retain their respective resolutions.
+    """
+    if not np.isfinite(target) or target <= 0 or 1 not in blocks:
+        raise ValueError("supply block_means output including b=1 and a finite positive target")
+    resolution = np.full(len(blocks[1]["membership"]), np.nan)
+    for width, level in sorted(blocks.items()):
+        qualifies = np.all(level["mean_sd"][:, 3:] < target, axis=1)
+        choose = np.isnan(resolution) & qualifies[level["membership"]]
+        resolution[choose] = width
+    return resolution

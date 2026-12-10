@@ -118,3 +118,148 @@ def test_covariance():
     np.testing.assert_allclose(
         r["matrix"], expected, rtol=0, atol=8 * eps * np.linalg.cond(white) * np.linalg.norm(expected)
     )
+
+
+def test_block_means_edges_and_full_covariance():
+    # Two populations share a voxel, a second label splits a tile, and a slice
+    # at the same xy must stay separate. The final voxel is on a partial edge.
+    pos = np.array([[0, 0, 2], [0, 0, 2], [2, 0, 2], [2, 2, 2], [4, 0, 2], [0, 0, 3]])
+    labels = np.array(["a", "a", "a", "b", "a", "a"])
+    v = np.array([3, 1, 2, 1, 5, 1])
+    e = np.array([0.03, -0.02, 0.01, 0.08, -0.05, 0.04])
+    x = np.zeros((len(v), 16))
+    x[:, 0], x[:, 10] = v, v * ((1 + e) ** -2 - 1)
+    # A single common perturbation moves both volume and E_xx in every population.
+    dx = np.zeros_like(x)
+    dx[:, 0], dx[:, 10] = np.arange(6) * 0.01, [0.2, -0.1, -0.06, 0.04, 0.015, 0.1]
+    result = report.block_means({"x": x}, pos, labels, 2, np.outer(dx, dx), voxel_size=2)
+    translated = (pos * 0.1 + [123.0, -37.5, 0.0]).astype(np.float32)
+    metric_units = report.block_means({"x": x}, translated, labels, 2, np.outer(dx, dx), voxel_size=0.2)
+    assert set(result) == {1, 2}
+    for b, expected in [(1, [0, 0, 1, 2, 3, 4]), (2, [0, 0, 0, 1, 2, 3])]:
+        level = result[b]
+        group = level["membership"]
+        np.testing.assert_array_equal(group, metric_units[b]["membership"])
+        np.testing.assert_array_equal(group[:, None] == group, np.equal.outer(expected, expected))
+        for i in np.unique(group):
+            ids = group == i
+            mean = np.average(e[ids], weights=v[ids])
+            de = -0.5 * (1 + e[ids]) ** 3 * (dx[ids, 10] - x[ids, 10] / v[ids] * dx[ids, 0]) / v[ids]
+            derivative = (v[ids] @ de + (e[ids] - mean) @ dx[ids, 0]) / v[ids].sum()
+            cov = np.zeros((9, 9))
+            cov[3, 3] = derivative**2
+            np.testing.assert_allclose(level["mean"][i, 3], mean)
+            np.testing.assert_allclose(level["mean_cov"][i], cov)
+            assert level["count"][i] == ids.sum()
+
+
+def test_contrast_variance_and_block_solver():
+    import jax.numpy as jnp
+    import pytest
+
+    rng = np.random.default_rng(16)
+    a = rng.normal(size=(64, 32))
+    gram = a.T @ a
+    inverse = np.linalg.inv(gram)
+    c = rng.normal(size=(5, 2, 16))
+
+    def normal(v):
+        return (gram @ v.ravel()).reshape(v.shape)
+
+    def pre(v):
+        return v / gram.diagonal().reshape(v.shape)
+
+    np.testing.assert_allclose(
+        report.contrast_variance(c, normal, pre),
+        np.einsum("bi,ij,bj->b", c.reshape(5, -1), inverse, c.reshape(5, -1)),
+        rtol=1e-8,
+    )
+    x = np.zeros((2, 16))
+    x[:, 0] = [1, 3]
+    x[:, 10] = [0.01, 0.05]
+    args = {"x": x}, [[0, 0], [1, 0]], ["one", "one"], 2
+    exact = report.block_means(*args, inverse)
+    solver = report.block_means(*args, (normal, pre))
+    for b in exact:
+        np.testing.assert_allclose(solver[b]["mean_cov"], exact[b]["mean_cov"], atol=1e-10)
+    with pytest.raises(ArithmeticError, match="PCG"):
+        report.contrast_variance(c, normal, pre, max_iter=1)
+
+    # A null difference cancels in the volume-weighted regional strain, but both
+    # individual readouts see it. Use a preconditioner that mixes range and null.
+    x[:, 0], x[:, 10] = 1, 0
+    null = np.zeros((32, 1))
+    null[[10, 26], 0] = [2**-0.5, -(2**-0.5)]
+    projector = np.eye(32) - null @ null.T
+
+    def singular(v):
+        return (projector @ v.ravel()).reshape(v.shape)
+
+    got = report.contrast_variance(c, singular, lambda v: v * jnp.arange(1, 33).reshape(2, 16), null=null)
+    np.testing.assert_allclose(got, np.einsum("bi,ij,bj->b", c.reshape(5, -1), projector, c.reshape(5, -1)))
+    r = report.block_means(*args, (singular, lambda v: v), null=null)
+    assert np.isinf(r[1]["mean_sd"][:, 3]).all()
+    assert np.isnan(r[1]["mean_cov"][:, 3]).all()
+    assert np.isfinite(r[2]["mean_sd"]).all()
+
+
+def test_probe_diagonal():
+    # For B=I the strain Jacobian at identity has one nonzero entry per
+    # component. Squared sign probes then recover all six of its variances exactly.
+    x = np.zeros((2, 16))
+    x[:, 0] = [1, 0.5]
+
+    def same(v):
+        return v
+
+    probe = report.probe_diagonal({"x": x}, same, same, same, x.shape, probes=64, seed=7)
+    jac = np.asarray(report.readout_jacobian(x))
+    truth = (jac**2).sum(axis=-1)
+    np.testing.assert_allclose(probe["variance"][:, 3:], truth[:, 3:])
+    np.testing.assert_allclose(probe["variance"][:, :3], truth[:, :3], rtol=3 * probe["relative_se_bound"])
+    assert probe["relative_se_bound"] == (2 / 64) ** 0.5
+
+    # Two populations share a voxel. Compare all 81 entries of its probed
+    # covariance to the same fixed sign perturbations propagated independently.
+    x[:, 10] = [0.03, -0.02]
+    r = report.block_means(
+        {"x": x},
+        [[0, 0], [0, 0]],
+        ["a", "a"],
+        2,
+        (same, same),
+        voxel_probes=64,
+        whitened_transpose=same,
+        data_shape=x.shape,
+        seed=7,
+    )
+    with float64():
+        draws = np.asarray(
+            jax.vmap(
+                lambda i: jax.random.rademacher(jax.random.fold_in(jax.random.PRNGKey(7), i), x.shape, dtype=np.float64)
+            )(np.arange(64))
+        )
+    jac = np.asarray(report.readout_jacobian(x))
+    dy = np.einsum("pim,spm->spi", jac, draws)
+    y = np.zeros((2, 9))
+    y[:, 3] = (1 + x[:, 10] / x[:, 0]) ** -0.5 - 1
+    mean = np.average(y, weights=x[:, 0], axis=0)
+    dm = (np.einsum("p,spi->si", x[:, 0], dy) + draws[:, :, 0] @ (y - mean)) / x[:, 0].sum()
+    np.testing.assert_allclose(r[1]["mean_cov"][0], dm.T @ dm / len(dm), atol=32 * np.finfo(float).eps)
+    np.testing.assert_allclose(r[2]["mean_cov"], report.region_means({"x": x}, ["a", "a"], np.eye(x.size))["mean_cov"])
+    assert r[1]["probes"] == 64 and "probes" not in r[2]
+
+
+def test_resolution_map():
+    def level(sd, membership):
+        arr = np.zeros((len(sd), 9))
+        arr[:, :3] = np.inf  # the target applies to strains only
+        arr[:, -1] = sd
+        return {"mean_sd": arr, "membership": np.array(membership)}
+
+    blocks = {
+        4: level([0.03, np.inf], [0, 0, 0, 1]),
+        1: level([0.1, 0.02, 0.2, np.nan], [0, 1, 2, 3]),
+        2: level([0.08, 0.4, np.inf], [0, 0, 1, 2]),
+    }
+    np.testing.assert_equal(report.resolution_map(blocks, 0.1), [2, 1, 4, np.nan])
