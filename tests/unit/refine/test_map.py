@@ -6,7 +6,7 @@ import pytest
 
 from anri.maths.utils import float64
 from anri.refine import map as refmap
-from anri.refine import rays
+from anri.refine import rays, solve
 from tests.theory.common import tol
 
 
@@ -121,3 +121,74 @@ def test_chunk_size(example):
     # A partial final chunk must not contribute the last real window's pairs a second time.
     for padded, full in zip(apply(3), apply(len(r))):
         np.testing.assert_allclose(padded, full, **tol(np.max(abs(np.asarray(full))), n=system["nbr"].size))
+
+
+def test_cached_operator(example):
+    system, anchor, x, r, metric = example
+    chunk = 3
+    with float64():
+        live = np.count_nonzero(system["nbr"] >= 0)
+        cap = 48 * (live + (-live % chunk)) + 16 * len(r)
+        indices = refmap._pair_indices(system["nbr"], cap, chunk)
+        assert refmap._pair_indices(system["nbr"], cap - 1, chunk) is None
+        cache = refmap._pair_cache(refmap._arrays(system), anchor, *indices)
+
+        def forward(v):
+            return refmap._cached_forward(v, cache)
+
+        result = forward(x), jax.linear_transpose(forward, x)(r)[0], refmap._cached_blocks(cache, metric, len(x), chunk)
+        expected = (
+            refmap.forward(x, anchor, system, chunk),
+            refmap.transpose(r, anchor, system, len(x), chunk),
+            refmap.normal_blocks(anchor, system, len(x), metric, chunk),
+        )
+    for got, want in zip(result, expected):
+        np.testing.assert_allclose(got, want, **tol(np.max(np.abs(want)), n=system["nbr"].size))
+
+
+def test_domain_blocks(example, pairs):
+    system, anchor, x, r, metric = example
+    # Populations 0 and 2 share primary windows. Some windows also receive multiple
+    # responses from a single population, whose cross terms belong in the principal block.
+    system = {**system, "win": system["pop"][system["src"]] % 2}
+    i, _, k, design = pairs
+    response = np.zeros((len(r), len(x), 5, 16))
+    np.add.at(response, (i, k), design)
+    with float64():
+        indices = refmap._pair_indices(system["nbr"], 1 << 20, 3)
+        cache = refmap._pair_cache(refmap._arrays(system), anchor, *indices)
+        members, (ids, row, col), slots, tiles = solve._domain_plan(system, indices, len(x), 1 << 20)
+        lower, scale = map(np.asarray, solve._domain_factor(cache, metric, members, slots, tiles))
+        # Check packing and application separately on a well-conditioned factor.
+        check = np.linalg.cholesky(np.eye(lower.shape[1]) + lower @ lower.swapaxes(1, 2))
+        action = solve._apply_domains(x, (row, col, solve._inverse_blocks(check, scale, ids)))
+    for member, factor, units in zip(members, lower, scale):
+        active = member[member >= 0]
+        a = response[:, active].transpose(0, 2, 1, 3).reshape(len(r), 5, -1)
+        a = a * units[:a.shape[-1]]
+        expected = np.einsum("wfi,wfg,wgj->ij", a, metric, a)
+        size = len(expected)
+        got = factor[:size, :size] @ factor[:size, :size].T
+        # The factor includes a diagonal of dim * eps in these local column units.
+        np.testing.assert_allclose(got, expected, **tol(np.abs(expected).max(), n=len(factor) + r.size))
+    for member, factor, units in zip(members, check, scale):
+        active = member[member >= 0]
+        size = len(active) * 16
+        scale_x = units[:size] * x[active].ravel()
+        f = factor[:size, :size]
+        want = units[:size] * np.linalg.solve(f.T, np.linalg.solve(f, scale_x))
+        np.testing.assert_allclose(np.asarray(action)[active].ravel(), want, **tol(np.abs(want).max(), n=3 * size))
+
+
+def test_domain_memory_budget():
+    # Seven populations sharing a single window exceed this factor budget together.
+    n = 7
+    labels = np.arange(n, dtype=np.int32)
+    window = np.zeros(n, dtype=np.int32)
+    system = {"centre": np.ones((1, 3)), "pop": labels, "src": labels, "win": window}
+    pairs = window[None], labels[None]
+    members, (_, row, col), *_ = solve._domain_plan(system, pairs, n, 64 << 10)
+    np.testing.assert_array_equal(members, [[0, 1, 2], [3, 4, 5], [6, -1, -1]])
+    np.testing.assert_array_equal(row // 3, col // 3)
+    np.testing.assert_array_equal(row[row == col], labels)
+    assert solve._domain_plan(system, pairs, n, 4096) is None

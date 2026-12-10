@@ -6,10 +6,11 @@ from functools import partial
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.typing import ArrayLike
 
 from anri.maths.utils import float64
-from anri.refine.rays import _window_design
+from anri.refine.rays import _design, _window_design
 
 
 def _arrays(system: dict) -> dict:
@@ -147,3 +148,108 @@ def normal_blocks(
     with float64():
         m = None if metric is None else jnp.asarray(metric, jnp.float64)
         return _accumulate(None, jnp.asarray(anchor, jnp.float64), _arrays(system), n_populations, m, chunk)
+
+
+def _pair_indices(nbr: np.ndarray, cache_bytes: int, chunk: int) -> tuple | None:
+    """Budget six float64 coefficients per live pair and two inverse-length powers per window."""
+    left = cache_bytes - 16 * len(nbr)
+    if left <= 0 or not nbr.size:
+        return None
+    # Count before allocating the indices. Bound the scratch mask even on the streaming path.
+    stride = max(1, 2**18 // nbr.shape[1])
+    counts = []
+    for lo in range(0, len(nbr), stride):
+        counts.append(np.count_nonzero(nbr[lo : lo + stride] >= 0, axis=1))
+        left -= 48 * int(counts[-1].sum())
+        if left < 0:
+            return None
+    counts = np.concatenate(counts)
+    live = int(counts.sum())
+    if not live:
+        return None
+    batch = min(chunk, live)
+    pad = -live % batch
+    if 48 * pad > left or live + pad > np.iinfo(np.int32).max:
+        return None
+    windows = np.pad(np.repeat(np.arange(len(nbr), dtype=np.int32), counts), (0, pad))
+    entries = np.full(live + pad, -1, np.int32)
+    offset = 0
+    for lo in range(0, len(nbr), stride):
+        rows = nbr[lo : lo + stride]
+        active = rows[rows >= 0]
+        entries[offset : offset + len(active)] = active
+        offset += len(active)
+    return windows.reshape(-1, batch), entries.reshape(-1, batch)
+
+
+@jax.jit
+def _pair_cache(system: dict, anchor: jax.Array, windows: jax.Array, entries: jax.Array) -> dict:
+    """Store the volume column (including w in its first entry) of :eq:`rf-window-block`.
+
+    Subtracting the anchor here folds w*tau and its correction into five numbers. All other
+    columns factor into a source projection and a window normalisation (:eq:`rf-map-operator`).
+    """
+
+    def column(pair: tuple) -> jax.Array:
+        return _pairs(system, anchor, *pair)[1][:, :, 0]
+
+    source = system["src"][jnp.maximum(entries.ravel(), 0)]
+    g, pop = system["g0"], system["pop"]
+    if len(g) > len(source):
+        # A narrowly illuminated scan can have far more indexed sources than lit pairs.
+        # Bound the projection table by the number of pairs even in that case.
+        g, pop = g[source], pop[source]
+        source = jnp.arange(len(source), dtype=jnp.int32)
+    # Unit normalisation exposes the six coefficients of the packed quadratic form in rays._design.
+    dyad = _design(g, jnp.ones(len(g)), jnp.array([1.0, 0.0, 0.0]))[:, 4, 10:]
+    inv_l = 1 / jnp.linalg.norm(system["centre"], axis=1)
+    return {
+        "column": jax.lax.map(column, (windows, entries)).reshape(-1, 5),
+        "window": windows.ravel(),
+        "source": source,
+        "pop": pop,
+        "g": g,
+        "dyad": dyad,
+        "inv_l": inv_l,
+        "inv_l2": inv_l**2,
+        "centre": system["centre"],
+    }
+
+
+@jax.jit
+def _cached_forward(x: jax.Array, cache: dict) -> jax.Array:
+    """Apply the cached response, projecting each population only once per source."""
+    window, source = cache["window"], cache["source"]
+    z = x[cache["pop"]]
+    u = jnp.einsum("sij,sj->si", z[:, 1:10].reshape(-1, 3, 3), cache["g"])
+    q = jnp.sum(z[:, 10:] * cache["dyad"], axis=1)
+    col = cache["column"]
+    w = col[:, 0]
+    delta = jnp.column_stack(
+        (
+            jnp.zeros_like(w),
+            u[source] * (w * cache["inv_l"][window])[:, None],
+            q[source] * (w * cache["inv_l2"][window]),
+        )
+    )
+    return jax.ops.segment_sum(col * z[source, :1] + delta, window, len(cache["inv_l"]))
+
+
+def _cached_design(cache: dict, pair: jax.Array) -> tuple:
+    """Expand only a tile of pair columns for the preconditioner and local diagnostics."""
+    idx = jnp.maximum(pair, 0)
+    s = cache["source"][idx]
+    col = jnp.where((pair >= 0)[..., None], cache["column"][idx], 0)
+    design = _design(cache["g"][s], col[..., 0], cache["centre"][cache["window"][idx]])
+    return cache["pop"][s], design.at[..., 0].set(col)
+
+
+@partial(jax.jit, static_argnames=("n", "chunk"))
+def _cached_blocks(cache: dict, metric: jax.Array, n: int, chunk: int) -> jax.Array:
+    def add(blocks: jax.Array, pair: jax.Array) -> tuple:
+        k, design = _cached_design(cache, pair)
+        weighted = metric[cache["window"][pair]] @ design
+        return blocks.at[k].add(design.swapaxes(1, 2) @ weighted), None
+
+    pairs = jnp.arange(len(cache["window"]), dtype=jnp.int32).reshape(-1, chunk)
+    return jax.lax.scan(add, jnp.zeros((n, 16, 16), metric.dtype), pairs)[0]

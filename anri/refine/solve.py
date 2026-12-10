@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
+from scipy import sparse
 
 from anri.fwd.render import _phase_jax, make_row, render_peaks, window_origins
 from anri.maths.utils import float64
@@ -140,24 +141,15 @@ def _solve_frozen(
     system: dict, anchor: jax.Array, metric: jax.Array, rhs: jax.Array, x: jax.Array, inverse: jax.Array,
     epsilon: float, chunk: int, delay: int, max_iter: int,
 ) -> tuple:  # fmt: skip
-    # On a laptop-size block, repeated evaluation of the same Gaussian solves dominates CG.
-    # Cache only the contracted normal if it fits in 8 MiB. At map scale both applications
-    # stream windows, with no quadratic-in-populations storage. Both use the same pair blocks.
-    if x.size**2 <= 2**20:
-        gram = _small_gram(system, anchor, metric, min(chunk, max(1, 2**18 // (5 * x.size))))
+    # A window permutation cancels in A.T M A. Pack similar row lengths together once
+    # outside PCG, so wholly padded slots skip the Gaussian solves for a whole chunk.
+    order = jnp.argsort(jnp.sum(system["nbr"] >= 0, axis=1))
+    system = {**system, **{k: system[k][order] for k in ("centre", "wcov", "nbr")}}
+    metric = metric[order]
 
-        def normal(v: jax.Array) -> jax.Array:
-            return (gram @ v.ravel()).reshape(v.shape)
-    else:
-        # A window permutation cancels in A.T M A. Pack similar row lengths together once
-        # outside PCG, so wholly padded slots skip the Gaussian solves for a whole chunk.
-        order = jnp.argsort(jnp.sum(system["nbr"] >= 0, axis=1))
-        system = {**system, **{k: system[k][order] for k in ("centre", "wcov", "nbr")}}
-        metric = metric[order]
-
-        def normal(v: jax.Array) -> jax.Array:
-            y = refmap.forward(v, anchor, system, chunk)
-            return refmap.transpose(_mv(metric, y), anchor, system, len(x), chunk)
+    def normal(v: jax.Array) -> jax.Array:
+        y = refmap.forward(v, anchor, system, chunk)
+        return refmap.transpose(_mv(metric, y), anchor, system, len(x), chunk)
 
     dx, info = pcg(normal, rhs, lambda r: _mv(inverse, r), jnp.zeros_like(x), epsilon, delay, max_iter)
     return x + dx, info
@@ -232,7 +224,7 @@ def refine_map(
     max_outer: int = 50,
     min_mass: float = 1e-7, etacut: float = 0.2, batch: int = 32, chunk: int = 256,
     block_size: int = 4096, delay: int = 10, max_iter: int = 2000, chunks: Iterable | None = None,
-    log: Callable | None = None,
+    log: Callable | None = None, cache_bytes: int = 256 << 20,
 ) -> dict:  # fmt: skip
     """Refine one renderer node per indexed population against complete or recording-corrected statistics.
 
@@ -246,13 +238,16 @@ def refine_map(
     min_value, max_frames, mask, transmission and monitor_scale follow recording.deficit_statistics.
 
     Each change in a component of the mean reciprocal deformation must be within epsilon times its
-    local standard deviation under the weights, estimated from the inverse preconditioner block.
+    local standard deviation under the weights, estimated from the current population's own normal block.
     A supplied tolerance also caps its absolute change. For complete counts, if only that cap remains
     to be met, the final iterations integrate on fixed raw renderer cells (:eq:`rf-map-operator`). Nonpositive
     volumes and improper means retain the previous renderer mean. The physical readouts use the local
     block rank, which cannot diagnose dependencies between populations. The returned deficit, missing
     count fraction and residual W (A x - stats - deficit) use the last solved linearisation and window order.
     Timings are wall seconds, including compilation and device work.
+    ``cache_bytes`` budgets the frozen pair coefficients, window normalisations and grouped
+    Cholesky factors. Index arrays, source projections and kernel workspace are additional.
+    Zero selects the streaming operator with population-block preconditioning.
     """
     if not (np.isfinite(epsilon) and epsilon > 0) or (
         tolerance is not None and not (np.isfinite(tolerance) and tolerance > 0)
@@ -279,7 +274,8 @@ def refine_map(
                                 min_mass, batch, rel_width, reach, etacut, merge)
     fit, _ = _fit_catalogue(system, entries, scan, geom, stats, var, chunks, begin=begin, report=report,
                             reach=reach, epsilon=epsilon, tolerance=tolerance, batch=batch, chunk=chunk,
-                            block_size=block_size, delay=delay, max_iter=max_iter, max_outer=max_outer)
+                            block_size=block_size, delay=delay, max_iter=max_iter, max_outer=max_outer,
+                            cache_bytes=cache_bytes)
     return fit
 
 
@@ -287,7 +283,7 @@ def _fit_catalogue(
     system: dict, entries: dict, scan: dict, geom: dict, stats: ArrayLike | None, var: ArrayLike | None,
     chunks: Iterable | None, *, begin: float, report: Callable, reach: float, epsilon: float, tolerance: float | None,
     batch: int, chunk: int, block_size: int, delay: int, max_iter: int, max_outer: int,
-    initial_mean: ArrayLike | None = None,
+    initial_mean: ArrayLike | None = None, cache_bytes: int = 256 << 20,
 ) -> tuple:  # fmt: skip
     """Fit fixed windows. Also return the last linearisation for small-system uncertainty studies."""
     refs = entries["ubi"]
@@ -298,6 +294,8 @@ def _fit_catalogue(
     length = len(system["centre"])
     if length == 0:
         raise ValueError("no lit measurement windows in the scan")
+    if not isinstance(cache_bytes, (int, np.integer)) or cache_bytes < 0:
+        raise ValueError("cache_bytes must be a nonnegative integer")
     with float64():
         plan = _render_plan(system, omega, dty, batch)
         sources = jax.device_put({k: system[k] for k in ("g0", "pop", "refl", "branch")})
@@ -338,9 +336,24 @@ def _fit_catalogue(
         support_ubi = None
         timings["deficit"] = []
         status = "outer iteration limit"
+        first_step = perf_counter()
+        indices = refmap._pair_indices(system["nbr"], cache_bytes, chunk)
+        domains = None if indices is None else _domain_plan(system, indices, n, cache_bytes)
+        if domains is not None:
+            members, triangle, slots, tiles = domains
+            members, triangle, tiles = jax.device_put((members, triangle, tiles))
+        if indices is None:
+            report("PCG streams window responses with one block per population")
+        else:
+            blocks = f"{len(members)} blocks of up to {members.shape[1]} populations" if domains is not None else (
+                "one block per population"
+            )
+            report(f"PCG caches {indices[0].size} padded pair responses with {blocks}")
+        pair_indices = None if indices is None else jax.device_put(indices)
+        factors = None
         for step in range(1, max_outer + 1):
             report(f"Outer {step} started")
-            begin = perf_counter()
+            begin = first_step if step == 1 else perf_counter()
             ubi, anchor = block._nodes(state, identity, refs, group, share, n)
             if step == 1 and initial_mean is not None:
                 x = x.at[:, 1:].set(anchor)
@@ -359,10 +372,21 @@ def _fit_catalogue(
                 )
                 corrected = data + loss
                 timings["deficit"].append(perf_counter() - tick)
-            normal = refmap.normal_blocks(anchor, operator, n, metric, chunk)
+            cache = None
+            if pair_indices is None:
+                normal = refmap.normal_blocks(anchor, operator, n, metric, chunk)
+            else:
+                cache = refmap._pair_cache(operator, anchor, *pair_indices)
+                normal = refmap._cached_blocks(cache, metric, n, pair_indices[0].shape[1])
             inverse, nulls, eigenvalues, weakest = _preconditioner(normal)
-            rhs = _rhs(operator, anchor, metric, corrected, x, chunk)
-            x, info = _solve_frozen(operator, anchor, metric, rhs, x, inverse, epsilon, chunk, delay, max_iter)
+            if cache is None:
+                rhs = _rhs(operator, anchor, metric, corrected, x, chunk)
+                x, info = _solve_frozen(operator, anchor, metric, rhs, x, inverse, epsilon, chunk, delay, max_iter)
+            else:
+                if step == 1 and domains is not None:
+                    ids, row, col = triangle
+                    factors = (row, col, _inverse_blocks(*_domain_factor(cache, metric, members, slots, tiles), ids))
+                x, info = _solve_cached(cache, metric, corrected, x, inverse, factors, epsilon, delay, max_iter)
             state, invalid, change, change_sd = _update_mean(x, state, inverse)
             if censored:
                 # The deficit also changes with volume. Check this extra renderer coordinate
@@ -393,7 +417,9 @@ def _fit_catalogue(
 
         determined = nulls == 0
         physical = _read_physical(x, jnp.broadcast_to(determined[:, None], x.shape))
-        residual = _mv(w, refmap.forward(x, anchor, operator, chunk) - corrected)
+        prediction = (refmap.forward(x, anchor, operator, chunk) if cache is None
+                      else refmap._cached_forward(x, cache))
+        residual = _mv(w, prediction - corrected)
         return {
             **physical, "x": x, "render_mean": state, "locally_determined": determined,
             "flagged": invalid | ~determined, "null_directions": nulls, "discarded_features": feature_nulls,
@@ -403,3 +429,143 @@ def _fit_catalogue(
             "changes": np.asarray(changes), "changes_sd": np.asarray(changes_sd), "pcg": history, "timings": timings,
             "fixed_render_support": support_ubi is not None, "converged": status == "converged", "status": status,
         }, (operator, anchor, metric)
+
+
+def _domain_plan(system: dict, indices: tuple, n: int, cap: int) -> tuple | None:
+    """Group populations joined by coincident catalogue windows, splitting large components for storage."""
+    cap -= 8 * (6 * indices[0].size + 2 * len(system["centre"]))
+    if cap < 8 * 32 * 33:  # smallest coupled factor and its column scales
+        return None
+    pop = system["pop"][system["src"]]
+    win = system["win"]
+    rep = np.zeros(len(system["centre"]), np.int32)
+    rep[win] = pop
+    graph = sparse.csr_matrix((np.ones(len(win), bool), (pop, rep[win])), shape=(n, n))
+    _, labels = sparse.csgraph.connected_components(graph, directed=False)
+    sizes = np.bincount(labels)
+    width = min(128, int(sizes.max()))
+    while width > 1 and np.sum((sizes + width - 1) // width) * (16 * width) * (16 * width + 1) * 8 > cap:
+        width //= 2
+    if width <= 1:
+        return None
+    # In a split component each population still gets its own 16 coordinates.
+    first = np.r_[0, np.cumsum(sizes[:-1])]
+    start = np.r_[0, np.cumsum(((sizes + width - 1) // width)[:-1])]
+    order = np.argsort(labels, kind="stable")
+    rank = np.empty(n, np.int32)
+    rank[order] = np.arange(n) - first[labels[order]]
+    group = start[labels] + rank // width
+    local = rank % width
+    member = np.full((group.max() + 1, width), -1, np.int32)
+    member[group, local] = np.arange(n)
+
+    window, entry = (a.ravel() for a in indices)
+    live = np.flatnonzero(entry >= 0)
+    key = group[pop[entry[live]]].astype(np.int64) * len(rep) + window[live]
+    perm = np.argsort(key, kind="stable")
+    unique, offsets, counts = np.unique(key[perm], return_index=True, return_counts=True)
+    domain, row = np.divmod(unique, len(rep))
+    # Tile the occupied (domain, window) rows. Each row points into the same flat permutation.
+    slots = int(counts.max())
+    # Bound a tile of expanded 5 x 16 pair responses, including an unusually crowded window.
+    if slots * 5 * 16 * 8 > cap:
+        return None
+    tile = min(32, len(row), max(1, min(2**14, cap // (5 * 16 * 8)) // slots))
+    row_counts = np.bincount(domain, minlength=len(member))
+    padded = ((row_counts + tile - 1) // tile) * tile
+    slot = np.arange(len(row)) + np.r_[0, np.cumsum((padded - row_counts)[:-1])][domain]
+    tiles = np.zeros((3, padded.sum()), np.int32)
+    tiles[:, slot] = row, offsets, counts
+    domain_ids = np.repeat(np.arange(len(member), dtype=np.int32), padded // tile)
+    pair_order = np.append(live[perm].astype(np.int32), np.int32(-1))
+    plan = pair_order, local, domain_ids, tiles.reshape(3, -1, tile)
+    i, j = np.tril_indices(width)
+    b, slot = np.nonzero(member[:, i] >= 0)
+    i, j = i[slot], j[slot]
+    triangle = ((b * width + i) * width + j).astype(np.int32), member[b, i], member[b, j]
+    return member, triangle, slots, plan
+
+
+@partial(jax.jit, static_argnames="slots")
+def _domain_factor(cache: dict, metric: jax.Array, members: jax.Array, slots: int, plan: tuple) -> tuple:
+    """Factor principal blocks of the first frozen normal (:eq:`rf-block-precond`).
+
+    For each disjoint column set b, its principal block is A_b.T M A_b. Assemble the same-window
+    cross terms before taking this Gram. In local column units add a roundoff-sized positive
+    diagonal so a dark or dependent column also admits Cholesky. For the resulting factor L and
+    column scaling S, the inverse in the original units is F.T F with F = inv(L) S. Its quadratic
+    form sums the squared norms of F applied to each restricted vector, positive for every
+    nonzero vector. Only PCG uses these fixed factors. Later products use the current response.
+    """
+    perm, local, domain_ids, tiles = plan
+    width = members.shape[1]
+    dim = 16 * width
+    lane = jnp.arange(slots)
+
+    def add(gram: jax.Array, tile: tuple) -> tuple:
+        domain, row, offset, count = tile
+        pair = perm[jnp.where(lane < count[:, None], offset[:, None] + lane, len(perm) - 1)]
+        k, design = refmap._cached_design(cache, pair)
+        a = jnp.zeros((len(row), width, 5, 16), metric.dtype)
+        a = a.at[jnp.arange(len(row))[:, None], local[k]].add(design)
+        a = a.transpose(0, 2, 1, 3).reshape(len(row), 5, dim)
+        flat = a.reshape(-1, dim)
+        return gram.at[domain].add(flat.T @ (metric[row] @ a).reshape(flat.shape)), None
+
+    gram = jax.lax.scan(add, jnp.zeros((len(members), dim, dim), metric.dtype), (domain_ids, *tiles))[0]
+    diag = jnp.diagonal(gram, axis1=1, axis2=2)
+    scale = jax.lax.rsqrt(jnp.where(diag > 0, diag, 1))
+    gram = scale[:, :, None] * gram * scale[:, None, :]
+    idx = jnp.arange(dim)
+    gram = gram.at[:, idx, idx].add(jnp.where(diag > 0, dim * jnp.finfo(metric.dtype).eps, 1.0))
+    lower = jnp.linalg.cholesky(gram)
+    # A failed numerical factorisation falls back to positive diagonal scaling on that domain.
+    finite = jnp.all(jnp.isfinite(jnp.diagonal(lower, axis1=1, axis2=2)), axis=1)
+    return jnp.where(finite[:, None, None], lower, jnp.eye(dim, dtype=gram.dtype)), scale
+
+
+@jax.jit
+def _inverse_blocks(lower: jax.Array, scale: jax.Array, ids: jax.Array) -> jax.Array:
+    """Keep the occupied 16-by-16 blocks of F = inv(L) diag(scale), so M = F.T F."""
+    groups, dim = scale.shape
+    width = dim // 16
+    diagonal = jnp.eye(dim, dtype=scale.dtype) * scale[:, None, :]
+    root = jax.lax.linalg.triangular_solve(lower, diagonal, left_side=True, lower=True)
+    blocks = root.reshape(groups, width, 16, width, 16).transpose(0, 1, 3, 2, 4)
+    return blocks.reshape(-1, 16, 16)[ids]
+
+
+def _apply_domains(r: jax.Array, factors: tuple) -> jax.Array:
+    row, col, root = factors
+    y = jax.ops.segment_sum(_mv(root, r[col]), row, len(r))
+    return jax.ops.segment_sum(_mv(root.swapaxes(1, 2), y[row]), col, len(r))
+
+
+@partial(jax.jit, static_argnames=("delay", "max_iter"))
+def _solve_cached(
+    cache: dict,
+    metric: jax.Array,
+    stats: jax.Array,
+    x: jax.Array,
+    inverse: jax.Array,
+    factors: tuple | None,
+    epsilon: float,
+    delay: int,
+    max_iter: int,
+) -> tuple:
+    def forward(v: jax.Array) -> jax.Array:
+        return refmap._cached_forward(v, cache)
+
+    transpose = jax.linear_transpose(forward, x)
+
+    def weighted_adjoint(y: jax.Array) -> jax.Array:
+        return transpose(_mv(metric, y))[0]
+
+    def precondition(r: jax.Array) -> jax.Array:
+        return _mv(inverse, r) if factors is None else _apply_domains(r, factors)
+
+    rhs = weighted_adjoint(stats - forward(x))
+    dx, info = pcg(
+        lambda v: weighted_adjoint(forward(v)), rhs, precondition, jnp.zeros_like(x), epsilon, delay, max_iter
+    )
+    return x + dx, info

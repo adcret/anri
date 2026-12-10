@@ -4,6 +4,7 @@ import json
 from shutil import copyfile
 
 import h5py
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -25,7 +26,7 @@ def configure_cpu():
     from jax._src import xla_bridge
 
     if not xla_bridge.backends_are_initialized():
-        utils.setup(2)
+        utils.setup(4)
 
 
 @pytest.mark.parametrize("singular", ["full", "duplicate", "mixed"])
@@ -128,17 +129,21 @@ def test_frozen_map_closure():
         x0 = jnp.zeros_like(truth)
         rhs = solve._rhs(operator, anchor, weights, stats, x0, 16)
         x, info = solve._solve_frozen(operator, anchor, weights, rhs, x0, inverse, 1e-10, 16, 10, 2000)
-        # An extra 63 dark populations put the same physical problem on the streaming normal path.
-        n_dark = 63
-        x_stream, stream_info = solve._solve_frozen(
-            operator, np.pad(anchor, ((0, n_dark), (0, 0))), weights, jnp.pad(rhs, ((0, n_dark), (0, 0))),
-            jnp.pad(x0, ((0, n_dark), (0, 0))), jnp.pad(inverse, ((0, n_dark), (0, 0), (0, 0))),
-            1e-10, 16, 10, 2000,
-        )
-    assert info["converged"] and stream_info["converged"] and np.all(np.asarray(nulls) == 0)
+        # A dark population exercises a singular principal block and the padded group solve.
+        n = len(x0) + 1
+        indices = refmap._pair_indices(system["nbr"], 1 << 20, 16)
+        cache = refmap._pair_cache(operator, anchor, *indices)
+        # A shared catalogue window groups the two measured populations for preconditioning.
+        merged = {**system, "win": np.zeros_like(system["win"])}
+        members, (ids, row, col), slots, tiles = solve._domain_plan(merged, indices, n, 1 << 20)
+        factors = (row, col, solve._inverse_blocks(*solve._domain_factor(cache, weights, members, slots, tiles), ids))
+        x_cached, cached_info = solve._solve_cached(
+            cache, weights, stats, jnp.pad(x0, ((0, 1), (0, 0))), jnp.pad(inverse, ((0, 1), (0, 0), (0, 0))),
+            factors, 1e-10, 10, 2000)
+    assert info["converged"] and cached_info["converged"] and np.all(np.asarray(nulls) == 0)
     np.testing.assert_allclose(x, truth, atol=1e-10, rtol=0)
-    np.testing.assert_allclose(np.asarray(x_stream)[:2], truth, atol=1e-10, rtol=0)
-    assert not np.any(np.asarray(x_stream)[2:])
+    np.testing.assert_allclose(np.asarray(x_cached)[:2], truth, atol=1e-10, rtol=0)
+    assert not np.any(np.asarray(x_cached)[2:])
 
 
 def _errors(rotation, strain, reference_rotation, reference_strain):
@@ -153,24 +158,38 @@ def _errors(rotation, strain, reference_rotation, reference_strain):
 @pytest.fixture(scope="module")
 def complete_bed(tmp_path_factory):
     path = tmp_path_factory.mktemp("solve") / "bed.h5"
-    return small_map(path, n=7, omega_range=(-90, 90), cut=0, pixels_in_spot=1)
+    # Release the two-population closure's executables before simulating the disk.
+    jax.clear_caches()
+    bed = small_map(path, n=7, omega_range=(-90, 90), cut=0, pixels_in_spot=1)
+    # The simulation's executables are no longer needed during the three fit validations.
+    jax.clear_caches()
+    return bed
 
 
-@pytest.mark.parametrize("width,tolerance", [(0.025, None), (0.050, None), (0.025, 1e-7)])
-def test_complete_counts(complete_bed, width, tolerance):
-    bed = complete_bed
+def _fit_complete(bed, width, tolerance):
     start = {**bed["entries"], "ubi": bed["reference_ubi"]}
-    truth = bed["true_rotation"], bed["true_strain"]
-    initial = _errors(np.broadcast_to(np.eye(3), truth[0].shape), np.zeros_like(truth[1]), *truth)
-    kernels = (solve.block._nodes, solve._render_lit, refmap._accumulate, solve._preconditioner,
-               solve._rhs, solve._solve_frozen, solve._update_mean)
+    kernels = (solve.block._nodes, solve._render_lit, refmap._pair_cache, refmap._cached_blocks,
+               solve._preconditioner, solve._domain_factor, solve._inverse_blocks, solve._solve_cached, solve._update_mean)
     before = np.array([fn._cache_size() for fn in kernels])
     chunks = stream_sparse(bed["path"], bed["ybinedges"], "rot_center", "dty", 4096, dtype=np.float64)
     fit = solve.refine_map(None, None, start, bed, bed["geom"], chunks=chunks, rel_width=width, reach=6,
                            tolerance=tolerance, epsilon=0.1, etacut=0, block_size=BLOCK)
+    assert np.all(np.array([fn._cache_size() for fn in kernels]) - before <= 1)
+    return fit
+
+
+@pytest.fixture(scope="module")
+def complete_fit(complete_bed):
+    return _fit_complete(complete_bed, 0.025, None)
+
+
+@pytest.mark.parametrize("width,tolerance", [(0.025, None), (0.050, None), (0.025, 1e-7)])
+def test_complete_counts(complete_bed, complete_fit, width, tolerance):
+    truth = complete_bed["true_rotation"], complete_bed["true_strain"]
+    initial = _errors(np.broadcast_to(np.eye(3), truth[0].shape), np.zeros_like(truth[1]), *truth)
+    fit = complete_fit if (width, tolerance) == (0.025, None) else _fit_complete(complete_bed, width, tolerance)
     print(f"width {width}, cap {tolerance}, outer steps {len(fit['changes'])}, final change "
           f"{fit['changes'][-1]:.5g} ({fit['changes_sd'][-1]:.5g} sd)")
-    assert np.all(np.array([fn._cache_size() for fn in kernels]) - before <= 1)
     assert fit["converged"], fit["status"]
     assert fit["changes_sd"][-1] <= 0.1
     if tolerance is not None:
@@ -180,7 +199,7 @@ def test_complete_counts(complete_bed, width, tolerance):
     assert np.mean(err[1] ** 2) < np.mean(initial[1] ** 2)
 
 
-def test_paired_recording_fit(complete_bed, tmp_path, monkeypatch, record_property):
+def test_paired_recording_fit(complete_bed, complete_fit, tmp_path, monkeypatch, record_property):
     """Same Poisson exposures through complete and grouped sparse files on the n=7 disk."""
     full = complete_bed
     # Apply the bed's segmentation to the very same integer photons, one scan row at a time.
@@ -209,18 +228,14 @@ def test_paired_recording_fit(complete_bed, tmp_path, monkeypatch, record_proper
         ("cut_raw", cut, 0, 1),
         ("cut_corrected", cut, 1, 3),
     ):
-        chunks = stream_sparse(bed["path"], bed["ybinedges"], "rot_center", "dty", 4096, dtype=np.float64)
-        fit = solve.refine_map(
-            None,
-            None,
-            start,
-            {**bed, "cut": threshold, "pixels_in_spot": pixels, "min_value": 1e-3},
-            bed["geom"],
-            chunks=chunks,
-            rel_width=0.025,
-            etacut=0,
-            block_size=BLOCK,
-        )
+        if label == "complete":
+            fit = complete_fit
+        else:
+            chunks = stream_sparse(bed["path"], bed["ybinedges"], "rot_center", "dty", 4096, dtype=np.float64)
+            fit = solve.refine_map(
+                None, None, start, {**bed, "cut": threshold, "pixels_in_spot": pixels, "min_value": 1e-3},
+                bed["geom"], chunks=chunks, rel_width=0.025, etacut=0, block_size=BLOCK,
+            )
         assert fit["converged"] and not np.any(fit["flagged"]), (label, fit["status"])
         assert fit["deficit"].shape == fit["residual"].shape == (len(fit["wrow"]), 5)
         if threshold:
