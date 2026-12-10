@@ -152,7 +152,10 @@ def test_lit_entries_match_all_source_row_renders(scan, exhaustive):
     assert np.all(np.abs(system["cov"] - cov) <= (4 * dg * (spread + dg))[:, None, None])
     for key in ("mass", "mean", "cov"):
         assert system[key].dtype == np.float64
-    np.testing.assert_array_equal(system["centre"], system["g0"][src])
+    for i, centre in enumerate(system["centre"]):
+        members = system["win"] == i
+        expected = system["g0"][src[members]].mean(axis=0)
+        np.testing.assert_allclose(centre, expected, atol=8*np.spacing(np.linalg.norm(expected)), rtol=0)
     width = np.linalg.norm(system["centre"], axis=1) * args["rel_width"]
     np.testing.assert_array_equal(system["wcov"], width[:, None, None] ** 2 * np.eye(3))
 
@@ -180,7 +183,8 @@ def test_neighbours_match_all_pairs():
     means = c + np.array([[1, 0, 0], [0, 0, 0], [0, 0, 0], [1, 1, 0], [-1, 1, 0], [2, 2, 0], [4, 4, 4]])
     w = np.tile(np.eye(3), (len(c), 1, 1))
     w[3:5, :2, :2] = [[2, 1.8], [1.8, 2]]
-    nbr = catalogue.neighbours({"mean": means, "row": row, "src": src}, {"branch": branches}, c, w, 1.0)
+    win = {"centre": c, "wcov": w, "wrow": row, "wbranch": branches[src]}
+    nbr = catalogue.neighbours({"mean": means, "row": row, "src": src}, {"branch": branches}, win, 1.0)
     expected = []
     for i in range(len(row)):
         group = []
@@ -194,7 +198,35 @@ def test_neighbours_match_all_pairs():
         np.testing.assert_array_equal(a[: len(group)], group)
         assert (a[len(group) :] == -1).all()
     empty = {"row": row[:0], "src": src[:0], "mean": means[:0]}
-    assert catalogue.neighbours(empty, {"branch": branches}, c[:0], w[:0], 1.0).shape == (0, 0)
+    assert catalogue.neighbours(empty, {"branch": branches}, {k: v[:0] for k, v in win.items()}, 1.0).shape == (0, 0)
+
+
+def test_identical_indexed_grain_has_one_window_per_lit_reflection(scan):
+    args, _, _, _ = scan
+    ubi = np.repeat(args["reference_ubi"][:1], len(args["entries"]["pos"]), axis=0)
+    options: dict = {**args, "entries": {**args["entries"], "ubi": ubi}, "reference_ubi": ubi}
+    s = catalogue.assemble(**options)
+    src, win = s["src"], s["win"]
+    keys = np.column_stack((s["row"], s["branch"][src], s["refl"][src]))
+    distinct, first = np.unique(keys, axis=0, return_index=True)
+    assert len(distinct) == len(s["centre"]) < len(src)
+    np.testing.assert_array_equal(np.sort(win[first]), np.arange(len(distinct)))
+    np.testing.assert_array_equal(s["centre"][win], s["g0"][src])
+    np.testing.assert_array_equal(s["wbranch"][win], s["branch"][src])
+    np.testing.assert_array_equal(s["wrow"][win], s["row"])
+
+
+def test_merge_pitch_and_membership():
+    # Three entries in one grid cell (including two identical ones), two close
+    # neighbours across a grid edge, and the same vectors on another branch and row.
+    h = np.array([[1.0, 0, 0], [1.0, 0.001, 0], [1.0, 0.008, 0], [1.0, 0, 0]])
+    source = {"g0": h, "branch": np.array([0, 0, 0, 1])}
+    lit = {"src": np.array([0, 0, 1, 2, 3, 0]), "row": np.array([0, 0, 0, 0, 0, 1])}
+    w = catalogue.windows(lit, source, rel_width=0.1)
+    np.testing.assert_array_equal(w["win"], [0, 0, 0, 1, 2, 3])
+    np.testing.assert_array_equal(w["centre"][0], [1, 0.001 / 3, 0])
+    exact = catalogue.windows(lit, source, rel_width=0.1, merge=0)
+    np.testing.assert_array_equal(exact["centre"][exact["win"]], h[lit["src"]])
 
 
 def test_gaussian_response_against_rendered_cells(scan, exhaustive):
@@ -208,7 +240,7 @@ def test_gaussian_response_against_rendered_cells(scan, exhaustive):
     x = volume[:, None] * np.column_stack((np.ones(len(F)), anchor))
     errors = []
     with float64():
-        for i, (b, src) in enumerate(zip(s["row"], s["src"])):
+        for i, (b, branch) in enumerate(zip(s["wrow"], s["wbranch"])):
             centre, w = s["centre"][i], s["wcov"][i]
             pred = np.zeros(5)
             for j in s["nbr"][i]:
@@ -220,7 +252,7 @@ def test_gaussian_response_against_rendered_cells(scan, exhaustive):
                     )
                     pred += np.asarray(block) @ x[pop]
             vectors, counts = exhaustive[b][3:]
-            corrected = counts * (volume[s["pop"]] * (s["branch"] == s["branch"][src]))[:, None]
+            corrected = counts * (volume[s["pop"]] * (s["branch"] == branch))[:, None]
             g = vectors.reshape(-1, 3)
             delta = g - centre
             distance = np.einsum("ij,jk,ik->i", delta, np.linalg.inv(w), delta)

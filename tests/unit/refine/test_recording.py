@@ -32,13 +32,6 @@ def scan(tmp_path_factory):
     system = catalogue.assemble(
         bed["reference_ubi"], start, **args, min_mass=0.01, batch=32, rel_width=0.006, reach=REACH
     )
-    # Grain-mean indexing gives exactly coincident windows for several populations. Count each
-    # distinct measurement once in the noise and ring summaries, retaining every light contributor.
-    _, first = np.unique(
-        np.column_stack((system["row"], system["branch"][system["src"]], system["centre"])), axis=0, return_index=True
-    )
-    distinct = np.sort(first)
-    system = {**system, **{k: system[k][distinct] for k in ("row", "src", "centre", "wcov")}}
     # Release the simulator and catalogue executables before compiling the recording kernels.
     jax.clear_caches()
     return (
@@ -51,7 +44,7 @@ def scan(tmp_path_factory):
 def test_complete_counts_have_zero_deficit(scan):
     bed, _, args = scan
     loss, share = recording.deficit_statistics(bed["entries"], **args, cut=0, pixels_in_spot=1)
-    assert loss.shape == (len(args["system"]["row"]), 5) and share.shape == loss.shape[:1]
+    assert loss.shape == (len(args["system"]["wrow"]), 5) and share.shape == loss.shape[:1]
     np.testing.assert_array_equal(loss, 0)
     np.testing.assert_array_equal(share, 0)
 
@@ -73,13 +66,13 @@ def _paired_noise(bed, system):
     """Independent Poisson realisations of the *lost* counts, including all within-group correlations."""
     rng = np.random.default_rng(591)
     size = 128
-    samples = np.zeros((size, len(system["row"]), 5))
+    samples = np.zeros((size, len(system["wrow"]), 5))
     expected = np.zeros(samples.shape[1:])
     shape = bed["det_shape"]
     with float64():
         phase = to_device(bed["entries"], bed["hkls"], bed["f2"])
         for r, (omega, dty) in enumerate(zip(bed["omega"], bed["dty"])):
-            ids = np.flatnonzero(system["row"] == r)
+            ids = np.flatnonzero(system["wrow"] == r)
             if not len(ids):
                 continue
             # Match the two independent exposures rendered by small_map, including their common edge.
@@ -112,7 +105,7 @@ def _paired_noise(bed, system):
                             bed["geom"],
                             system["centre"][i],
                             system["wcov"][i],
-                            system["branch"][system["src"][i]],
+                            system["wbranch"][i],
                         )
                         result = values[:, a:b] @ np.asarray(w)[: b - a]
                         samples[:, i] += result[:-1]
@@ -158,7 +151,8 @@ def test_cut_file_plus_truth_deficit(scan, corrections, record_property):
     assert np.all((fraction >= 0) & (fraction <= 1))
     error = (fraction * full[:, 0] - draws[:, :, 0].mean(0)) / sd[:, 0]
     assert np.max(abs(error)) < 5 / np.sqrt(len(draws))
-    refl = system["refl"][system["src"]]
+    _, first = np.unique(system["win"], return_index=True)
+    refl = system["refl"][system["src"][first]]
     rings = np.sum(bed["hkls"][refl] ** 2, axis=1)
     assert set(rings) == {3, 4, 8, 11, 12}
     by_ring = {int(h): float(loss[rings == h, 0].sum() / full[rings == h, 0].sum()) for h in np.unique(rings)}
@@ -183,23 +177,22 @@ def test_grain_mean_start_deficit(scan, corrections, record_property):
     record_property("start_minus_truth_rms_in_paired_sd", str(rms_z.tolist()))
 
 
-def test_split_light_duplicate_windows_and_monitor(scan, corrections):
+def test_split_light_shared_window_and_monitor(scan, corrections):
     bed, _, args = scan
     loss, fraction, _, _ = corrections
     s = args["system"]
     i = loss[:, 0].argmax()
-    r = s["row"][i]
-    centres = np.stack((s["centre"][i], s["centre"][i], 5 * s["centre"][i]))
+    r = s["wrow"][i]
+    centres = np.stack((s["centre"][i], 5 * s["centre"][i]))
     windows = {
-        "row": np.zeros(3, np.int32),
-        "src": np.full(3, s["src"][i]),
-        "branch": s["branch"],
-        "wcov": np.repeat(s["wcov"][i : i + 1], 3, axis=0),
+        "wrow": np.zeros(2, np.int32),
+        "wbranch": np.full(2, s["wbranch"][i]),
+        "wcov": np.repeat(s["wcov"][i : i + 1], 2, axis=0),
         "centre": centres,
     }
     omega = bed["omega"][r : r + 1]
     # Split each source's strength between two coincident phases. The cut sees their sum.
-    # Read a duplicated window and an empty one with a different block boundary and monitor.
+    # Read a shared window and an empty one with a different block boundary and monitor.
     split: dict = {
         **args,
         "system": windows,
@@ -211,9 +204,8 @@ def test_split_light_duplicate_windows_and_monitor(scan, corrections):
         "monitor_scale": np.full(omega.shape, 2.0),
     }
     actual, shares = recording.deficit_statistics([bed["entries"]] * 2, **split, cut=1, pixels_in_spot=3)
-    np.testing.assert_array_equal(actual[0], actual[1])
-    np.testing.assert_array_equal(actual[2], 0.0)
-    np.testing.assert_array_equal(shares[1:], [shares[0], 0.0])
+    np.testing.assert_array_equal(actual[1], 0.0)
+    assert shares[1] == 0
     # The different in-block sums have at most BLOCK additions. The absolute magnitude of
     # every feature is bounded by the count on this bed (reach times relative width = 0.024).
     np.testing.assert_allclose(actual[0], 2 * loss[i], rtol=0, atol=2 * BLOCK * np.spacing(actual[0, 0]))

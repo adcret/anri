@@ -1,5 +1,9 @@
-"""Linear closure and complete-count validation of the fixed-window map solve."""
+"""Linear closure and paired sparse-count validation of the fixed-window map solve."""
 
+import json
+from shutil import copyfile
+
+import h5py
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -10,7 +14,9 @@ from anri.io.imaged11 import stream_sparse
 from anri.maths.utils import float64
 from anri.refine import catalogue, solve
 from anri.refine import map as refmap
-from tests.unit.refine.bed import _map_inputs, small_map
+from tests.unit.refine.bed import _finish_row, _map_inputs, small_map
+
+BLOCK = 512  # Bound the live pairs and recording neighbourhoods in this small CPU validation.
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -106,7 +112,7 @@ def test_frozen_map_closure():
         entries = {"pos": bed["pos"][idx], "ubi": refs, "density": np.ones(2)}
         hkls = 2 * np.array([[1, 1, 0], [1, -1, 0], [1, 0, 1], [1, 0, -1], [0, 1, 1], [0, 1, -1]])
         system = catalogue.assemble(refs, entries, hkls, np.ones(6), bed["omega"], bed["dty"], bed["geom"],
-                                    bed["det_shape"], (5, 5, 5), 1e-7, 8, 0.025, 7, etacut=0)
+                                    bed["det_shape"], (5, 5, 5), 1e-7, 8, 0.025, etacut=0)
         anchor = np.zeros((2, 15))
         rot = Rotation.from_rotvec([[0.002, 0, 0], [0, -0.003, 0]]).as_matrix()
         stretch = np.eye(3) + np.array([0.0004, -0.0003])[:, None, None] * np.diag([1, -0.5, 2])
@@ -120,7 +126,7 @@ def test_frozen_map_closure():
         inverse, nulls, *_ = solve._preconditioner(normal)
         operator = refmap._arrays(system)
         x0 = jnp.zeros_like(truth)
-        rhs = solve._rhs(operator, anchor, weights, stats, jnp.arange(len(stats)), x0, 16)
+        rhs = solve._rhs(operator, anchor, weights, stats, x0, 16)
         x, info = solve._solve_frozen(operator, anchor, weights, rhs, x0, inverse, 1e-10, 16, 10, 2000)
         # An extra 63 dark populations put the same physical problem on the streaming normal path.
         n_dark = 63
@@ -140,7 +146,7 @@ def _errors(rotation, strain, reference_rotation, reference_strain):
     delta = np.asarray(rotation) @ np.asarray(reference_rotation).swapaxes(-1, -2)
     skew = delta[:, (2, 0, 1), (1, 2, 0)] - delta[:, (1, 2, 0), (2, 0, 1)]
     angle = np.degrees(np.arctan2(np.linalg.norm(skew, axis=1), np.trace(delta, axis1=1, axis2=2) - 1))
-    difference = (np.asarray(strain) - reference_strain) * 1e6
+    difference = (np.asarray(strain) - np.asarray(reference_strain)) * 1e6
     return angle, difference[:, (0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1)]
 
 
@@ -161,7 +167,7 @@ def test_complete_counts(complete_bed, width, tolerance):
     before = np.array([fn._cache_size() for fn in kernels])
     chunks = stream_sparse(bed["path"], bed["ybinedges"], "rot_center", "dty", 4096, dtype=np.float64)
     fit = solve.refine_map(None, None, start, bed, bed["geom"], chunks=chunks, rel_width=width, reach=6,
-                           tolerance=tolerance, epsilon=0.1, etacut=0)
+                           tolerance=tolerance, epsilon=0.1, etacut=0, block_size=BLOCK)
     print(f"width {width}, cap {tolerance}, outer steps {len(fit['changes'])}, final change "
           f"{fit['changes'][-1]:.5g} ({fit['changes_sd'][-1]:.5g} sd)")
     assert np.all(np.array([fn._cache_size() for fn in kernels]) - before <= 1)
@@ -172,3 +178,71 @@ def test_complete_counts(complete_bed, width, tolerance):
     err = _errors(fit["polar_rotation"], fit["effective_strain"], *truth)
     assert np.median(err[0]) <= np.median(initial[0]) / 3
     assert np.mean(err[1] ** 2) < np.mean(initial[1] ** 2)
+
+
+def test_paired_recording_fit(complete_bed, tmp_path, monkeypatch, record_property):
+    """Same Poisson exposures through complete and grouped sparse files on the n=7 disk."""
+    full = complete_bed
+    # Apply the bed's segmentation to the very same integer photons, one scan row at a time.
+    path = copyfile(full["path"], tmp_path / "cut.h5")
+    photons = 0
+    with h5py.File(path, "r+") as scans:
+        for r, (omega, dty) in enumerate(zip(full["omega"], full["dty"])):
+            _, n = _finish_row(scans, r, 1, omega, dty, full["det_shape"], 1, 3)
+            photons += n
+    cut = {**full, "path": str(path), "photons": photons}
+    start = {**full["entries"], "ubi": full["reference_ubi"]}
+    truth = full["true_rotation"], full["true_strain"]
+    table = {}
+    fits = {}
+    cost = {}
+    models = []
+    deficit = solve.recording.deficit_statistics
+
+    def observe(entries, *args, **kwargs):
+        models.append((np.asarray(entries["ubi"]), np.asarray(entries["density"])))
+        return deficit(entries, *args, **kwargs)
+
+    monkeypatch.setattr(solve.recording, "deficit_statistics", observe)
+    for label, bed, threshold, pixels in (
+        ("complete", full, 0, 1),
+        ("cut_raw", cut, 0, 1),
+        ("cut_corrected", cut, 1, 3),
+    ):
+        chunks = stream_sparse(bed["path"], bed["ybinedges"], "rot_center", "dty", 4096, dtype=np.float64)
+        fit = solve.refine_map(
+            None,
+            None,
+            start,
+            {**bed, "cut": threshold, "pixels_in_spot": pixels, "min_value": 1e-3},
+            bed["geom"],
+            chunks=chunks,
+            rel_width=0.025,
+            etacut=0,
+            block_size=BLOCK,
+        )
+        assert fit["converged"] and not np.any(fit["flagged"]), (label, fit["status"])
+        assert fit["deficit"].shape == fit["residual"].shape == (len(fit["wrow"]), 5)
+        if threshold:
+            assert len(models) == len(fit["timings"]["deficit"]) == len(fit["pcg"]) > 1
+            np.testing.assert_array_equal(models[0][1], np.ones(len(start["ubi"])))
+            assert np.any(models[1][0] != models[0][0]) and np.any(models[1][1] != models[0][1])
+            assert np.any(fit["deficit_fraction"] > 0)
+        else:
+            assert not models and not fit["timings"]["deficit"]
+            np.testing.assert_array_equal(fit["deficit"], 0.0)
+        fits[label] = fit["polar_rotation"], fit["effective_strain"]
+        cost[label] = {**fit["timings"], "pcg": [item["iterations"] for item in fit["pcg"]], "photons": bed["photons"]}
+        angle, strain = _errors(*fits[label], *truth)
+        da, de = _errors(*fits[label], *fits["complete"])
+        table[label] = {}
+        for grain in [*np.unique(bed["grain"]), "all"]:
+            ix = slice(None) if grain == "all" else bed["grain"] == grain
+            table[label][str(grain)] = [float(np.sqrt(np.mean(a[ix] ** 2))) for a in (angle, strain, da, de)]
+    print("Paired recording RMS [truth deg, truth microstrain, complete deg, complete microstrain]")
+    print(json.dumps(table))
+    print("Paired recording cost")
+    print(json.dumps(cost))
+    record_property("paired_recording_rms", json.dumps(table))
+    assert table["cut_corrected"]["all"][2] < table["cut_raw"]["all"][2]
+    assert table["cut_corrected"]["all"][3] < table["cut_raw"]["all"][3]

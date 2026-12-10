@@ -207,12 +207,12 @@ def _total(stack: list) -> jax.Array:
 
 
 def map_statistics(
-    chunks: Iterable[tuple], geom: dict, system: dict, n_rows: int, reach: float, block_size: int = 65536
+    chunks: Iterable[tuple], geom: dict, system: dict, n_rows: int, reach: float = 6, block_size: int = 65536
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Read each lit entry's five statistics and their within-window plug-in Poisson covariance.
+    """Read each distinct window's five statistics and within-window plug-in Poisson covariance.
 
-    Supply the fixed window arrays ``row`` (sorted), ``src``, ``centre``, ``wcov`` and source
-    ``branch`` in ``system``. Only cells of the same row and branch within ``reach`` Mahalanobis
+    Supply the fixed window arrays ``wrow`` (sorted), ``wbranch``, ``centre`` and ``wcov``
+    in ``system``. Only cells of the same row and branch within ``reach`` Mahalanobis
     widths contribute. Negative scan rows are skipped. Individual chunks can mix or revisit rows.
 
     An unscaled :func:`anri.io.imaged11.stream_sparse` chunk is (slow, fast, omega, row, count)
@@ -224,7 +224,7 @@ def map_statistics(
     For raw count N > 0 and corrected value v = value / LP, one photon contributes
     a = phi * (v / N) * f, with Gaussian weight phi and the five features f of :eq:`rf-round`.
     The outputs sum N * a and N * outer(a, a), respectively. A zero count contributes zero.
-    They have shapes [lit entries, 5] and [lit entries, 5, 5], both float64. The covariance
+    They have shapes [windows, 5] and [windows, 5, 5], both float64. The covariance
     assumes independent Poisson cells and returns the diagonal window blocks of :eq:`rf-box-cov`.
 
     Cell blocks are padded. Dense hash buckets use smaller fixed blocks to bound the number of
@@ -232,16 +232,16 @@ def map_statistics(
     """
     if n_rows < 1 or block_size < 1 or not np.isfinite(reach) or reach < 0:
         raise ValueError("n_rows and block_size must be positive and reach finite and nonnegative")
-    rows = np.asarray(system["row"])
+    rows = np.asarray(system["wrow"])
     if np.any(rows[1:] < rows[:-1]) or np.any((rows < 0) | (rows >= n_rows)):
         raise ValueError("system rows must be sorted and in range")
     bounds = np.searchsorted(rows, np.arange(n_rows + 1))
-    src, branch = np.asarray(system["src"]), np.asarray(system["branch"])
+    branch = np.asarray(system["wbranch"])
     centres, covs = np.asarray(system["centre"], np.float64), np.asarray(system["wcov"], np.float64)
-    if src.shape != rows.shape or centres.shape != (len(rows), 3) or covs.shape != (len(rows), 3, 3):
-        raise ValueError("supply a source, centre and covariance for each lit entry")
-    if np.any((branch != 0) & (branch != 1)) or np.any((src < 0) | (src >= len(branch))):
-        raise ValueError("invalid source or branch index")
+    if branch.shape != rows.shape or centres.shape != (len(rows), 3) or covs.shape != (len(rows), 3, 3):
+        raise ValueError("supply one branch, centre and covariance per window")
+    if np.any((branch != 0) & (branch != 1)):
+        raise ValueError("invalid window branch")
     branch = branch.astype(np.int32, copy=False)
 
     # Carry pairs of equally deep block sums, also for rows revisited later in the stream.
@@ -256,7 +256,7 @@ def map_statistics(
             a, b = bounds[r : r + 2]
             if a == b:
                 continue
-            grid = jax.device_put(_row_grid(centres[a:b], covs[a:b], branch[src[a:b]], reach))
+            grid = jax.device_put(_row_grid(centres[a:b], covs[a:b], branch[a:b], reach))
             size = min(block_size, max(1, 65536 // grid[3].shape[1]))
             stack: list = []
             for block in _cell_blocks(parts, size):

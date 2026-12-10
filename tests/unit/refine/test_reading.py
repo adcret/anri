@@ -6,7 +6,7 @@ import numpy as np
 from anri.fwd.render import make_row, render_peaks
 from anri.geom.detector import detector_basis_vectors_lab
 from anri.maths.utils import float64
-from anri.refine import moments, reading
+from anri.refine import catalogue, moments, reading
 
 
 def _geom():
@@ -41,9 +41,8 @@ def _system():
     return {
         "centre": centres,
         "wcov": root @ root.transpose(0, 2, 1) + 0.008**2 * np.eye(3),
-        "row": np.repeat([0, 2], 4),
-        "src": np.array([2, 1, 0, 3, 1, 2, 3, 0]),
-        "branch": np.array([1, 1, 0, 0]),
+        "wrow": np.repeat([0, 2], 4),
+        "wbranch": np.array([0, 1, 1, 0, 1, 0, 0, 1]),
     }
 
 
@@ -52,11 +51,11 @@ def _brute(chunk, count, geom, system, reach):
     g, corrected = map(np.asarray, moments.cell_readings(slow, fast, omega, value, geom))
     # With beam along x, vertical axis and this detector basis, positive lab y is branch 1.
     branch = fast > 256
-    stats = np.zeros((len(system["row"]), 5))
+    stats = np.zeros((len(system["wrow"]), 5))
     var = np.zeros((len(stats), 5, 5))
     for cell, measured in enumerate(count):
         for i, centre in enumerate(system["centre"]):
-            if row[cell] != system["row"][i] or branch[cell] != system["branch"][system["src"][i]] or measured == 0:
+            if row[cell] != system["wrow"][i] or branch[cell] != system["wbranch"][i] or measured == 0:
                 continue
             d = g[cell] - centre
             z = d @ np.linalg.solve(system["wcov"][i], d)
@@ -92,13 +91,13 @@ def test_random_rows_branches_monitor_and_covariance():
 
 def test_wide_single_branch_matches_dense_windows_and_reuses_compile(caplog):
     geom, system = _geom(), _system()
-    system["branch"][:] = 1
+    system["wbranch"][:] = 1
     s, f, om, row, count = _cells(3, 36)
     chunk = s, 256 + abs(f - 256), om, row, count
     reach, size = 1000, 8
     stats, _ = reading.map_statistics([chunk], geom, system, 3, reach, size)
     dense = moments.scan_statistics([chunk], geom, system["centre"], system["wcov"], 3, size)
-    ref = dense[system["row"], np.arange(len(stats))]
+    ref = dense[system["wrow"], np.arange(len(stats))]
     np.testing.assert_allclose(stats, ref, rtol=0, atol=36 * np.finfo(float).eps * np.max(abs(ref)))
     # Different pixels, counts, chunk lengths, and number of padded blocks.
     chunk2 = tuple(x[:-3] for x in (s + 1, chunk[1], om - 1, row, 2 * count))
@@ -115,7 +114,7 @@ def test_outside_window_and_empty_stream():
     g, _ = moments.cell_readings(s, f, om, np.ones(1), geom)
     centre = np.asarray(g) + [0.005, 0, 0]
     # Inside the broad bounding ball, outside the narrow semiaxis.
-    system = {"row": [0], "src": [0], "branch": [1], "centre": centre, "wcov": [np.diag([1e-6, 1e-2, 1e-2])]}
+    system = {"wrow": [0], "wbranch": [1], "centre": centre, "wcov": [np.diag([1e-6, 1e-2, 1e-2])]}
     for chunks in ([(s, f, om, np.array([0]), np.array([9.0]))], []):
         stats, var = reading.map_statistics(chunks, geom, system, 1, 2.0, 8)
         np.testing.assert_array_equal(stats, np.zeros((1, 5)))
@@ -134,9 +133,8 @@ def test_large_padded_block_matches_repeated_recorded_cells():
     # The third cell sits exactly on its window's truncation surface.
     centre[2, 2] += 0.125
     system = {
-        "row": row[:3],
-        "src": np.arange(3),
-        "branch": [0, 1, 1],
+        "wrow": row[:3],
+        "wbranch": [0, 1, 1],
         "centre": centre,
         "wcov": np.tile(0.0625**2 * np.eye(3), (3, 1, 1)),
     }
@@ -197,14 +195,13 @@ def test_pixel_from_each_renderer_branch():
     assert np.all(g_lab[:, 1] < 0)
     np.testing.assert_array_equal(reading.branch_of(g_lab, geom), [0, 1])
     # Identical reciprocal windows on both branches. A pixel lights only its own.
-    system = {
-        "row": [0, 0],
-        "src": [1, 0],
-        "branch": [1, 0],
-        "centre": np.tile([0.25, 0, 0.25], (2, 1)),
-        "wcov": np.tile(0.01**2 * np.eye(3), (2, 1, 1)),
-    }
+    # Three identical indexed populations on both branches. Each test photon has exactly
+    # one eligible (centre, covariance) reading, regardless of how many populations emit there.
+    system = catalogue.windows(
+        {"row": np.zeros(6, int), "src": np.arange(6)},
+        {"branch": np.tile([0, 1], 3), "g0": np.tile([0.25, 0, 0.25], (6, 1))}, 0.01 / np.hypot(0.25, 0.25),
+    )
     for branch in range(2):
         chunk = tuple(x[branch : branch + 1] for x in (s, f, om, np.zeros(2, int), np.ones(2)))
         stats, _ = reading.map_statistics([chunk], geom, system, 1, 3, 2)
-        assert stats[branch, 0] > 0 and stats[1 - branch, 0] == 0
+        assert np.count_nonzero(stats[:, 0]) == 1 and stats[branch, 0] > 0

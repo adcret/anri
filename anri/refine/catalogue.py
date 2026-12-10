@@ -262,38 +262,74 @@ def lit_entries(entries: dict, sources: dict, hkls: ArrayLike, f2: ArrayLike, om
     return {"row": row_id[use], "src": src[use].astype(np.int32), "mass": mass[use], "mean": mean[use], "cov": cov[use]}
 
 
-def windows(lit: dict, sources: dict, rel_width: float) -> tuple[np.ndarray, np.ndarray]:
-    """Return fixed indexed centres and isotropic covariances in squared reciprocal angstroms."""
-    centre = np.asarray(sources["g0"], float)[lit["src"]]
+def windows(lit: dict, sources: dict, rel_width: float, merge: float = 0.25) -> dict:
+    """Partition indexed vectors in each row and branch on the grid of :eq:`rf-map-operator`."""
     if not np.isfinite(rel_width) or rel_width <= 0:
         raise ValueError("rel_width must be finite and positive")
+    if not np.isfinite(merge) or merge < 0:
+        raise ValueError("merge must be finite and nonnegative")
+    g = np.asarray(sources["g0"], float)[lit["src"]]
+    length = np.linalg.norm(g, axis=1)
+    if np.any(~np.isfinite(length) | (length == 0)):
+        raise ValueError("lit indexed vectors must be finite and nonzero")
+    row = np.asarray(lit["row"], np.int32)
+    branch = np.asarray(sources["branch"], np.int32)[lit["src"]]
+    group = 2 * row.astype(np.int64) + branch
+    key = g
+    if merge and len(g):
+        occupied, index = np.unique(group, return_inverse=True)
+        index = index.ravel()
+        smallest = np.full(len(occupied), np.inf)
+        np.minimum.at(smallest, index, length)
+        pitch = merge * rel_width * smallest[index] / np.sqrt(3)
+        key = np.rint(g / pitch[:, None])
+    _, first, win, count = np.unique(
+        np.column_stack((group, key)), axis=0, return_index=True, return_inverse=True, return_counts=True
+    )
+    win = win.ravel().astype(np.int32)
+    # Sum offsets so a set of identical indexed vectors keeps its centre bit for bit.
+    offset = np.zeros((len(first), 3))
+    np.add.at(offset, win, g - g[first][win])
+    centre = g[first] + offset / count[:, None]
     variance = (rel_width * np.linalg.norm(centre, axis=1)) ** 2
-    return centre, variance[:, None, None] * np.eye(3)
+    if np.any(~np.isfinite(variance) | (variance == 0)):
+        raise ValueError("the merged window must have a finite, positive width")
+    return {
+        "win": win,
+        "wrow": row[first],
+        "wbranch": branch[first],
+        "centre": centre,
+        "wcov": variance[:, None, None] * np.eye(3),
+    }
 
 
-def neighbours(lit: dict, sources: dict, centre: ArrayLike, wcov: ArrayLike, reach: float) -> np.ndarray:
+def neighbours(lit: dict, sources: dict, windows: dict, reach: float) -> np.ndarray:
     """Find lit means inside each same-row, same-branch ellipsoid, in ascending lit-entry order."""
     if not np.isfinite(reach) or reach < 0:
         raise ValueError("reach must be finite and nonnegative")
-    c, w = np.asarray(centre, float), np.asarray(wcov, float)
+    c, w = windows["centre"], windows["wcov"]
     mean, row = np.asarray(lit["mean"], float), np.asarray(lit["row"])
     branch = np.asarray(sources["branch"])[lit["src"]]
-    group = np.lexsort((branch, row))
-    breaks = np.flatnonzero((np.diff(row[group]) != 0) | (np.diff(branch[group]) != 0)) + 1
-    members = [np.empty(0, np.int32)] * len(row)
-    for ids in np.split(group, breaks):
-        if not len(ids):
+    group = 2 * row + branch
+    order = np.argsort(group, kind="stable")
+    wgroup = 2 * windows["wrow"] + windows["wbranch"]
+    members = [np.empty(0, np.int32)] * len(c)
+    for window_ids in np.split(np.arange(len(c)), np.flatnonzero(np.diff(wgroup)) + 1):
+        if not len(window_ids):
             continue
+        key = wgroup[window_ids[0]]
+        lo, hi = np.searchsorted(group, [key, key + 1], sorter=order)
+        ids = order[lo:hi]
         tree = KDTree(mean[ids])
         # Bounding sphere from the largest principal variance, then the window's exact ellipsoid.
-        radius = reach * np.sqrt(np.linalg.eigvalsh(w[ids])[:, -1])
+        radius = reach * np.sqrt(np.linalg.eigvalsh(w[window_ids])[:, -1])
         radius *= 1 + 8 * np.finfo(float).eps  # round the bounding sphere outwards; the ellipsoid decides
-        whiten = np.linalg.inv(np.linalg.cholesky(w[ids]))
-        for i, r, transform in zip(ids, radius, whiten):
+        whiten = np.linalg.inv(np.linalg.cholesky(w[window_ids]))
+        for i, r, transform in zip(window_ids, radius, whiten):
             cand = ids[tree.query_ball_point(c[i], np.nextafter(r, np.inf))]
             delta = (mean[cand] - c[i]) @ transform.T
             members[i] = np.sort(cand[np.einsum("ij,ij->i", delta, delta) <= reach**2]).astype(np.int32)
-    nbr = np.full((len(row), max(map(len, members), default=0)), -1, np.int32)
+    nbr = np.full((len(c), max(map(len, members), default=0)), -1, np.int32)
     for i, group in enumerate(members):
         nbr[i, : len(group)] = group
     return nbr
@@ -301,9 +337,18 @@ def neighbours(lit: dict, sources: dict, centre: ArrayLike, wcov: ArrayLike, rea
 
 def assemble(reference_ubi: ArrayLike, entries: dict, hkls: ArrayLike, f2: ArrayLike, omega: ArrayLike, dty: ArrayLike,
              geom: dict, det_shape: tuple[int, int], window: tuple[int, int, int], min_mass: float, batch: int,
-             rel_width: float, reach: float, etacut: float = 0.2) -> dict:  # fmt: skip
-    """Build the source table and sparse window geometry at the current trial UBIs."""
+             rel_width: float, reach: float = 6, etacut: float = 0.2, merge: float = 0.25) -> dict:  # fmt: skip
+    """Build the source, lit-entry and measurement tables before reading data.
+
+    Each lit entry (``row``, ``src``) contributes unit-volume ``mass``, ``mean`` and ``cov``.
+    Its ``win`` index identifies one fixed measurement (``wrow``, ``wbranch``, ``centre``, ``wcov``).
+    The centre uses the indexed vectors and the merge grid of :eq:`rf-map-operator`. Read
+    cells out to ``reach`` window widths. Each measurement's ``nbr`` lists lit-entry indices
+    out to one further width, padded with -1.
+    """
+    if not np.isfinite(reach) or reach < 0:
+        raise ValueError("reach must be finite and nonnegative")
     source = sources(reference_ubi, hkls)
     lit = lit_entries(entries, source, hkls, f2, omega, dty, geom, det_shape, window, min_mass, batch, etacut)
-    centre, wcov = windows(lit, source, rel_width)
-    return {**source, **lit, "centre": centre, "wcov": wcov, "nbr": neighbours(lit, source, centre, wcov, reach)}
+    measurement = windows(lit, source, rel_width, merge)
+    return {**source, **lit, **measurement, "nbr": neighbours(lit, source, measurement, reach + 1)}

@@ -3346,12 +3346,33 @@ window widths, recording and geometry still set physical precision. If the mean 
 leaves the domain of invertible orientation-preserving deformations, the iteration stops with the
 projected linear result. Reaching the iteration budget is reported as an unfinished solve.
 
-**The map's operator.** Window :math:`i` sees only its own row and Ewald branch. Sum :eq:`rf-window-block` over
-its truncated neighbours :math:`\mathcal N_i` (:eq:`rf-truncate`). For entry :math:`j` of population :math:`k=k(j)`, put
+**The map's operator.** **Definition:** Before reading data, partition the indexed vectors of the lit entries
+in each row and Ewald branch on a Cartesian grid. Round each coordinate to the nearest multiple of
+:math:`\mathtt{merge}\,\sigma_{\min}/\sqrt{3}` (ties to even), where :math:`\sigma_{\min}` is the smallest
+indexed window sd in that row and branch. The default merge fraction is 0.25. The cell diagonal bounds
+the distance between members.
+At zero merge group exactly equal vectors. Window :math:`i` is centred on the unweighted mean :math:`\vec c_i`
+of its members and has isotropic sd :math:`\mathtt{rel\_width}|\vec c_i|`. Keep these windows fixed.
+Each supplies one five-component reading and one covariance. Identical windows repeated :math:`d` times
+would multiply their contribution to the normal by :math:`d` despite having identical photon noise.
+Distinct windows that overlap still have the cross covariance of :eq:`rf-box-cov` when they share photons.
+
+The renderer also uses a finite patch of raw pixels and frames per source. Recentring that patch by rounding
+can exchange edge cells discontinuously. For complete counts, when an explicit absolute tolerance calls
+for further iterations after the noise-scaled mean step has converged, fix the patch origins for the remaining
+moment renders. Integrate the current moving peak on those cells. This removes changes of integration domain
+from the final step test. The finite patch omits light beyond its edges. For censored counts the
+moment and recording-deficit renders both centre their raw patches on the current model.
+
+Sum :eq:`rf-window-block` over the lit entries :math:`\mathcal N_i` in the same row and branch whose starting
+light means lie within :math:`\mathtt{reach}+1` window sds. Read cells out to :math:`\mathtt{reach}` (default 6)
+(:eq:`rf-truncate`). For entry :math:`j` of population :math:`k=k(j)`, put
 :math:`l=|\vec c_i|`, :math:`\vec d=\vec m_j-\vec c_i`, :math:`H=S_j+W_i`, :math:`\vec s=W_iH^{-1}\vec d`
 and :math:`P=W_iH^{-1}S_j`, with :math:`S_j,W_i` the light and window covariances. Write
 :math:`\vec u_j=D_k\vec g_j`, :math:`q_j=\vec g_j^T E_k\vec g_j`, and use stars for the same projections of the
-intensive anchor. With corrected mass :math:`m_j` per unit volume, :eq:`rf-kernel-exact` gives
+intensive anchor. These projections use the source's indexed :math:`\vec g_j`. The five features and their
+normalisation use the measurement centre :math:`\vec c_i`. With corrected mass :math:`m_j` per unit volume,
+:eq:`rf-kernel-exact` gives
 
 .. math::
     :label: rf-map-operator

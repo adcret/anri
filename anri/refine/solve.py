@@ -11,9 +11,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
-from anri.fwd.render import _phase_jax, make_row, render_peaks
+from anri.fwd.render import _phase_jax, make_row, render_peaks, window_origins
 from anri.maths.utils import float64
-from anri.refine import block, catalogue, moments, rays, reading
+from anri.refine import block, catalogue, moments, rays, reading, recording
 from anri.refine import map as refmap
 
 
@@ -149,6 +149,12 @@ def _solve_frozen(
         def normal(v: jax.Array) -> jax.Array:
             return (gram @ v.ravel()).reshape(v.shape)
     else:
+        # A window permutation cancels in A.T M A. Pack similar row lengths together once
+        # outside PCG, so wholly padded slots skip the Gaussian solves for a whole chunk.
+        order = jnp.argsort(jnp.sum(system["nbr"] >= 0, axis=1))
+        system = {**system, **{k: system[k][order] for k in ("centre", "wcov", "nbr")}}
+        metric = metric[order]
+
         def normal(v: jax.Array) -> jax.Array:
             y = refmap.forward(v, anchor, system, chunk)
             return refmap.transpose(_mv(metric, y), anchor, system, len(x), chunk)
@@ -157,29 +163,11 @@ def _solve_frozen(
     return x + dx, info
 
 
-def _window_groups(system: dict, n_rows: int) -> tuple:
-    """Equal indexed centres in one row and branch have exactly the same width, neighbours and response."""
-    bounds = np.searchsorted(system["row"], np.arange(n_rows + 1))
-    representatives = []
-    group = np.empty(len(system["row"]), np.int32)
-    count = 0
-    for lo, hi in zip(bounds[:-1], bounds[1:]):
-        keys = np.column_stack((system["branch"][system["src"][lo:hi]], system["centre"][lo:hi]))
-        _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
-        representatives.append(lo + first)
-        group[lo:hi] = count + inverse.ravel()
-        count += len(first)
-    return np.concatenate(representatives), group
-
-
 @partial(jax.jit, static_argnames="chunk")
-def _rhs(system: dict, anchor: jax.Array, w: jax.Array, stats: jax.Array, group: jax.Array,
+def _rhs(system: dict, anchor: jax.Array, metric: jax.Array, stats: jax.Array,
          x: jax.Array, chunk: int) -> jax.Array:  # fmt: skip
-    # Subtract at the warm start before weighting. Duplicate observations still contribute
-    # individually, even when supplied statistics or weights differ between equal windows.
     predicted = refmap.forward(x, anchor, system, chunk)
-    delta = _mv(w.swapaxes(1, 2), _mv(w, stats - predicted[group]))
-    return refmap.transpose(jax.ops.segment_sum(delta, group, len(predicted)), anchor, system, len(x), chunk)
+    return refmap.transpose(_mv(metric, stats - predicted), anchor, system, len(x), chunk)
 
 
 def _render_plan(system: dict, omega: np.ndarray, dty: np.ndarray, batch: int) -> tuple:
@@ -198,16 +186,19 @@ def _render_plan(system: dict, omega: np.ndarray, dty: np.ndarray, batch: int) -
 
 @partial(jax.jit, static_argnames=("window", "det_shape"))
 def _render_lit(plan: tuple, source: dict, entries: dict, hkls: jax.Array, f2: jax.Array,
-                geom: dict, window: tuple, det_shape: tuple) -> tuple:  # fmt: skip
+                geom: dict, window: tuple, det_shape: tuple, support_ubi: jax.Array | None = None) -> tuple:  # fmt: skip
     """Re-render only the original row/source pairs. All intermediates with a pixel axis are batch-local."""
     rows, omega, row_ids, ids, take = plan
 
     def render(args: tuple) -> tuple:
         r, s = args
         row = jax.tree_util.tree_map(lambda a: a[r], rows)
-        fr, px, light, _ = render_peaks(
-            source["pop"][s], source["refl"][s], source["branch"][s], entries, hkls, f2, geom, row, window, det_shape
-        )
+        ids = source["pop"][s], source["refl"][s], source["branch"][s]
+        args = hkls, f2, geom, row, window, det_shape
+        origins = None
+        if support_ubi is not None:
+            origins = window_origins(*ids, {**entries, "ubi": support_ubi}, *args)
+        fr, px, light, _ = render_peaks(*ids, entries, *args, origins=origins)
         return moments.rendered_sources(fr, px, light, omega[r], det_shape[1], geom, source["g0"][s])
 
     outputs = jax.lax.map(render, (row_ids, ids))
@@ -237,7 +228,8 @@ _read_physical = jax.jit(jax.vmap(rays._physical))
 
 def refine_map(
     stats: ArrayLike | None, var: ArrayLike | None, start: dict, scan: dict, geom: dict, *,
-    rel_width: float, reach: float, tolerance: float | None = None, epsilon: float = 0.1, max_outer: int = 50,
+    rel_width: float, reach: float = 6, merge: float = 0.25, tolerance: float | None = None, epsilon: float = 0.1,
+    max_outer: int = 50,
     min_mass: float = 1e-7, etacut: float = 0.2, batch: int = 32, chunk: int = 256,
     block_size: int = 4096, delay: int = 10, max_iter: int = 2000, chunks: Iterable | None = None,
     log: Callable | None = None,
@@ -249,13 +241,18 @@ def refine_map(
     window and det_shape, as for :func:`anri.refine.catalogue.assemble`. Arrays stats and var must match
     that catalogue's window order. Alternatively pass both as None and supply a one-pass sparse cell
     iterable via chunks, including raw counts for monitor-normalised data as for reading.map_statistics.
+    For censored counts set scan's cut and pixels_in_spot. At every outer step the current
+    volumes and UBIs predict the missing light, added to the readings before weighting. Optional
+    min_value, max_frames, mask, transmission and monitor_scale follow recording.deficit_statistics.
 
     Each change in a component of the mean reciprocal deformation must be within epsilon times its
     local standard deviation under the weights, estimated from the inverse preconditioner block.
-    A supplied tolerance also caps its absolute change. Nonpositive
+    A supplied tolerance also caps its absolute change. For complete counts, if only that cap remains
+    to be met, the final iterations integrate on fixed raw renderer cells (:eq:`rf-map-operator`). Nonpositive
     volumes and improper means retain the previous renderer mean. The physical readouts use the local
-    block rank, which cannot diagnose dependencies between populations. The residual is W (A x - stats)
-    at the last solved linearisation. Timings are wall seconds, including compilation and device work.
+    block rank, which cannot diagnose dependencies between populations. The returned deficit, missing
+    count fraction and residual W (A x - stats - deficit) use the last solved linearisation and window order.
+    Timings are wall seconds, including compilation and device work.
     """
     if not (np.isfinite(epsilon) and epsilon > 0) or (
         tolerance is not None and not (np.isfinite(tolerance) and tolerance > 0)
@@ -279,7 +276,7 @@ def refine_map(
     begin = perf_counter()
     system = catalogue.assemble(refs, entries, scan["hkls"], scan["f2"], scan["omega"], scan["dty"], geom,
                                 tuple(scan["det_shape"]), tuple(scan["window"]),
-                                min_mass, batch, rel_width, reach + 1, etacut)
+                                min_mass, batch, rel_width, reach, etacut, merge)
     fit, _ = _fit_catalogue(system, entries, scan, geom, stats, var, chunks, begin=begin, report=report,
                             reach=reach, epsilon=epsilon, tolerance=tolerance, batch=batch, chunk=chunk,
                             block_size=block_size, delay=delay, max_iter=max_iter, max_outer=max_outer)
@@ -298,33 +295,27 @@ def _fit_catalogue(
     omega, dty = (np.asarray(scan[k], np.float64) for k in ("omega", "dty"))
     window, shape = (tuple(scan[k]) for k in ("window", "det_shape"))
     timings: dict = {"outer": []}
-    length = len(system["row"])
+    length = len(system["centre"])
     if length == 0:
         raise ValueError("no lit measurement windows in the scan")
     with float64():
-        unique, group_of_window = _window_groups(system, len(omega))
-        repeat = jnp.asarray(group_of_window)
-        fixed = {k: system[k][unique] for k in ("centre", "wcov", "nbr")}
         plan = _render_plan(system, omega, dty, batch)
         sources = jax.device_put({k: system[k] for k in ("g0", "pop", "refl", "branch")})
-        operator = refmap._arrays({**system, **fixed})
+        operator = refmap._arrays(system)
         ent, h, f = _phase_jax(entries, scan["hkls"], scan["f2"])
         geo = jax.device_put(geom)
         timings["catalogue"] = perf_counter() - begin
-        report(f"Catalogue {timings['catalogue']:.3f} s, {length} windows ({len(unique)} distinct), "
+        report(f"Catalogue {timings['catalogue']:.3f} s, {len(system['src'])} lit entries, {length} windows, "
                f"{system['nbr'].shape[1]} neighbour slots")
 
         begin = perf_counter()
         if chunks is not None:
-            measured = {**system, **fixed, "row": system["row"][unique], "src": system["src"][unique]}
-            s, v = reading.map_statistics(chunks, geom, measured, len(omega), reach, block_size)
-            stats, var = s[group_of_window], v[group_of_window]
-        if np.shape(stats) != (length, 5) or np.shape(var) != (length, 5, 5):
+            stats, var = reading.map_statistics(chunks, geom, system, len(omega), reach, block_size)
+        if stats is None or var is None or np.shape(stats) != (length, 5) or np.shape(var) != (length, 5, 5):
             raise ValueError("stats and var must match the fixed catalogue's windows")
         data = jnp.asarray(stats, jnp.float64)
-        w, feature_nulls = _whiten(jnp.asarray(var, jnp.float64), data, operator["centre"][repeat],
-                                   operator["wcov"][repeat])
-        metric = jax.ops.segment_sum(w.swapaxes(1, 2) @ w, repeat, len(unique))
+        w, feature_nulls = _whiten(jnp.asarray(var, jnp.float64), data, operator["centre"], operator["wcov"])
+        metric = w.swapaxes(1, 2) @ w
         metric.block_until_ready()
         timings["reading"] = perf_counter() - begin
         report(f"Reading and whitening {timings['reading']:.3f} s")
@@ -334,6 +325,18 @@ def _fit_catalogue(
         group, share = jnp.arange(n, dtype=jnp.int32), jnp.ones(n)
         x = jnp.zeros((n, 16)).at[:, 0].set(1)
         changes, changes_sd, history = [], [], []
+        cut, pixels = scan.get("cut", 0), scan.get("pixels_in_spot", 1)
+        if not np.isfinite(cut) or cut < 0 or not isinstance(pixels, (int, np.integer)) or pixels > 3:
+            raise ValueError("supply a finite nonnegative cut and an integer group size of at most 3")
+        censored = cut >= 1 or pixels > 1
+        polish = tolerance is not None and not censored
+        recording_options = {k: scan[k] for k in ("min_value", "max_frames", "transmission", "monitor_scale", "mask")
+                             if k in scan}
+        corrected = data
+        loss = np.broadcast_to(np.float64(0), (length, 5))
+        fraction = np.zeros(length)
+        support_ubi = None
+        timings["deficit"] = []
         status = "outer iteration limit"
         for step in range(1, max_outer + 1):
             report(f"Outer {step} started")
@@ -343,13 +346,30 @@ def _fit_catalogue(
                 x = x.at[:, 1:].set(anchor)
             # assemble already rendered this exact start at unit volume.
             if step > 1 or initial_mean is not None:
-                mass, mean, cov = _render_lit(plan, sources, {**ent, "ubi": ubi}, h, f, geo, window, shape)
+                # With an absolute cap use one kernel shape before and after fixing the raw cells.
+                support = ubi if polish and support_ubi is None else support_ubi
+                mass, mean, cov = _render_lit(plan, sources, {**ent, "ubi": ubi}, h, f, geo, window, shape, support)
                 operator.update(mass=mass, mean=mean, cov=cov)
+            volume = x[:, 0]
+            if censored:
+                tick = perf_counter()
+                loss, fraction = recording.deficit_statistics(
+                    {**entries, "ubi": ubi, "density": volume}, scan["hkls"], scan["f2"], omega, dty, geom,
+                    shape, window, system, reach, cut, pixels, batch=batch, block_size=block_size, **recording_options,
+                )
+                corrected = data + loss
+                timings["deficit"].append(perf_counter() - tick)
             normal = refmap.normal_blocks(anchor, operator, n, metric, chunk)
             inverse, nulls, eigenvalues, weakest = _preconditioner(normal)
-            rhs = _rhs(operator, anchor, w, data, repeat, x, chunk)
+            rhs = _rhs(operator, anchor, metric, corrected, x, chunk)
             x, info = _solve_frozen(operator, anchor, metric, rhs, x, inverse, epsilon, chunk, delay, max_iter)
             state, invalid, change, change_sd = _update_mean(x, state, inverse)
+            if censored:
+                # The deficit also changes with volume. Check this extra renderer coordinate
+                # in its own local sd and stop if a proposed density cannot emit physical light.
+                dv = jnp.abs(x[:, 0] - volume)
+                change_sd = jnp.maximum(change_sd, (dv / jnp.where(dv == 0, 1, jnp.sqrt(inverse[:, 0, 0]))).max())
+                info = {**info, "invalid_renderer": invalid.any()}
             change, change_sd, info = jax.device_get((change, change_sd, info))
             changes.append(float(change))
             changes_sd.append(float(change_sd))
@@ -361,18 +381,25 @@ def _fit_catalogue(
             if not info["converged"]:
                 status = "PCG iteration limit" if info["iterations"] >= max_iter else "PCG breakdown"
                 break
+            if info.get("invalid_renderer", False):
+                status = "invalid recording model"
+                break
             if change_sd <= epsilon and (tolerance is None or change <= tolerance):
                 status = "converged"
                 break
+            if polish and change_sd <= epsilon and support_ubi is None:
+                support_ubi = ubi
+                report("Fixing raw integration cells for the absolute tolerance")
 
         determined = nulls == 0
         physical = _read_physical(x, jnp.broadcast_to(determined[:, None], x.shape))
-        residual = _mv(w, refmap.forward(x, anchor, operator, chunk)[repeat] - data)
+        residual = _mv(w, refmap.forward(x, anchor, operator, chunk) - corrected)
         return {
             **physical, "x": x, "render_mean": state, "locally_determined": determined,
             "flagged": invalid | ~determined, "null_directions": nulls, "discarded_features": feature_nulls,
             "normal_eigenvalues": eigenvalues, "weakest_direction": weakest,
-            "row": system["row"], "src": system["src"], "residual": residual,
+            "row": system["row"], "src": system["src"], "win": system["win"], "wrow": system["wrow"],
+            "wbranch": system["wbranch"], "residual": residual, "deficit": loss, "deficit_fraction": fraction,
             "changes": np.asarray(changes), "changes_sd": np.asarray(changes_sd), "pcg": history, "timings": timings,
-            "converged": status == "converged", "status": status,
+            "fixed_render_support": support_ubi is not None, "converged": status == "converged", "status": status,
         }, (operator, anchor, metric)

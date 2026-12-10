@@ -59,14 +59,17 @@ def _forward(x: jax.Array, anchor: jax.Array, system: dict, chunk: int) -> jax.A
     def one(batch: jax.Array) -> jax.Array:
         window, neighbours = _window_chunk(system, batch, chunk)
 
-        def add(total: jax.Array, entries: jax.Array) -> tuple:
+        def contribute(total: jax.Array, entries: jax.Array) -> jax.Array:
             k, J = _pairs(system, anchor, window, entries)
             # Only the volume column, one repeated three-vector and one packed quadratic form are nonzero.
             z = x[k]
             first = jnp.einsum("bij,bj->bi", z[:, 1:10].reshape(-1, 3, 3), J[:, 1, 1:4])
             second = jnp.sum(z[:, 10:] * J[:, 4, 10:], axis=1)
             delta = jnp.concatenate((jnp.zeros_like(z[:, :1]), first, second[:, None]), axis=1)
-            return total + (z[:, :1] * J[:, :, 0] + delta), None
+            return total + (z[:, :1] * J[:, :, 0] + delta)
+
+        def add(total: jax.Array, entries: jax.Array) -> tuple:
+            return jax.lax.cond((entries >= 0).any(), contribute, lambda t, _: t, total, entries), None
 
         return jax.lax.scan(add, jnp.zeros((chunk, 5), x.dtype), neighbours)[0]
 
@@ -79,8 +82,8 @@ def forward(x: ArrayLike, anchor: ArrayLike, system: dict, chunk: int = 4096) ->
     Supply [populations, 16] integrated moments in :func:`anri.refine.rays.fit`'s order and
     [populations, 15] intensive anchor moments. In ``system``, ``pop`` maps sources to populations,
     ``g0`` holds their indexed vectors and ``src`` maps lit entries to sources. Each entry supplies
-    a nonzero window ``centre`` and positive definite covariance ``wcov``, and its light's corrected
-    ``mass``, ``mean`` and ``cov`` per unit population volume. Its ``nbr`` row lists entries of its own
+    its light's corrected ``mass``, ``mean`` and ``cov`` per unit population volume. Each distinct
+    window supplies a nonzero ``centre`` and positive definite ``wcov``. Its ``nbr`` row lists entries of its own
     translation row and branch inside the reach, padded with -1. Zero mass contributes no light.
     At most ``chunk`` windows evaluate one neighbour slot at a time.
     """
@@ -103,14 +106,17 @@ def _accumulate(
     def one(total: jax.Array, batch: jax.Array) -> tuple:
         window, neighbours = _window_chunk(system, batch, chunk)
 
-        def add(acc: jax.Array, entries: jax.Array) -> tuple:
+        def contribute(acc: jax.Array, entries: jax.Array) -> jax.Array:
             k, J = _pairs(system, anchor, window, entries)
             jt = J.swapaxes(1, 2)
             if r is None:
                 values = jt @ (J if metric is None else metric[window] @ J)
             else:
                 values = (jt @ r[window, :, None])[..., 0]
-            return acc.at[k].add(values), None
+            return acc.at[k].add(values)
+
+        def add(acc: jax.Array, entries: jax.Array) -> tuple:
+            return jax.lax.cond((entries >= 0).any(), contribute, lambda t, _: t, acc, entries), None
 
         return jax.lax.scan(add, total, neighbours)[0], None
 

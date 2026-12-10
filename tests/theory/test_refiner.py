@@ -270,7 +270,12 @@ def test_map_operator():
     length = c.norm()
     x = sp.Matrix(sp.symbols("x:16"))
     anchor = sp.Matrix([1, *sp.symbols("a:15")])
-    target = sp.Matrix([1, *sp.symbols("t:4")])
+    # Evaluate the measured features at the Gaussian product mean c+s and covariance P.
+    # A merged window can be offset from every source, so g and c are independent symbols.
+    shift = vec("s")
+    trace = sp.Symbol("trP")
+    mu = c + shift
+    target = sp.Matrix([1, *((mu - c) / length), (mu.dot(mu) + trace - c.dot(c)) / length**2])
     w = sp.Symbol("w", positive=True)
 
     def projections(z):
@@ -285,17 +290,46 @@ def test_map_operator():
     B = w * complete.jacobian(x)
     J = B + (w * target - B * anchor) * sp.eye(16)[0, :]
     u0, q0 = projections(anchor)
-    reduced = w * (v * target + sp.Matrix([0, *((u - v * u0) / length), (q - v * q0) / length**2]))
+    tau = sp.Matrix([1, *(shift / length), (shift.dot(2 * c + shift) + trace) / length**2])
+    reduced = w * (v * tau + sp.Matrix([0, *((u - v * u0) / length), (q - v * q0) / length**2]))
     assert is_zero(J * x - reduced)
 
 
 def test_map_operator_code():
-    """Compare all three map actions with independent dense contractions of the reference pair blocks."""
+    """Contract independent Gaussian-product moments at merged windows offset from every source."""
     from anri.refine import map as refmap
-    from tests.unit.refine.test_map import dense_pairs, map_example
+    from tests.unit.refine.test_map import map_example
 
     system, anchor, x, r, metric = map_example(37)
-    i, j, k, J = dense_pairs(system, anchor)
+    keep = [0, 4, 6, 9]
+    r, metric = r[keep], metric[keep]
+    system.update(
+        centre=system["centre"][keep] + [0.02, -0.04, 0.01], wcov=system["wcov"][keep], nbr=system["nbr"][keep]
+    )
+    i, slot = np.nonzero(system["nbr"] >= 0)
+    j = system["nbr"][i, slot]
+    src = system["src"][j]
+    k = system["pop"][src]
+    J = np.zeros((len(i), 5, 16))
+    basis = np.eye(16)
+    D = basis[:, 1:10].reshape(-1, 3, 3)
+    xx, yy, zz, yz, xz, xy = basis[:, 10:].T
+    E = np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]).transpose(2, 0, 1)
+    for t, (m, entry, source) in enumerate(zip(i, j, src)):
+        c, W = system["centre"][m], system["wcov"][m]
+        g, S, mu = system["g0"][source], system["cov"][entry], system["mean"][entry]
+        precision = np.linalg.inv(W) + np.linalg.inv(S)
+        posterior = np.linalg.inv(precision)
+        shift = posterior @ np.linalg.solve(S, mu - c)
+        length = np.linalg.norm(c)
+        delta = mu - c
+        weight = system["mass"][entry] * np.sqrt(np.linalg.det(W) / np.linalg.det(W + S))
+        weight *= np.exp(-0.5 * delta @ np.linalg.solve(W + S, delta))
+        J[t, 1:4] = (D @ g).T / length
+        J[t, 4] = (E @ g) @ g / length**2
+        J[t, :, 0] = np.r_[1, shift / length, (shift @ (2 * c + shift) + np.trace(posterior)) / length**2]
+        J[t, :, 0] -= J[t, :, 1:] @ anchor[k[t]]
+        J[t] *= weight
     # Absolute products bound cancellation in each contraction. The pair's Gaussian involves 3x3 solves
     # and determinants. The dense and streamed contractions also round their inner and accumulation sums.
     cond = max(np.linalg.cond(system["wcov"]).max(), np.linalg.cond(system["wcov"][i] + system["cov"][j]).max())

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from contextlib import ExitStack
 from functools import partial
+from pathlib import Path
 from tempfile import TemporaryFile
 from time import perf_counter
 
@@ -29,6 +31,17 @@ def log(message):
     print(f"{perf_counter() - BEGIN:8.2f}s {message}", flush=True)
 
 
+def save(path, n, result):
+    """Checkpoint completed runs in a plotting file shared by the independent study invocations."""
+    if path is None:
+        return
+    data = json.loads(path.read_text()) if path.exists() else {}
+    data.setdefault(str(n), {}).update(result)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, allow_nan=False, indent=1) + "\n")
+    temporary.replace(path)
+
+
 def peak_gib():
     import resource
 
@@ -44,13 +57,15 @@ def poisson(chunks, seed):
         yield tuple(x[keep] for x in (*fields, counts))
 
 
+def strains_microstrain(tensors):
+    return 1e6 * np.asarray(tensors)[:, (0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1)]
+
+
 def readouts(physical, bed):
     """Rotation-vector error about truth in fixed sample axes and six strain component errors."""
     r = np.asarray(physical["polar_rotation"]) @ bed["true_rotation"].swapaxes(1, 2)
     e = np.asarray(physical["effective_strain"]) - bed["true_strain"]
-    return np.column_stack(
-        (Rotation.from_matrix(r).as_rotvec(degrees=True), 1e6 * e[:, (0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1)])
-    )
+    return np.column_stack((Rotation.from_matrix(r).as_rotvec(degrees=True), strains_microstrain(e)))
 
 
 def groups(bed):
@@ -80,7 +95,7 @@ def make_catalogue(bed, width, reach):
         1e-7,
         32,
         width,
-        reach + 1,
+        reach,
         etacut=0,
     )
     log(
@@ -201,11 +216,29 @@ def noise_table(bed, expected, seeds, predictions):
         "grain | rotation [deg]: start noiseless seed_bias scatter pred total pred/scatter | "
         "strain [microstrain]: start noiseless seed_bias scatter pred total pred/scatter"
     )
+    table, components = {}, {}
     for label, ix in groups(bed):
         columns = np.array([rms(a[ix]) for a in (start, expected, bias, spread, prediction)] + [rms(seeds[:, ix])])
         for_print = np.vstack((columns, columns[4] / columns[3])).T
         print(label, " | ".join(" ".join(f"{v:.5g}" for v in group) for group in for_print))
+        table[label] = {
+            unit: {
+                key: float(v) if np.isfinite(v) else None
+                for key, v in zip(("start", "noiseless", "seed_bias", "scatter", "predicted", "total", "ratio"), values)
+            }
+            for unit, values in zip(("rotation_deg", "strain_microstrain"), for_print)
+        }
+        pred = np.sqrt(np.mean(prediction[ix] ** 2, axis=0))
+        components[label] = {"predicted": pred.tolist(), "scatter": None, "ratio": None}
+        if len(seeds) > 1:
+            sd = np.sqrt(np.mean(spread[ix] ** 2, axis=0))
+            components[label].update(scatter=sd.tolist(), ratio=(pred / sd).tolist())
+    if len(seeds) > 1:
+        print("predicted / scatter | rot x y z | strain xx yy zz yz xz xy")
+        for label, values in components.items():
+            print(label, *(f"{v:.4f}" for v in values["ratio"]))
     sys.stdout.flush()
+    return {"accuracy": table, "components": components}
 
 
 def bias_line(name, errors):
@@ -246,15 +279,12 @@ def direct_fit(bed, system, cells, reach, epsilon):
     """Small-system reference, summing cell blocks at the same pairs and with the same PCG as the Gaussian fit."""
     refs = bed["reference_ubi"]
     n = len(refs)
-    uniq, group = solve._window_groups(system, len(bed["omega"]))
-    unique = {**system, **{k: system[k][uniq] for k in ("centre", "wcov", "nbr", "src", "row")}}
-    data, var = reading.map_statistics(cells, bed["geom"], unique, len(bed["omega"]), reach, 4096)
-    w = np.asarray(solve.whiteners(var[group], data[group], system["centre"], system["wcov"]))
-    metric = np.zeros((len(uniq), 5, 5))
-    np.add.at(metric, group, w.swapaxes(1, 2) @ w)
+    data, var = reading.map_statistics(cells, bed["geom"], system, len(bed["omega"]), reach, 4096)
+    w = np.asarray(solve.whiteners(var, data, system["centre"], system["wcov"]))
+    metric = w.swapaxes(1, 2) @ w
     weight = sparse.block_diag(metric, format="csr")
-    win, slot = np.nonzero(unique["nbr"] >= 0)
-    s = system["src"][unique["nbr"][win, slot]]
+    win, slot = np.nonzero(system["nbr"] >= 0)
+    s = system["src"][system["nbr"][win, slot]]
     k = system["pop"][s]
     rows = [make_row(o, y) for o, y in zip(bed["omega"], bed["dty"])]
     ent, h, f = _phase_jax(bed["entries"], bed["hkls"], bed["f2"])
@@ -264,7 +294,7 @@ def direct_fit(bed, system, cells, reach, epsilon):
         ubi, anchor = solve.block._nodes(state, eye, refs, jnp.arange(n), jnp.ones(n), n)
         blocks = np.empty((len(win), 5, 16))
         for r, row in enumerate(rows):
-            for live, ids in catalogue._batches(np.flatnonzero(unique["row"][win] == r), 32):
+            for live, ids in catalogue._batches(np.flatnonzero(system["wrow"][win] == r), 32):
                 sources = s[ids]
                 windows = win[ids]
                 values = direct_pairs(
@@ -280,14 +310,14 @@ def direct_fit(bed, system, cells, reach, epsilon):
                     system["refl"][sources],
                     system["branch"][sources],
                     system["g0"][sources],
-                    unique["centre"][windows],
-                    unique["wcov"][windows],
+                    system["centre"][windows],
+                    system["wcov"][windows],
                     np.asarray(anchor)[k[ids]],
                     reach,
                 )
                 blocks[live] = np.asarray(values)[: len(live)]
         a = sparse.bsr_matrix(
-            (blocks, k, np.r_[0, np.cumsum(np.bincount(win, minlength=len(uniq)))]), shape=(5 * len(uniq), 16 * n)
+            (blocks, k, np.r_[0, np.cumsum(np.bincount(win, minlength=len(data)))]), shape=(5 * len(data), 16 * n)
         ).tocsr()
         normal = (a.T @ weight @ a).toarray()
         rhs = a.T @ (weight @ (data.ravel() - a @ np.asarray(x).ravel()))
@@ -307,6 +337,7 @@ def direct_fit(bed, system, cells, reach, epsilon):
 def bias_study(bed, cells, system, variants):
     epsilon = 0.1
     lines = []
+    catalogues = {(0.025, 6): system}
     for label, width, reach in [
         ("baseline", 0.025, 4),
         ("truth_sig0", 0.025, 4),
@@ -320,7 +351,6 @@ def bias_study(bed, cells, system, variants):
         if variants and label not in variants:
             continue
         log(f"noiseless variant {label}, epsilon={epsilon}")
-        sysmap = make_catalogue(bed, width, reach) if width != 0.025 or reach != 4 else system
         data = cells
         model = bed
         if label in ("truth_sig0", "matched_sig0"):
@@ -328,9 +358,14 @@ def bias_study(bed, cells, system, variants):
             data = expected_cells(sharp)
             if label == "matched_sig0":
                 model = sharp
-                sysmap = make_catalogue(model, width, reach)
+        if model is not bed:
+            sysmap = make_catalogue(model, width, reach)
+        else:
+            if (width, reach) not in catalogues:
+                catalogues[width, reach] = make_catalogue(bed, width, reach)
+            sysmap = catalogues[width, reach]
         if label == "direct":
-            result = direct_fit(bed, system, data, reach, epsilon)
+            result = direct_fit(bed, sysmap, data, reach, epsilon)
         else:
             initial = np.linalg.solve(bed["entries"]["ubi"], bed["reference_ubi"]) if label == "truth_start" else None
             result, _ = fit(model, sysmap, data, reach, epsilon, initial)
@@ -345,6 +380,7 @@ def bias_study(bed, cells, system, variants):
     for label, *values in lines:
         print(label, *(f"{v:.6g}" for v in values))
     sys.stdout.flush()
+    return {name: [float(v) if np.isfinite(v) else None for v in values] for name, *values in lines}
 
 
 def stored_chunks(files):
@@ -365,12 +401,12 @@ def memory_guard():
         if now - last >= 30:
             log(f"monitor CPU {process_time():.1f}s, peak RSS {peak_gib():.3f} GiB")
             last = now
-        if peak_gib() * 2**30 >= 6e9 or now - BEGIN >= 600:
+        if peak_gib() * 2**30 >= 6e9 or now - BEGIN >= 720:
             log(f"scale limit reached, elapsed {now-BEGIN:.1f}s, peak RSS {peak_gib():.3f} GiB")
             os._exit(75)
 
 
-def run(n, part, stack, variants, probe_steps):
+def run(n, part, stack, variants, probe_steps, output):
     angle = 90 if n == 7 else 180
     log(f"n={n}, phantom seed 0, omega {-angle}..{angle}, step 0.05")
     bed = _map_inputs(0, n, 400, (-angle, angle), 0.05)
@@ -397,37 +433,110 @@ def run(n, part, stack, variants, probe_steps):
     for *_, lam in replay():
         photons += lam.sum()
         size += len(lam)
-    log(
-        f"truth render {perf_counter() - tick:.3f}s, expected photons {photons:.6f}, "
-        f"cells {size}, peak={peak_gib():.3f} GiB"
-    )
-    system = make_catalogue(bed, 0.025, 4)
+    render_seconds = perf_counter() - tick
+    log(f"truth render {render_seconds:.3f}s, expected photons {photons:.6f}, cells {size}, peak={peak_gib():.3f} GiB")
+    tick = perf_counter()
+    system = make_catalogue(bed, 0.025, 6)
+    cost: dict = {
+        "truth_render_s": render_seconds,
+        "catalogue_s": perf_counter() - tick,
+        "populations": len(bed["grain"]),
+        "lit_entries": len(system["row"]),
+        "windows": len(system["wrow"]),
+        "neighbour_slots": system["nbr"].shape[1],
+        "neighbour_pairs": int(np.count_nonzero(system["nbr"] >= 0)),
+        "expected_photons": photons,
+        "cells": size,
+        "fits": {},
+    }
+    configuration = {
+        "phantom_seed": 0,
+        "omega_range_deg": [-angle, angle],
+        "omega_step_deg": 0.05,
+        "rel_width": 0.025,
+        "merge": 0.25,
+        "reach": 6,
+        "fluence": 400,
+        "epsilon": 0.1,
+    }
     if part != "bias":
-        seeds, predictions = [], []
+        save(output, n, {"configuration": configuration, "cost": cost})
+
+    def record(label, result, photons):
+        cost["fits"][label] = {
+            **result["timings"],
+            "pcg": [item["iterations"] for item in result["pcg"]],
+            "delayed_energy_squared": [item["estimate_squared"] for item in result["pcg"]],
+            "photons": photons,
+            "status": result["status"],
+            "peak_gib": peak_gib(),
+        }
+        times = result["timings"]
+        log(
+            f"{label} cost: read/whiten {times['reading']:.3f}s, outer {sum(times['outer']):.3f}s, "
+            f"PCG {cost['fits'][label]['pcg']}, peak {peak_gib():.3f} GiB"
+        )
+        save(output, n, {"cost": cost})
+
+    if part != "bias":
+        seeds, predictions, rotations, strains = [], [], [], []
         if n == 7:
             log("noiseless")
-            baseline, _ = fit(bed, system, replay(), 4)
+            baseline, _ = fit(bed, system, replay(), 6)
+            record("expected", baseline, photons)
         for seed in range(8 if n == 7 else 1):
             log(f"Poisson seed {seed}")
             counts = list(poisson(replay(), seed))
-            log(f"{sum(c[-1].sum() for c in counts)} photons")
-            result, frozen = fit(bed, system, counts, 4, max_iter=probe_steps or 2000)
+            measured = int(sum(c[-1].sum() for c in counts))
+            log(f"{measured} photons")
+            result, frozen = fit(bed, system, counts, 6, max_iter=probe_steps or 2000)
+            label = f"seed_{seed}"
+            record(label, result, measured)
             if probe_steps and result["status"] == "PCG iteration limit":
-                log(f"PCG timing probe ended after {result['pcg'][-1]['iterations']} iterations; "
-                    f"energy estimate {np.sqrt(result['pcg'][-1]['estimate_squared']):.5g}, target 0.1")
+                log(
+                    f"PCG timing probe ended after {result['pcg'][-1]['iterations']} iterations; "
+                    f"energy estimate {np.sqrt(result['pcg'][-1]['estimate_squared']):.5g}, target 0.1"
+                )
                 return
             if not result["converged"] or np.any(result["flagged"]):
                 raise RuntimeError("Poisson fit: " + result["status"])
             seeds.append(readouts(result, bed))
+            if seed == 0:
+                # The full-turn fit may finish before a scale budget expires on its noiseless control.
+                by_grain = {grain: list(rms(seeds[-1][ix])) for grain, ix in groups(bed)}
+                save(output, n, {"cost": cost, "seed_0_rms": by_grain["all"], "seed_0_rms_by_grain": by_grain})
+            log(f"seed {seed} rotation/strain RMS {rms(seeds[-1])}")
+            rotations.append(Rotation.from_matrix(np.asarray(result["polar_rotation"])).as_rotvec(degrees=True))
+            strains.append(strains_microstrain(result["effective_strain"]).tolist())
+            tick = perf_counter()
             predictions.append(predicted(result, frozen, bed))
+            cost["fits"][label]["coupled_sd_s"] = perf_counter() - tick
         if n != 7:
             log("noiseless")
-            baseline, _ = fit(bed, system, replay(), 4)
+            baseline, _ = fit(bed, system, replay(), 6)
+            record("expected", baseline, photons)
         if not baseline["converged"] or np.any(baseline["flagged"]):
             raise RuntimeError("noiseless fit: " + baseline["status"])
-        noise_table(bed, readouts(baseline, bed), seeds, predictions)
+        tables = noise_table(bed, readouts(baseline, bed), seeds, predictions)
+        if n == 7:
+            tables.update(
+                position_um=bed["pos"].tolist(),
+                grain=bed["grain"].tolist(),
+                seeds=list(range(len(seeds))),
+                rotation_deg=np.asarray(rotations).tolist(),
+                strain_microstrain=strains,
+                truth_rotation_deg=Rotation.from_matrix(bed["true_rotation"]).as_rotvec(degrees=True).tolist(),
+                truth_strain_microstrain=strains_microstrain(bed["true_strain"]).tolist(),
+                rotation_error_frame="log(R_fit @ R_truth.T), degrees, sample axes",
+                components_order=["rx", "ry", "rz", "xx", "yy", "zz", "yz", "xz", "xy"],
+                errors=np.asarray(seeds).tolist(),
+                predicted_sd=np.asarray(predictions).tolist(),
+            )
+        save(output, n, {**tables, "cost": cost})
     if n == 7 and part != "noise":
-        bias_study(bed, cells, system, variants)
+        save(output, n, {"bias_control_columns": ["rotation_rms_deg", "rotation_max_deg",
+                                                  "strain_rms_microstrain", "strain_max_microstrain"],
+                         "bias_controls": bias_study(bed, cells, system, variants)})
 
 
 if __name__ == "__main__":
@@ -436,6 +545,7 @@ if __name__ == "__main__":
     parser.add_argument("--part", choices=("all", "noise", "bias"), default="all")
     parser.add_argument("--variants", nargs="+", help="select individual noiseless controls")
     parser.add_argument("--probe-steps", type=int, help="cap PCG for a scale timing probe; omit for a full solve")
+    parser.add_argument("--output", type=Path, help="checkpoint tables and per-population results as JSON")
     args = parser.parse_args()
     utils.setup(2)
     BEGIN = perf_counter()
@@ -444,4 +554,4 @@ if __name__ == "__main__":
 
         Thread(target=memory_guard, daemon=True).start()
     with float64(), ExitStack() as stack:
-        run(args.n, args.part, stack, args.variants, args.probe_steps)
+        run(args.n, args.part, stack, args.variants, args.probe_steps, args.output)

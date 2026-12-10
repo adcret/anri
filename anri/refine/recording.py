@@ -52,12 +52,12 @@ def _blocks(frame: np.ndarray, pixel: np.ndarray, light: np.ndarray, cells: tupl
 
 def deficit_statistics(
     entries: dict | list, hkls: np.ndarray | list, f2: np.ndarray | list, omega: np.ndarray, dty: np.ndarray,
-    geom: dict, det_shape: tuple[int, int], window: tuple[int, int, int], system: dict, reach: float, cut: float,
-    pixels_in_spot: int, *, batch: int = 256, block_size: int = 4096, min_value: float = 0.0,
+    geom: dict, det_shape: tuple[int, int], window: tuple[int, int, int], system: dict, reach: float = 6, cut: float = 0,
+    pixels_in_spot: int = 1, *, batch: int = 256, block_size: int = 4096, min_value: float = 0.0,
     transmission: np.ndarray | None = None, monitor_scale: np.ndarray | None = None, mask: np.ndarray | None = None,
     max_frames: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
-    """Return expected missing statistics [L, 5] and the missing fraction of model counts [L].
+    """Return expected missing statistics [windows, 5] and the missing fraction per window.
 
     Add the first result to the recorded statistics before applying their whitener. The fraction
     uses the complete rendered light in the same truncated row/branch window, with zero returned
@@ -87,7 +87,7 @@ def deficit_statistics(
             raise ValueError("frame factors must match the motor grids")
     if mask is not None and np.shape(mask) != tuple(det_shape):
         raise ValueError("mask must match the raw detector shape")
-    rows = np.asarray(system["row"])
+    rows = np.asarray(system["wrow"])
     if np.any(rows[1:] < rows[:-1]) or np.any((rows < 0) | (rows >= len(omega))):
         raise ValueError("system rows must be sorted and in range")
     if not np.isfinite(reach) or reach < 0:
@@ -104,7 +104,7 @@ def deficit_statistics(
             raise ValueError("supply entries, hkls and f2 for each phase")
         phases = list(zip(entries, hkls, f2))
     bounds = np.searchsorted(rows, np.arange(len(omega) + 1))
-    src, branch = np.asarray(system["src"]), np.asarray(system["branch"])
+    branch = np.asarray(system["wbranch"])
     centres, wcov = np.asarray(system["centre"]), np.asarray(system["wcov"])
     with float64():
         device_phases = []
@@ -136,18 +136,12 @@ def deficit_statistics(
                 return
             scale = np.ones_like(lam) if monitor_scale is None else monitor_scale[r][frame]
             cells = (slow, fast, omega[r, frame], scale)
-            # Grain-mean indexing often repeats the identical window for many lit populations.
-            # Build the grid once per distinct measurement, keeping every source in the render.
-            c, w, br = centres[a:b], wcov[a:b], branch[src[a:b]]
-            _, idx, inverse = np.unique(
-                np.column_stack((br, c, w.reshape(-1, 9))), axis=0, return_index=True, return_inverse=True
-            )
-            grid = jax.device_put(reading._row_grid(c[idx], w[idx], br[idx], reach))
+            grid = jax.device_put(reading._row_grid(centres[a:b], wcov[a:b], branch[a:b], reach))
             size = min(block_size, max(1, 65536 // grid[3].shape[1]))  # same pair budget as the data reader
             stack: list = []
             for coords, patches in _blocks(frame, pixel, lam, cells, det_shape, size):
                 reading._add_partial(stack, _read_losses(coords, patches, geo, grid, reach**2, cut, pixels_in_spot))
-            sums = np.asarray(reading._total(stack))[inverse.ravel()]
+            sums = np.asarray(reading._total(stack))[: b - a]
             deficit[a:b] = sums[:, :5]
             np.divide(sums[:, 0], sums[:, 5], out=share[a:b], where=sums[:, 5] > 0)
 
