@@ -10,11 +10,258 @@ import numpy as np
 import sympy as sp
 from sympy.polys.matrices import DomainMatrix
 
-from tests.theory.common import cayley, gauss_integral, is_zero, rounds_to, rz, skew, vec
+from tests.theory.common import cayley, gauss_integral, is_zero, rounds_to, rz, skew, tol, vec
 
 
 def _mat(name: str) -> sp.Matrix:
     return sp.Matrix(3, 3, lambda i, j: sp.Symbol(f"{name}{i}{j}", real=True))
+
+
+def test_cell_readings_code():
+    """rf-statistic: build both unit rays, the polarisation basis and the sample's lab axes independently."""
+    from anri.refine.moments import cell_readings
+
+    q = sp.Rational
+    beam = sp.Matrix([q(3, 5), q(4, 5), 0])
+    z = sp.Matrix([0, 0, 1])
+    eh = z.cross(beam)
+    left = sp.Matrix([[q(4, 5), 0, q(3, 5)], [0, 1, 0], [-q(3, 5), 0, q(4, 5)]])
+    right = sp.Matrix([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+    geom = {"k_in_lab": np.asarray(beam, float).ravel(), "frame": {"R_L": np.array(left, float),
+            "R_A": np.array(right, float)}, "pol_factor": 1 / 3, "wavelength": 0.25,
+            "det_trans": np.array([[0, 0, 1], [0, 2, 0], [3, 0, 0]]),
+            "x_distance_shift": np.array([10, 0, 0]), "beam_cen_shift": np.zeros(3)}  # fmt: skip
+    slow, fast, omega, counts = [1, 2], [4, -2], [47, -60], [11, 13]
+    vectors, intensities = cell_readings(slow, fast, omega, counts, geom)
+    assert vectors.dtype == intensities.dtype == np.float64
+    for i, (s, f, om, n) in enumerate(zip(slow, fast, omega, counts)):
+        ray = sp.Matrix([10, 2 * f, 3 * s]).normalized()
+        inv_lorentz = abs((left * z).dot(beam.cross(ray)))
+        pol = q(2, 3) * (1 - ray.dot(eh) ** 2) + q(1, 3) * (1 - ray.dot(beam.cross(eh)) ** 2)
+        R = left * rz(sp.rad(om)) * right
+        expected = 4 * R.T * (ray - beam)
+        # Two normalisations and three small matrix products; the ray difference can cancel.
+        np.testing.assert_allclose(vectors[i], np.array(expected.evalf(50), float).ravel(), **tol(2 * 4, n=32))
+        # The triple product subtracts unit-vector products and the polarisation is a divisor.
+        np.testing.assert_allclose(
+            intensities[i], float((n * inv_lorentz / pol).evalf(50)), **tol(n / float(pol) ** 2, n=32)
+        )
+
+
+def test_window_statistics_code():
+    """rf-statistic in rf-round's basis against exact rational sums, including a pure rotation and a dark cell."""
+    from anri.refine.moments import window_statistics
+
+    q = sp.Rational
+    centre = sp.Matrix([q(1, 2), 0, 0])
+    gs = [cayley(sp.Matrix([0, 0, q(1, 128)])) * centre, centre * q(10000, 10001), centre]
+    weights = [q(3, 4), q(1, 8), 0]
+    counts = [7, 11, 13]
+    sums = sp.zeros(5, 1)
+    for g, w, n in zip(gs, weights, counts):
+        sums += w * n * sp.Matrix([1, *((g - centre) / centre.norm()), g.dot(g) / centre.dot(centre) - 1])
+    got = window_statistics(
+        np.array([list(v) for v in gs], float), counts, np.array(centre, float).ravel(), np.array(weights, float)
+    )
+    # Input coordinates round before differencing: scale the error by uncentred vector lengths and total light.
+    scale = sum(float(w * n) * (1 + float(g.norm() / centre.norm())) ** 2 for g, w, n in zip(gs, weights, counts))
+    np.testing.assert_allclose(got, np.array(sums.evalf(50), float).ravel(), **tol(scale))
+    assert got.dtype == np.float64
+
+
+def test_complete_ray():
+    """Derive a single source's three feature sums directly from two differently deformed sub-volumes."""
+    g0, c = vec("h"), vec("c")
+    v, w = sp.symbols("v:2", positive=True), sp.Symbol("w", positive=True)
+    Fs = [_mat("F0"), _mat("F1")]
+    D = sum((vv * (F - sp.eye(3)) for vv, F in zip(v, Fs)), sp.zeros(3))
+    E = sum((vv * (F.T * F - sp.eye(3)) for vv, F in zip(v, Fs)), sp.zeros(3))
+    gs = [F * g0 for F in Fs]
+    V = sum(v)
+    assert is_zero(sum((w * vv * (g - c) for vv, g in zip(v, gs)), sp.zeros(3, 1)) - w * (V * (g0 - c) + D * g0))
+    assert is_zero(
+        sum(w * vv * (g.dot(g) - c.dot(c)) for vv, g in zip(v, gs))
+        - w * (V * (g0 - c).dot(g0 + c) + (g0.T * E * g0)[0])
+    )
+
+
+def test_complete_ray_code():
+    """Apply the coefficient block to independent exact sub-volume moments, compared to a direct photon sum."""
+    from anri.refine.rays import design
+
+    q = sp.Rational
+    c, h = sp.Matrix([q(1, 2), 0, 0]), sp.Matrix([q(1, 2), q(1, 32), -q(1, 64)])
+    F = sp.Matrix([[q(51, 50), q(1, 17), q(-1, 19)], [q(2, 13), 1, q(1, 11)], [0, q(-1, 15), q(99, 100)]])
+    G = cayley(sp.Matrix([q(1, 23), q(-1, 21), q(1, 20)]))
+    a, b, weight = q(2, 3), q(1, 7), q(4, 5)
+    vol = a + b
+    D, E = a * F + b * G - vol * sp.eye(3), a * F.T * F + b * G.T * G - vol * sp.eye(3)
+    coeff = np.array([vol, *D, *[E[i, j] for i, j in [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)]]], float)
+    A = np.asarray(design(np.array(h, float).ravel(), float(weight), np.array(c, float).ravel()))
+    expected = sp.zeros(5, 1)
+    for subvol, g in ((a, F * h), (b, G * h)):
+        expected += weight * subvol * sp.Matrix([1, *((g - c) / c.norm()), g.dot(g) / c.dot(c) - 1])
+    # This includes the dot with 16 rounded coefficients, and the reference-centre subtraction.
+    scale = np.max(abs(A) @ abs(coeff)) + float(vol * weight * (1 + h.norm() / c.norm()) ** 2)
+    np.testing.assert_allclose(A @ coeff, np.array(expected.evalf(50), float).ravel(), **tol(scale, n=32))
+
+
+def test_position_design_code():
+    """Intersect the two rational Bragg rays with the inclined plane x-y/5=10, then read the mixed light."""
+    from anri.refine.rays import position_design
+
+    q, eye = sp.Rational, sp.eye(3)
+    beam = eye[:, 0]
+    centres = sp.Matrix([q(-1, 3), q(2, 5), q(1, 5)])
+    origins = [sp.Matrix([q(1, 4), q(-1, 3), q(1, 5)]), sp.zeros(3, 1)]
+    directions = [sp.Matrix([q(2, 3), q(1, 3), q(2, 3)]), sp.Matrix([q(3, 5), q(-4, 5), 0])]
+    angles, weights = [90, 0], [q(3, 4), q(5, 6)]
+    F = sp.Matrix([[1, q(1, 15), 0], [0, 1, q(-1, 20)], [q(1, 12), 0, q(21, 20)]])
+    D, E = F - eye, F.T * F - eye
+    unknown = np.array([1, *D, *(E[i, j] for i, j in [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)])], float)
+    geom = {"k_in_lab": [1, 0, 0], "wavelength": 0.5, "pol_factor": 0.5,
+            "frame": {"R_L": np.eye(3), "R_A": np.eye(3)},
+            "det_trans": [[0, 0.2, 1], [0, 1, 0], [1.5, 0, 0]], "beam_cen_shift": [-2, 3, 0],
+            "x_distance_shift": [10, 0, 0]}  # fmt: skip
+
+    def lp(ray):
+        return (3 * (1 - ray[1] ** 2) + (1 - ray[2] ** 2)) / (4 * abs(ray[1]))
+
+    def features(g):
+        return sp.Matrix([1, *((g - centres) / centres.norm()), g.dot(g) / centres.dot(centres) - 1])
+
+    hs, answers = [], []
+    normal = sp.Matrix([1, q(-1, 5), 0])
+    for pos, ray, angle, w in zip(origins, directions, angles, weights):
+        R = rz(sp.rad(angle))
+        h = 2 * R.T * (ray - beam)
+        hit = pos + ray * (10 - normal.dot(pos)) / normal.dot(ray)
+        seen = hit.normalized()
+        ha = 2 * R.T * (seen - beam)
+        hs.append(list(h))
+        answers.append(w * lp(ray) / lp(seen) * (features(ha) + features(F * h) - features(h)))
+    got = np.asarray(position_design(np.array(hs, float), np.array(weights, float), np.array(centres, float).ravel(),
+                                     np.array([list(x) for x in origins], float), angles, geom))  # fmt: skip
+    for coeff, expected in zip(got, answers):
+        # Plane intersection, ray normalisation, LP division, then the 16-term contraction.
+        scale = np.linalg.norm(np.abs(coeff) @ np.abs(unknown)) + 2 / float(centres.norm()) ** 2
+        np.testing.assert_allclose(coeff @ unknown, np.array(expected.evalf(50), float).ravel(), **tol(scale, n=64))
+
+
+def test_effective_stretch():
+    """Work from the direct deformation of two sub-volumes with independent proper rotations."""
+    a, b, d = sp.symbols("a b d", positive=True)
+    orientation = rz(sp.Symbol("t", real=True))
+    U = orientation * sp.diag(a, b, d) * orientation.T
+    weights = sp.symbols("w:2", positive=True)
+    # From the deformed direct and reciprocal bases' duality D.T F = I.
+    metrics = []
+    for axis in (sp.Matrix([1, 2, 0]), sp.Matrix([0, 1, -2])):
+        R = cayley(axis)
+        F = R * orientation * sp.diag(1 / a, 1 / b, 1 / d) * orientation.T
+        assert is_zero((R * U).T * F - sp.eye(3))
+        metrics.append(F.T * F)
+    C = sum((v * c for v, c in zip(weights, metrics)), sp.zeros(3)) / sum(weights)
+    assert is_zero(U * C * U - sp.eye(3))  # U is SPD, hence the unique inverse positive square root
+
+
+def test_effective_stretch_code():
+    """Direct basis with oblique principal axes, and a known proper rotation, independent of the fit."""
+    import jax.numpy as jnp
+
+    from anri.maths.utils import float64
+    from anri.refine.rays import _physical
+
+    q = sp.Rational
+    R, Z = cayley(sp.Matrix([q(1, 13), q(1, 7), -q(1, 19)])), cayley(sp.Matrix([q(1, 3), 0, q(1, 7)]))
+    U = Z * sp.diag(q(1003, 1000), q(99, 100), q(1001, 1000)) * Z.T
+    F = (R * U).inv().T
+    V = q(7, 5)
+    D, E = V * (F - sp.eye(3)), V * (F.T * F - sp.eye(3))
+    packed = [V, *D, *[E[i, j] for i, j in [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)]]]
+    with float64():
+        got = _physical(jnp.array(np.asarray(packed, float)), jnp.ones(16, bool))
+    # Backward errors of a 3x3 symmetric eigensolve and SVD; propagation through inverses is bounded by cond(U)^2.
+    scale = np.linalg.cond(np.array(U, float)) ** 2
+    for name, value in (("polar_rotation", R), ("effective_strain", U - sp.eye(3)), ("reciprocal_metric", F.T * F)):
+        np.testing.assert_allclose(got[name], np.array(value.evalf(50), float), **tol(scale, n=48))
+
+
+def test_source_moments_code():
+    """Compare centred reductions with direct uncentred rational first and second moments."""
+    from anri.refine.moments import source_moments
+
+    q = sp.Rational
+    g = sp.Matrix([[1, 0, q(1, 7)], [q(8, 7), q(1, 13), 0], [1, q(1, 11), q(2, 7)]])
+    w = sp.Matrix([q(1, 3), q(1, 6), q(2, 5)])
+    mass = sum(w)
+    mean = g.T * w / mass
+    cov = g.T * sp.diag(*w) * g / mass - mean * mean.T
+    result = source_moments(np.asarray(g, float), np.array(w, float).ravel(), [1.0, 0.0, 0.0])
+    # Each input rounds before differencing: use the largest uncentred second moment as scale.
+    scale = max(1.0, np.max(abs(np.asarray(g, float))) ** 2)
+    for got, want in zip(result, (float(mass), np.array(mean, float).ravel(), np.array(cov, float))):
+        np.testing.assert_allclose(got, want, **tol(scale))
+
+
+def test_window_block():
+    """Freeze the non-volume coefficients of a linear response and impose agreement at all anchor volumes."""
+    x0 = sp.Matrix([1, *sp.symbols("a:3")])
+    x = sp.Matrix(sp.symbols("x:4"))
+    v = sp.Symbol("v", positive=True)
+    b = sp.Matrix(2, 4, sp.symbols("b:8"))
+    target = sp.Matrix(sp.symbols("t:2"))
+    coeff = b.copy()
+    coeff[:, 0] = target - b[:, 1:] * x0[1:, :]
+    assert is_zero(coeff * x - (x[0] * target + b * (x - x[0] * x0)))
+    assert is_zero(coeff * (v * x0) - v * target)
+
+
+def test_window_block_code():
+    """Separate exact one-dimensional Gaussian integrals in latent coordinates; shear them into sample axes."""
+    from anri.refine.rays import design, window_design
+
+    q = sp.Rational
+    L = sp.Matrix([[1, q(1, 4), 0], [0, 1, q(1, 5)], [0, 0, 1]])  # non-commuting sample and window covariances
+    centre = sp.Matrix([q(3, 5), q(1, 10), q(-1, 5)])
+    widths, sigmas = [q(1, 20), q(1, 15), q(1, 24)], [q(1, 40), q(1, 65), q(1, 57)]
+    shifts = [q(1, 80), q(-1, 71), q(1, 97)]
+    m0 = []
+    m1 = []
+    m2 = []
+    x = sp.Symbol("x", real=True)
+    for w, s, d in zip(widths, sigmas, shifts):
+        pdf = sp.exp(-(x**2) / (2 * w**2) - (x - d) ** 2 / (2 * s**2)) / (sp.sqrt(2 * sp.pi) * s)
+        mass, first, second = [gauss_integral(pdf * x**i, x) for i in range(3)]
+        m0.append(mass)
+        m1.append(first / mass)
+        m2.append(second / mass - (first / mass) ** 2)
+    shift = L * sp.Matrix(m1)
+    cov = L * sp.diag(*m2) * L.T
+    features = sp.Matrix(
+        [
+            1,
+            *list(shift / centre.norm()),
+            (2 * centre.dot(shift) + shift.dot(shift) + sp.trace(cov)) / centre.dot(centre),
+        ]
+    )
+    volume = 3
+    target = sp.prod(m0) * volume * features
+
+    def arr(a):
+        return np.asarray(a.evalf(50), float)
+
+    W = arr(L * sp.diag(*(v**2 for v in widths)) * L.T)
+    S = arr(L * sp.diag(*(v**2 for v in sigmas)) * L.T)
+    c = arr(centre).ravel()
+    ref = c + [0.01, -0.01, 0.0]
+    anchor = np.arange(15) * 1e-4
+    block = np.asarray(window_design(ref, c, W, volume, arr(centre + L * sp.Matrix(shifts)).ravel(), S, anchor))
+    # Three-dimensional solves and determinant, plus exponentiation and one 16-term dot.
+    scale = volume * np.linalg.cond(W + S) * np.linalg.cond(W)
+    np.testing.assert_allclose(block @ np.r_[1, anchor], arr(target).ravel(), **tol(scale, n=48))
+    weight = float((volume * sp.prod(m0)).evalf(50))
+    np.testing.assert_allclose(block[:, 1:], np.asarray(design(ref, weight, c))[:, 1:], **tol(scale, n=48))
 
 
 def test_photon_moments_linear():
@@ -3372,3 +3619,84 @@ def test_mean_omega():
     assert is_zero(sp.diff(P, u) + u * P / sg**2)
     assert is_zero(sp.diff(P, u, 2) - (u**2 - sg**2) * P / sg**4)
     assert rounds_to(sp.pi / 180 * sp.Rational(1, 100) * 10**4, "1.7")
+
+
+def test_direct_anchor_code():
+    """Compare two populated sources' windows against independent unnormalised discrete photon sums."""
+    from anri.refine.rays import cell_blocks
+
+    q = sp.Rational
+    c = sp.Matrix([q(1, 2), 0, 0])
+    W = sp.diag(q(1, 25), q(1, 36), q(1, 49))
+    h = sp.Matrix([q(1, 2), q(1, 50), 0])
+    gs = [sp.Matrix([q(1, 2), q(1, 20), 0]), sp.Matrix([q(2, 5), q(1, 10), q(1, 7)])]
+    delta = [v - c for v in gs]
+    light = [sp.Integer(7), sp.Integer(2)]
+    features = [sp.Matrix([1, *list(d / c.norm()), (v.dot(v) - c.dot(c)) / c.dot(c)]) for v, d in zip(gs, delta)]
+    expected = sum(
+        (v * sp.exp(-(d.T * W.inv() * d)[0] / 2) * f for v, d, f in zip(light, delta, features)), sp.zeros(5, 1)
+    )
+    # Two equal source nodes each holding half of each cell's light for the same population.
+    ref = np.tile(np.array(h, float).ravel(), (2, 1))
+    coord = np.repeat(np.array([list(v) for v in gs], float)[None], 2, axis=0)
+    anchor = np.arange(15) * 1e-4
+    a = cell_blocks(
+        ref,
+        (coord, np.tile(np.array(light, float) / 2, (2, 1))),
+        np.tile(anchor, (2, 1)),
+        [0, 0],
+        np.array(c, float).T,
+        np.array(W, float)[None],
+        1,
+    )[0, 0]
+    scale = (
+        float(sum(light))
+        * (1 + max(float(d.norm() / c.norm()) for d in delta)) ** 2
+        * np.linalg.cond(np.array(W, float))
+    )
+    np.testing.assert_allclose(
+        np.asarray(a) @ np.r_[1, anchor], np.array(expected.evalf(50), float).ravel(), **tol(scale, n=48)
+    )
+
+
+def test_recentre_nodes():
+    """Taking a weighted mean of left-transformed direct dual bases fixes the new mean exactly."""
+    A, B, H = _mat("A"), _mat("B"), _mat("H")
+    w = sp.Symbol("w", positive=True)
+    M = w * A + (1 - w) * B
+    assert is_zero(w * H * A + (1 - w) * H * B - H * M)  # H = target @ M^-1 for nonsingular starting M
+
+
+def test_recentre_nodes_code():
+    """Compute each node's reciprocal map by transforming its direct basis and taking its dual."""
+    import jax.numpy as jnp
+
+    from anri.maths.utils import float64
+    from anri.refine.block import _nodes
+
+    q = sp.Rational
+    base = sp.Matrix([[2, 1, 0], [0, 2, 1], [0, 0, 3]])
+    D = [cayley(sp.Matrix([q(1, 17), 0, 0])), sp.diag(1, q(11, 10), 1)]
+    H = cayley(sp.Matrix([0, 0, q(1, 12)])) * sp.diag(q(999, 1000), 1, 1)
+    w = [q(1, 3), q(2, 3)]
+    mean = sum((v * d.inv().T for v, d in zip(w, D)), sp.zeros(3))
+    expected = [(H.inv().T * d).inv().T for d in D]
+    D1 = sum((v * (f - sp.eye(3)) for v, f in zip(w, expected)), sp.zeros(3))
+    E = sum((v * (f.T * f - sp.eye(3)) for v, f in zip(w, expected)), sp.zeros(3))
+    with float64():
+        ubi, anchor = _nodes(
+            jnp.array(np.array(H * mean, float)[None]),
+            jnp.array([np.array(mean.inv() * d.inv().T, float) for d in D]),
+            jnp.array(np.array(base, float)[None]),
+            jnp.array([0, 0]),
+            jnp.array(np.array(w, float)),
+            1,
+        )
+    # Composition and inversion of the reference bases amplify rounding by their norms and condition.
+    scale = max(np.linalg.cond(np.array(f, float)) * np.linalg.norm(np.array(base * f.inv(), float)) for f in expected)
+    np.testing.assert_allclose(ubi, [np.array(base * f.inv(), float) for f in expected], **tol(scale, n=32))
+    np.testing.assert_allclose(
+        anchor[0],
+        np.array([*D1, *[E[i, j] for i, j in [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)]]], float),
+        **tol(scale, n=32),
+    )

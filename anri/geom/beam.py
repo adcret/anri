@@ -159,7 +159,9 @@ def chord_table(u_max: float, shape: tuple[int, int], voxel_size: float, sigma: 
     """
     u = jnp.linspace(-u_max, 0.0, shape[0], dtype=jnp.float32)
     om = jnp.linspace(0.0, 45.0, shape[1], dtype=jnp.float32)
-    return chord_weight(u[:, None], om[None, :], voxel_size, sigma, width)
+    # Evaluate one offset against all angles. This also keeps the six quadrature nodes'
+    # axis independent of the two table axes on CPU backends for large grids.
+    return jax.vmap(lambda offset: chord_weight(offset, om, voxel_size, sigma, width))(u)
 
 
 def chord_lookup(table: jax.Array, u_max: ArrayLike, u: ArrayLike, omega: ArrayLike) -> jax.Array:

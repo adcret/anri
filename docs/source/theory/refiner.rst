@@ -138,6 +138,16 @@ centre :math:`\omega_j`, computed from the lab origin with the nominal wavelengt
 
 **Definition:** the refiner's statistics.
 
+:func:`anri.refine.moments.cell_readings` reads each cell at the lab origin with the calibrated rotation
+of its frame. It returns the sample-frame vector and the monitor-normalised recorded value divided by the
+cell's Lorentz and polarisation factors. Frame centres label the measurements; the prediction integrates the
+exposure. Use the same reading for the renderer's expected cells in :eq:`rf-render-equiv`.
+
+**Proof:** ``tests/theory/test_refiner.py::test_cell_readings_code`` (from the pixel's ray, the incident ray,
+and the rotation of the sample).
+
+**Code:** :func:`anri.refine.moments.cell_readings`.
+
 Why the factors are divided out per cell. A population's photons in a reflection are weighted by the Lorentz factor
 of each sub-volume (A3). That factor varies across the population with the sub-volume's rotation :math:`\vec{d}`,
 :math:`L \propto 1 + \vec{l}^T\vec{d}`, so the light's mean is not the volume's:
@@ -472,6 +482,69 @@ residuals :math:`\vec{e} = (\matr{I} - \matr{H})\vec{T}`, :math:`\matr{H} = \mat
 (\matr{I} - \matr{H})^T`.
 
 **Proof:** ``tests/theory/test_refiner.py::test_linear_estimator``
+
+**A reference solve for complete ray moments.** A small block can be checked before building the full
+windowed tomography. Its inputs are integrated ray statistics, each source's known coefficient
+:math:`a_{rk}` (illumination, structure factor and transmission), and its reference vector
+:math:`\vec b_{rk}`. The following operator applies when these weights are constant over the source's
+contribution or the supplied statistics have already been corrected to these ray moments. In particular,
+using the frame-centre beam weight for moving illumination would introduce the error of :eq:`rf-beam-taylor`.
+With the same fixed centre :math:`\vec c_r` as the measurements, write :math:`l=|\vec c_r|`,
+:math:`\matr D_k=\matr Y^{(1)}_k - V_k\matr I` and :math:`\matr E_k=\matr Y^C_k - V_k\matr I`. The
+five entries of row :math:`r` then obey
+
+.. math::
+    :label: rf-complete-ray
+
+    \vec T_r = \sum_k a_{rk}
+    \begin{bmatrix}
+      V_k \\
+      [V_k(\vec b_{rk}-\vec c_r)+\matr D_k\vec b_{rk}]/l \\
+      [V_k(\vec b_{rk}-\vec c_r)\cdot(\vec b_{rk}+\vec c_r)
+      +\vec b_{rk}^{T}\matr E_k\vec b_{rk}]/l^2
+    \end{bmatrix}.
+
+**Proof:** ``tests/theory/test_refiner.py::test_complete_ray`` (sum the individual photons of differently
+deformed sub-volumes), ``tests/theory/test_refiner.py::test_complete_ray_code``.
+
+**Code:** :func:`anri.refine.rays.design`.
+
+:func:`anri.refine.rays.fit` is a dense CPU-sized reference for these supplied ray moments. Its SVD reports the
+spectrum, the measured combinations of the 16 entries per population and their numerical rank. A singular value
+at or below the backward error of the matrix factorisation is numerically unresolved. The returned projection
+retains every numerically distinguishable direction. Weak directions still need the noise and bias analysis of
+:eq:`rf-smin` before an experimental precision can be claimed. Overlapping soft windows, parallax, instrumental
+binning and censored counts require their own coefficients or corrections before this complete-ray limit applies.
+
+The solve also returns its linear estimator in the original measurement units, including the optional
+whitening. :func:`anri.refine.rays.contrast` applies :eq:`rf-linear` to an explicitly chosen linear
+combination of the moments. For coefficients :math:`d` its measurement weights are
+:math:`w=A^Td`. The sampling variance is :math:`w^T\Sigma w` and an absolute bound on its systematic
+error is :math:`|w|^T\bar\Delta`. Use the full covariance if windows share photons. The numerical
+row-space check also applies to contrasts that can be measured even though their individual terms
+cannot. A nonlinear orientation or strain contrast requires its local derivative and an appropriate
+linearisation error before interpreting those bounds.
+
+**Reading a physical result.** Let the direct deformation of a sub-volume have right polar factors
+:math:`R U`, with :math:`U` symmetric positive definite. Its reciprocal deformation is
+:math:`(RU)^{-T}=R U^{-1}`. Consequently, in the sample axes of the indexed reference,
+
+.. math::
+    :label: rf-effective-stretch
+
+    C=Y^C/V=\langle U^{-2}\rangle,\qquad
+    \varepsilon_{\rm eff}=C^{-1/2}-I,\qquad
+    Q=\operatorname{polar}(Y^{(1)}/V).
+
+**Proof:** ``tests/theory/test_refiner.py::test_effective_stretch`` (the rotations cancel
+from the metric), ``tests/theory/test_refiner.py::test_effective_stretch_code``.
+
+For a common right stretch, the effective strain is exactly that stretch minus the identity for any
+distribution of rotations. When stretch varies, report the effective strain of the measured metric.
+The polar rotation describes the first moment and composes on the left of the indexed orientation.
+Its relation to the rotations' chordal mean is given by :eq:`rf-polar`.
+:func:`anri.refine.rays.fit` reports a tensor only when the linear system determines its inputs, its
+volume is positive, and the tensor has the required physical domain. The full projected moments remain available.
 
 **Cited:** the linear model of a ray's mean diffraction vector in the nine components of :math:`\matr{U}\matr{B}`,
 and its strain counterpart in the six of :math:`\varepsilon`, and their factorisation into scalar tomographic
@@ -1258,6 +1331,17 @@ cell weighted by :math:`\phi_{k,p} = \phi_k(\hat{\vec{g}}_p)`:
 
 (the basis :math:`\{1,\ \vec{g} - \vec{c}_k,\ |\vec{g} - \vec{c}_k|^2\}` spans the same statistics, :eq:`rf-features`;
 the code keeps the basis written above, in float64, :eq:`rf-round`).
+
+In the numerical basis of :eq:`rf-round` the first moment is divided by
+:math:`|\vec{c}_k|` and the metric feature by :math:`|\vec{c}_k|^2`. Form the latter's numerator as
+:math:`(\vec{g}-\vec{c}_k)\cdot(\vec{g}+\vec{c}_k)`. A cell contributes to every window covering it.
+The same function sums a block of observed cells or of one renderer source's expected cells. Its input
+window weights include any fade at unmeasured cells. Censoring changes the expectation of the recorded
+statistic as in :eq:`mom-deficit`.
+
+**Proof:** ``tests/theory/test_refiner.py::test_window_statistics_code`` (independent raw sums at 50 digits).
+
+**Code:** :func:`anri.refine.moments.window_statistics`.
 
 The soft boxes of other populations overlap it freely. Every population whose light reaches it is in its model: a
 photon of population :math:`k'` with scattering vector :math:`\vec{g}` has the weight :math:`\chi(\vec{g}) =
@@ -2063,6 +2147,43 @@ because :math:`\vec{u}\cdot\vec{T}(\vec{u}) = (\vec{u}^T\matr{A}\vec{u})(1 - |\v
 
 **Proof:** ``tests/theory/test_refiner.py::test_parallax_exact`` (the plane's intersection; the first order; the
 cubic's third-order term; :math:`\vec{u}\cdot\vec{T}`; :math:`\|[\hat{\vec{n}}]_\times\| = 1`; the number).
+
+For a paired phantom control, change only the point from which the outgoing ray intersects
+the detector. Keep the beam illumination at the true voxel, the same rotations, angular
+exposures and point-spread draws, and sum the expected counts in the resulting pixels. The
+difference of the two fits then measures the displacement through the entire reconstruction,
+including pixel rounding. For the two-voxel validation at 2 m, a 1 µm transverse offset
+subtends 0.5 µrad. At :math:`\lambda |g|=0.07` the corresponding fractional length change
+can be of order seven parts per million in one reflection. Its sign depends on the ray geometry.
+The component shifts in the fitted tensor also depend on the inversion's conditioning.
+
+**A point-source correction for complete rays.** At the indexed Bragg angle project each
+source's outgoing ray from its known lab position. Let :math:`h` be the indexed sample-frame
+vector, :math:`h_a` the vector read back from the ideal detector position using the lab origin,
+and :math:`u= LP_{\rm source}/LP_{\rm apparent}`. An undeformed point source of volume
+:math:`V` and complete-ray weight :math:`w` produces :math:`Vw LP_{\rm source}`
+photons before the apparent LP correction. Its five expected statistics are therefore exactly
+:math:`Vwu f(h_a)`, with the centred features :math:`f` of :eq:`rf-round`.
+Adding this change to the volume column of :eq:`rf-complete-ray` gives the frozen response
+
+.. math::
+    :label: rf-position-anchor
+
+    A_{\rm pos} x = B(h,wu)x + Vwu\,[f(h_a)-f(h)].
+
+**Proof:** ``tests/theory/test_refiner.py::test_parallax_exact`` (the ray from the source),
+``tests/theory/test_refiner.py::test_window_block`` (the volume-column identity),
+``tests/theory/test_refiner.py::test_position_design_code`` (independent plane intersection,
+LP correction and feature sums).
+
+**Code:** :func:`anri.refine.rays.position_design`.
+
+The measured cells still use one lab origin. The model projects each contributing source
+before adding their responses, so it needs no assignments of photons to voxels. Deformation
+columns retain the physical reference :math:`h`. This holds the displacement and LP ratio
+at the indexed ray. Changes in those quantities across a population, its illumination through
+the exposure, and the detector's finite pixels and PSF require the full rendered response
+of :eq:`rf-direct-anchor`.
 
 Background
 ----------
@@ -3133,6 +3254,98 @@ against the Gaussian of the same mass, mean and covariance, symbolic; the differ
 :math:`\ell_k` from the roots of their derivatives, at 30 digits; :math:`b^ne^{-b^2/2}`'s maxima; the coefficients on a
 line, symbolic; the Gaussian's fourth absolute moment, symbolic, and Lyapunov's inequality).
 
+For a small block, :func:`anri.refine.moments.source_moments` reads the mass, mean and covariance
+from one source's corrected cells. Supply its expected light per unit population volume. Write
+:math:`x_*` for its current moments in :eq:`rf-round`'s basis, divided by its current volume (first
+entry one). Let :math:`B` be :eq:`rf-complete-ray`'s coefficient block with weight :math:`M\phi_e`,
+and :math:`t_*` the five normalised, centred features from :eq:`rf-kernel-exact`, including the mass.
+Freezing the kernel at the current mean gives an affine response per unit volume. Multiplying back by
+the unknown volume gives its linear form in the integrated moments :math:`x`,
+
+.. math::
+    :label: rf-window-block
+
+    A x = V t_* + B(x - V x_*),\qquad
+    A = B + (t_* - B x_*) e_0^T,\qquad e_0^T x = V.
+
+**Proof:** ``tests/theory/test_refiner.py::test_window_block`` (the change of basis and the anchor),
+``tests/theory/test_refiner.py::test_window_block_code`` (an independent Gaussian integral).
+
+**Code:** :func:`anri.refine.rays.window_design`.
+
+The whole correction is a volume coefficient. Thus the anchor reproduces the predicted features
+exactly while independent changes in the first moment and the metric remain possible. When computing
+the coefficient use centred differences throughout. For a finite or faded measurement window,
+the difference between its direct sum on the renderer's cells and :math:`t_*` is available from
+:func:`anri.refine.moments.window_statistics`. This checks the Gaussian approximation on that source
+at the anchor. It does not bound changes of the sample's shape away from the anchor.
+``tests/theory/test_refiner.py::test_source_moments_code`` checks the discrete moments against direct
+sums. Empty sources have zero mass and response.
+:func:`anri.refine.moments.rendered_sources` applies this reading to a fixed-size batch from
+:func:`anri.fwd.render.render_peaks`. With distortion it adds the row and column corrections to
+the integer pixel in float64. The omega array is in file order, as are the renderer's frame indices.
+
+For a fixed small block, :func:`anri.refine.moments.soft_windows` reads every window on the same
+detector cells. :func:`anri.refine.rays.window_blocks` sums each window's source responses by
+population. Both take the same window centres and full covariance matrices. Different acquisitions
+can contribute different numbers of reflections to the same set of populations. Concatenate their
+window rows before the solve. Fixed detector fades or missing-cell masks apply to both sides.
+
+For observed data :func:`anri.refine.moments.scan_statistics` accumulates the same windows
+in each translation row from :func:`anri.io.imaged11.stream_sparse`'s float64 stream. It keeps
+the recorded distribution, including any selection already imposed by segmentation. A grouped or
+thresholded sparse scan needs a separate recording correction or bias bound.
+
+**A direct cell response for small blocks.** When every source's rendered cells fit in a batch, the
+anchor's window features and its count coefficient can be summed directly. With :math:`u_p\lambda_p`
+the corrected light per unit volume, use
+
+.. math::
+    :label: rf-direct-anchor
+
+    t_* = \sum_p u_p\lambda_p\,\phi_p f_p,\qquad
+    B = B_{\rm complete}\big((t_*)_0\big),\qquad
+    A x = Vt_* + B(x - Vx_*).
+
+**Proof:** ``tests/theory/test_refiner.py::test_window_block`` (the anchor identity holds for any
+finite measure), ``tests/theory/test_refiner.py::test_direct_anchor_code`` (exact sums on discrete cells).
+
+**Code:** :func:`anri.refine.rays.cell_blocks`.
+
+Here :math:`f_p` is the five-component centred feature in :eq:`rf-round`. This eliminates the
+Gaussian replacement error :math:`\Delta_f` of :eq:`rf-render-equiv` at the anchor, at a cost
+proportional to the number of source cells times the number of boxes. The response away from the
+anchor still freezes the weight. Changes of illumination, angular binning and window overlap require
+rebuilding it. The renderer's finite support and its representation of the sample still affect the result.
+A shared detector mask or fade can multiply the light on both sides. A nonlinear recording model
+must act on the total light of overlapping sources before their expected records can be apportioned.
+
+**Recentering an explicit source distribution.** A small calibrated block can supply a finite
+quadrature for each population's starting distribution. Each node has a position, relative volume
+:math:`p_j` (summing to one in its population), and reciprocal deformation :math:`F_j` in the
+indexed reference. Let :math:`M=\sum_j p_j F_j` be nonsingular. To evaluate the next instrument
+response at the fitted mean :math:`\widehat M`, push each node by the same map within its own population,
+
+.. math::
+    :label: rf-recentre-nodes
+
+    F'_j=\widehat M M^{-1}F_j,\qquad \sum_j p_jF'_j=\widehat M,\qquad
+    C_*'=\sum_jp_j(F'_j)^T F'_j.
+
+**Proof:** ``tests/theory/test_refiner.py::test_recentre_nodes``,
+``tests/theory/test_refiner.py::test_recentre_nodes_code``.
+
+**Code:** :func:`anri.refine.block._nodes`.
+
+Only the response uses these quadrature nodes. Each linear solve still frees the metric independently
+of the first moment. A node cloud with an inaccurate shape changes the response and its bias.
+:func:`anri.refine.block.refine` keeps the supplied windows fixed and renders every listed source in
+each supplied scan row, including its motion. Its reported step is the largest absolute change in
+any component of the mean deformation. A numerical fixed point tests the iteration only. Noise,
+window widths, recording and geometry still set physical precision. If the mean is unresolved or
+leaves the domain of invertible orientation-preserving deformations, the iteration stops with the
+projected linear result. Reaching the iteration budget is reported as an unfinished solve.
+
 The cost per iteration is set by :math:`F` and the reflections per voxel. Sub-populations per bin
 (:eq:`rf-bin-moments`) multiply :math:`F` by the bins each voxel lights. The iterations are set by the beam's
 sampling, not by the grid's size, once preconditioned.
@@ -3350,4 +3563,8 @@ What is left out
 - **A beam that is not Gaussian** (a slit-defined flat top, or a focused beam's tails) breaks (A7): the weight and
   its derivatives are then :eq:`int-profile`'s, and its tails' are not modelled.
 - **The count** (:eq:`rf-count`) is a necessary condition; the conditioning of a merged domain near it is not derived.
-- **Code**: none of the refiner is in anri yet.
+- **Code**: :mod:`anri.refine.moments` reads recorded and rendered cells. :mod:`anri.refine.rays` assembles
+  complete rays or overlapping soft windows and exposes their numerical nulls and linear contrasts.
+  :func:`anri.refine.block.refine` iterates the rendered response for a supplied small catalogue and quadrature
+  (:doc:`../guides/refinement`). Automatic preparation of experimental blocks, scan-scale inversion, and
+  end-to-end uncertainty and bounds for censored data and the converged response remain open.

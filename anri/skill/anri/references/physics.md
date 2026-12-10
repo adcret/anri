@@ -73,3 +73,14 @@ ask.
 - The shape of a peak carries the information; anri fits pixels (histogram bins), not centroids.
 - Path averaging, where each voxel takes its rays' average, shrinks orientation shifts towards the grain mean.
   Check for it on a phantom with known shifts before claiming sub-grain variation.
+
+
+## Checking a small refinement on CPU
+
+For a defined source catalogue, use `anri.refine.moments.scan_statistics` to accumulate fixed soft windows from
+calibrated float64 cells and `anri.refine.block.refine` for the joint solve. Inspect the returned convergence
+status, singular spectrum, determined coordinates and residual. For an explicit linear contrast, supply the
+measurement covariance and bias bounds to `anri.refine.rays.contrast`. The user guide “Joint orientation and strain
+on a CPU” links the quartz sparse-file example and the independent counting-noise validation. Report whether a
+quoted angle is a difference of spatial means or a separation within one voxel. A thresholded experimental scan
+also needs the bias from missing light, detector and geometry calibration, and the block's response uncertainty.

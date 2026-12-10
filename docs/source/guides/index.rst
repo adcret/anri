@@ -19,6 +19,8 @@ write are the command line's, with the same provenance (``python -m anri.<module
 - :doc:`powder`: sum a dataset's pixels into a powder pattern, for phase identification and for refining a cell with a
   Rietveld or Le Bail program.
 
+- :doc:`refinement`: refine jointly the orientations and strains of a small calibrated block and interpret the measured combinations.
+
 Figures that survive a restart
 ------------------------------
 
@@ -48,3 +50,4 @@ the stored runs in these docs are made that way, so that they show as pictures a
     calibration
     compare_frames
     powder
+    refinement

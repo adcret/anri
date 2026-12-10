@@ -378,6 +378,40 @@ class TestDtyUnits(unittest.TestCase):
 
 
 class TestStreamMonitor(unittest.TestCase):
+    def test_float64_sparse_chunks(self):
+        """Retain subpixel offsets and motor readings across split frames, empty frames and saturated counts."""
+        from anri.io.imaged11 import stream_sparse
+
+        shape = (2002, 2)
+        dy = np.full(shape, 2.0**-18, np.float32)
+        dx = np.zeros_like(dy)
+        frames = np.array([1, 1, 1, 3, 5])
+        pix = np.array([4000, 4001, 4002, 4001, 4000])
+        counts = 2**24 + np.arange(1, 6)
+        omega = np.arange(6) + 128 + 2.0**-21
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "s.h5")
+            with h5py.File(path, "w") as h:
+                write_scan(h, "1.1", frames, pix, counts, omega, np.zeros(6), shape)
+            for chunk in (1, 2, 5, 6):
+                blocks = stream_sparse(
+                    path,
+                    [-1.0, 1.0],
+                    "rot_center",
+                    "dty",
+                    chunk,
+                    spatial=(dx, dy),
+                    dtype=np.float64,
+                    saturation=2**24 + 3,
+                )
+                s, f, om, row, val, sat = (np.concatenate(a) for a in zip(*blocks))
+                assert s.dtype == f.dtype == om.dtype == val.dtype == np.float64
+                np.testing.assert_array_equal(s, pix // 2 + 2.0**-18)
+                np.testing.assert_array_equal(om, omega[frames])
+                np.testing.assert_array_equal(val, counts)
+                np.testing.assert_array_equal(sat, counts >= 2**24 + 3)
+                np.testing.assert_array_equal(row, np.zeros(5, np.int32))
+
     def test_normalised_frame_by_frame(self):
         from anri.io.imaged11 import stream_sparse
 

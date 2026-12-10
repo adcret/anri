@@ -15,6 +15,7 @@ __all__ = [
     "io",
     "maths",
     "phantom",
+    "refine",
     "simulate",
     "utils",
 ]

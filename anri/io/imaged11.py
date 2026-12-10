@@ -1079,6 +1079,7 @@ def stream_sparse(
     spatial: tuple | None = None,
     saturation: float | None = None,
     dty_factor: float | None = None,
+    dtype: type = np.float32,
 ) -> Iterator[tuple]:
     """Read sparse pixels a chunk at a time, with each frame's dty row.
 
@@ -1125,6 +1126,9 @@ def stream_sparse(
     dty_factor
         Micrometres per unit of the dty readings: the DataSet's "dty_scale" (:func:`read_dataset`); default
         :func:`dty_scale` of ``dty_motor``
+    dtype
+        Floating-point dtype for coordinates, omega and monitor-normalised counts. The indexer uses float32.
+        For refinement use float64 so that adding the distortion to an integer pixel retains sub-pixel offsets.
 
     Yields
     ------
@@ -1132,6 +1136,10 @@ def stream_sparse(
         (slow, fast, omega, row, value), and with ``saturation`` also ``saturated`` (bool): NumPy arrays of at most
         ``chunk`` pixels
     """
+    if dtype not in (np.float32, np.float64):
+        raise ValueError("stream_sparse needs float32 or float64")
+    if chunk <= 0:
+        raise ValueError("chunk must be positive")
     ybinedges = np.asarray(ybinedges)
     dscale = dty_scale(dty_motor) if dty_factor is None else dty_factor
     if groups is None:
@@ -1149,23 +1157,27 @@ def stream_sparse(
             dty_f = _frame_positions(gr, name, dty_motor, dataset_dty, slices, sparsefile, dscale)
             ok = np.isfinite(om_f) & np.isfinite(dty_f)
             k_f = np.where(ok, anri.geom.scan.dty_to_row(dty_f, ybinedges, gridstep), -1).astype(np.int32)
-            om_f = np.where(ok, om_f, 0.0).astype(np.float32)
-            scale = np.ones(len(nnz), np.float32)
+            om_f = np.where(ok, om_f, 0.0).astype(dtype)
+            scale = np.ones(len(nnz), dtype)
             if monitor is not None:
                 mon = mons[name]
-                scale = np.where(mon > 0, monitor_ref / np.where(mon > 0, mon, 1.0), 0.0).astype(np.float32)
+                scale = np.where(mon > 0, monitor_ref / np.where(mon > 0, mon, 1.0), 0.0).astype(dtype)
                 k_f = np.where(mon > 0, k_f, -1).astype(np.int32)
-            frame = np.repeat(np.arange(len(nnz), dtype=np.int32), nnz)  # each pixel's frame
-            n = len(frame)
+            ends = np.cumsum(nnz, dtype=np.int64)
+            n = int(ends[-1]) if len(ends) else 0
             for s0 in range(0, n, chunk):
                 m = min(chunk, n - s0)
-                fr = frame[s0 : s0 + m]
+                first, last = np.searchsorted(ends, [s0, s0 + m - 1], side="right")
+                counts = np.diff(ends[first : last + 1], prepend=s0)
+                counts[-1] -= ends[last] - (s0 + m)
+                fr = np.repeat(np.arange(first, last + 1, dtype=np.int32), counts)
                 slow, fast = gr["row"][s0 : s0 + m], gr["col"][s0 : s0 + m]
                 if spatial is not None:  # where the pixel really is: its distortion-corrected position
-                    slow, fast = slow + spatial[1][slow, fast], fast + spatial[0][slow, fast]
+                    dy, dx = spatial[1][slow, fast], spatial[0][slow, fast]
+                    slow, fast = slow.astype(dtype) + dy, fast.astype(dtype) + dx
                 raw = gr["intensity"][s0 : s0 + m]
-                item = (slow.astype(np.float32), fast.astype(np.float32), om_f[fr], k_f[fr],
-                        raw.astype(np.float32) * scale[fr])  # fmt: skip
+                item = (slow.astype(dtype, copy=False), fast.astype(dtype, copy=False), om_f[fr], k_f[fr],
+                        raw.astype(dtype) * scale[fr])  # fmt: skip
                 yield item if saturation is None else (*item, raw >= saturation)
 
 
