@@ -1,0 +1,210 @@
+"""Sparse map readings against individual photons, dense windows and both rendered branches."""
+
+import jax
+import numpy as np
+
+from anri.fwd.render import make_row, render_peaks
+from anri.geom.detector import detector_basis_vectors_lab
+from anri.maths.utils import float64
+from anri.refine import moments, reading
+
+
+def _geom():
+    return {
+        "k_in_lab": np.array([1.0, 0.0, 0.0]),
+        "frame": {"R_A": np.eye(3), "R_L": np.eye(3)},
+        "wavelength": 0.25,
+        "pol_factor": 0.9,
+        "det_trans": np.array([[0, 0, 1], [0, 1, 0], [1, 0, 0]], dtype=float),
+        "beam_cen_shift": np.array([-256.0, -256.0, 0.0]),
+        "x_distance_shift": np.array([1000.0, 0.0, 0.0]),
+    }
+
+
+def _cells(seed, n):
+    rng = np.random.default_rng(seed)
+    sign = rng.choice([-1, 1], n)
+    slow = 268 + rng.normal(0, 2, n)
+    fast = 256 + sign * (22 + rng.normal(0, 2, n))
+    omega = np.where(sign > 0, 0.0, 180.0) + rng.normal(0, 2, n)
+    row = rng.choice([-1, 0, 1, 2], n)
+    count = rng.integers(0, 8, size=n).astype(float)
+    return slow, fast, omega, row, count
+
+
+def _system():
+    rng = np.random.default_rng(42)
+    centres = rng.normal([0, 0.088, 0.048], [0.004, 0.008, 0.008], (8, 3))
+    # One row has a distant isolated window; the others overlap with rotated ellipsoids.
+    centres[3] = [-0.5, 0.3, -0.5]
+    root = rng.normal(0, 0.004, (8, 3, 3))
+    return {
+        "centre": centres,
+        "wcov": root @ root.transpose(0, 2, 1) + 0.008**2 * np.eye(3),
+        "row": np.repeat([0, 2], 4),
+        "src": np.array([2, 1, 0, 3, 1, 2, 3, 0]),
+        "branch": np.array([1, 1, 0, 0]),
+    }
+
+
+def _brute(chunk, count, geom, system, reach):
+    slow, fast, omega, row, value = chunk
+    g, corrected = map(np.asarray, moments.cell_readings(slow, fast, omega, value, geom))
+    # With beam along x, vertical axis and this detector basis, positive lab y is branch 1.
+    branch = fast > 256
+    stats = np.zeros((len(system["row"]), 5))
+    var = np.zeros((len(stats), 5, 5))
+    for cell, measured in enumerate(count):
+        for i, centre in enumerate(system["centre"]):
+            if row[cell] != system["row"][i] or branch[cell] != system["branch"][system["src"][i]] or measured == 0:
+                continue
+            d = g[cell] - centre
+            z = d @ np.linalg.solve(system["wcov"][i], d)
+            if z > reach**2:
+                continue
+            f = np.r_[1, d / np.linalg.norm(centre), d @ (g[cell] + centre) / (centre @ centre)]
+            a = np.exp(-z / 2) * (corrected[cell] / measured) * f
+            stats[i] += measured * a
+            var[i] += measured * np.outer(a, a)
+    return stats, var
+
+
+def test_random_rows_branches_monitor_and_covariance():
+    geom, system = _geom(), _system()
+    slow, fast, omega, row, count = _cells(28, 173)
+    value = count * np.resize([0.75, 2.0, 1.25], len(count))
+    chunk = slow, fast, omega, row, value
+    reach = 1.8
+    expected = _brute(chunk, count, geom, system, reach)
+    # Chunks and blocks have independent boundaries, rows recur, and row 1 has no windows.
+    groups = np.array_split(np.arange(len(count)), 5)
+    chunks = ((tuple(field[g] for field in chunk), count[g]) for g in groups)
+    result = reading.map_statistics(chunks, geom, system, 3, reach, 7)
+    assert np.count_nonzero(expected[0][:, 0]) == 7
+    for actual, ref in zip(result, expected):
+        assert actual.dtype == np.float64 and actual.shape == ref.shape
+        # A different floating-point reduction order on at most 173 row cells.
+        np.testing.assert_allclose(actual, ref, rtol=0, atol=len(count) * np.finfo(float).eps * np.max(abs(ref)))
+    np.testing.assert_array_equal(result[1], result[1].swapaxes(1, 2))
+    np.testing.assert_array_equal(result[0][3], 0)
+    np.testing.assert_array_equal(result[1][3], 0)
+
+
+def test_wide_single_branch_matches_dense_windows_and_reuses_compile(caplog):
+    geom, system = _geom(), _system()
+    system["branch"][:] = 1
+    s, f, om, row, count = _cells(3, 36)
+    chunk = s, 256 + abs(f - 256), om, row, count
+    reach, size = 1000, 8
+    stats, _ = reading.map_statistics([chunk], geom, system, 3, reach, size)
+    dense = moments.scan_statistics([chunk], geom, system["centre"], system["wcov"], 3, size)
+    ref = dense[system["row"], np.arange(len(stats))]
+    np.testing.assert_allclose(stats, ref, rtol=0, atol=36 * np.finfo(float).eps * np.max(abs(ref)))
+    # Different pixels, counts, chunk lengths, and number of padded blocks.
+    chunk2 = tuple(x[:-3] for x in (s + 1, chunk[1], om - 1, row, 2 * count))
+    caplog.clear()
+    with jax.log_compiles():
+        changed, _ = reading.map_statistics([chunk2], geom, system, 3, reach, size)
+    assert not any("Compiling" in record.getMessage() for record in caplog.records)
+    assert np.any(changed != stats)
+
+
+def test_outside_window_and_empty_stream():
+    geom = _geom()
+    s, f, om = np.array([270.0]), np.array([278.0]), np.array([3.0])
+    g, _ = moments.cell_readings(s, f, om, np.ones(1), geom)
+    centre = np.asarray(g) + [0.005, 0, 0]
+    # Inside the broad bounding ball, outside the narrow semiaxis.
+    system = {"row": [0], "src": [0], "branch": [1], "centre": centre, "wcov": [np.diag([1e-6, 1e-2, 1e-2])]}
+    for chunks in ([(s, f, om, np.array([0]), np.array([9.0]))], []):
+        stats, var = reading.map_statistics(chunks, geom, system, 1, 2.0, 8)
+        np.testing.assert_array_equal(stats, np.zeros((1, 5)))
+        np.testing.assert_array_equal(var, np.zeros((1, 5, 5)))
+
+
+def test_large_padded_block_matches_repeated_recorded_cells():
+    geom = _geom()
+    s = np.array([256.0, 256.0, 256.0, 290.0])
+    f = np.array([245.0, 268.0, 287.0, 252.0])
+    om = np.zeros(4)
+    row = np.zeros(4, int)
+    count = np.array([9.0, 3.0, 5.0, 0.0])
+    g, _ = moments.cell_readings(s, f, om, count, geom)
+    centre = np.asarray(g[:3]).copy()
+    # The third cell sits exactly on its window's truncation surface.
+    centre[2, 2] += 0.125
+    system = {
+        "row": row[:3],
+        "src": np.arange(3),
+        "branch": [0, 1, 1],
+        "centre": centre,
+        "wcov": np.tile(0.0625**2 * np.eye(3), (3, 1, 1)),
+    }
+    idx = np.arange(10003) % 4
+    total = np.bincount(idx) * count
+    ref = _brute((s, f, om, row, total), total, geom, system, 2.0)
+    assert ref[0][2, 0] > 0
+    result = reading.map_statistics([tuple(x[idx] for x in (s, f, om, row, count))], geom, system, 1, 2.0, 10005)
+    for actual, expected in zip(result, ref):
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=64 * np.finfo(float).eps * np.max(abs(expected)))
+
+
+def test_pixel_from_each_renderer_branch():
+    # A horizontal rotation axis and oblique beam put BOTH peaks on the same side in lab y.
+    geom = _geom()
+    geom["frame"].update(
+        R_L=np.array([[1.0, 0, 0], [0, 0, -1], [0, 1, 0]]), d=np.array([0.0, 1, 0]), t_A=np.zeros(3), t_L=np.zeros(3)
+    )
+    geom.update(
+        k_in_lab=np.array([1.0, 0.12, 0]),
+        sig_psf=0.4,
+        sig_omega=0.2,
+        sig_wavelength=1e-5,
+        sig_ky=0.0001,
+        sig_kz=0.0001,
+        voxel_size=1.0,
+        sig_beam=1.0,
+        width_beam=0.0,
+        sig_beam_v=0.0,
+        width_beam_v=0.0,
+        voxel_3d=False,
+    )
+    omega = np.arange(-180.0, 180.0)
+    with float64():
+        geom["s_step_lab"], geom["f_step_lab"], geom["det_origin_lab"] = detector_basis_vectors_lab(
+            geom["det_trans"], geom["beam_cen_shift"], geom["x_distance_shift"]
+        )
+        frame, pixel, light, _ = render_peaks(
+            np.zeros(2, int),
+            np.zeros(2, int),
+            np.array([0, 1]),
+            {"ubi": 4 * np.eye(3)[None], "pos": np.zeros((1, 3)), "density": np.ones(1)},
+            np.array([[1.0, 0, 1]]),
+            np.ones(1),
+            geom,
+            make_row(omega, np.zeros_like(omega)),
+            (3, 3, 3),
+            (512, 512),
+        )
+    idx = np.arange(2), np.argmax(np.asarray(light), axis=1)
+    assert np.all(np.asarray(light)[idx] > 0)
+    assert np.all(np.asarray(frame)[idx] >= 0)
+    s, f = np.divmod(np.asarray(pixel)[idx], 512)
+    om = omega[np.asarray(frame)[idx]]
+    ray = np.column_stack((np.full(2, 1000), f - 256, s - 256))
+    beam = geom["k_in_lab"] / np.linalg.norm(geom["k_in_lab"])
+    g_lab = (ray / np.linalg.norm(ray, axis=1)[:, None] - beam) / geom["wavelength"]
+    assert np.all(g_lab[:, 1] < 0)
+    np.testing.assert_array_equal(reading.branch_of(g_lab, geom), [0, 1])
+    # Identical reciprocal windows on both branches. A pixel lights only its own.
+    system = {
+        "row": [0, 0],
+        "src": [1, 0],
+        "branch": [1, 0],
+        "centre": np.tile([0.25, 0, 0.25], (2, 1)),
+        "wcov": np.tile(0.01**2 * np.eye(3), (2, 1, 1)),
+    }
+    for branch in range(2):
+        chunk = tuple(x[branch : branch + 1] for x in (s, f, om, np.zeros(2, int), np.ones(2)))
+        stats, _ = reading.map_statistics([chunk], geom, system, 1, 3, 2)
+        assert stats[branch, 0] > 0 and stats[1 - branch, 0] == 0

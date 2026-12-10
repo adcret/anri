@@ -3346,6 +3346,31 @@ window widths, recording and geometry still set physical precision. If the mean 
 leaves the domain of invertible orientation-preserving deformations, the iteration stops with the
 projected linear result. Reaching the iteration budget is reported as an unfinished solve.
 
+**The map's operator.** Window :math:`i` sees only its own row and Ewald branch. Sum :eq:`rf-window-block` over
+its truncated neighbours :math:`\mathcal N_i` (:eq:`rf-truncate`). For entry :math:`j` of population :math:`k=k(j)`, put
+:math:`l=|\vec c_i|`, :math:`\vec d=\vec m_j-\vec c_i`, :math:`H=S_j+W_i`, :math:`\vec s=W_iH^{-1}\vec d`
+and :math:`P=W_iH^{-1}S_j`, with :math:`S_j,W_i` the light and window covariances. Write
+:math:`\vec u_j=D_k\vec g_j`, :math:`q_j=\vec g_j^T E_k\vec g_j`, and use stars for the same projections of the
+intensive anchor. With corrected mass :math:`m_j` per unit volume, :eq:`rf-kernel-exact` gives
+
+.. math::
+    :label: rf-map-operator
+
+    w_{ij}=m_j\sqrt{\det W_i/\det H}\,e^{-\vec d^T H^{-1}\vec d/2},\qquad
+    \tau_{ij}=\left(1,\frac{\vec s}{l},\frac{\vec s\cdot(2\vec c_i+\vec s)+\operatorname{tr}P}{l^2}\right),\\
+    (Ax)_i=\sum_{j\in\mathcal N_i} J_{ij}x_k=\sum_{j\in\mathcal N_i}w_{ij}\left[V_k\tau_{ij}
+    +\left(0,\frac{\vec u_j-V_k\vec u_{j*}}{l},\frac{q_j-V_k q_{j*}}{l^2}\right)\right],\\
+    (A^T r)_k=\sum_i\sum_{\substack{j\in\mathcal N_i\\k(j)=k}} J_{ij}^T r_i,\qquad
+    N_k=\sum_i\sum_{\substack{j\in\mathcal N_i\\k(j)=k}} J_{ij}^T M_i J_{ij}.
+
+Here :math:`J_{ij}` is the five by sixteen pair block and :math:`M_i` is a five by five window metric (identity by
+default). The sixteen by sixteen population block :math:`N_k` sums each pair separately. Two entries of one
+population in a window also give cross terms in that diagonal block of :math:`A^T M A`. No pair coefficients are stored.
+
+**Proof:** ``tests/theory/test_refiner.py::test_map_operator``, ``tests/theory/test_refiner.py::test_map_operator_code``.
+
+**Code:** :func:`anri.refine.map.forward`, :func:`anri.refine.map.transpose`, :func:`anri.refine.map.normal_blocks`.
+
 The cost per iteration is set by :math:`F` and the reflections per voxel. Sub-populations per bin
 (:eq:`rf-bin-moments`) multiply :math:`F` by the bins each voxel lights. The iterations are set by the beam's
 sampling, not by the grid's size, once preconditioned.

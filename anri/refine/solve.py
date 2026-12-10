@@ -1,0 +1,346 @@
+"""Whitened least squares and fixed-window outer refinement of a population map."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from functools import partial
+from time import perf_counter
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.typing import ArrayLike
+
+from anri.fwd.render import _phase_jax, make_row, render_peaks
+from anri.maths.utils import float64
+from anri.refine import block, catalogue, moments, rays, reading
+from anri.refine import map as refmap
+
+
+@jax.jit
+def _whiten(var: jax.Array, stats: jax.Array, centre: jax.Array, wcov: jax.Array) -> tuple:
+    counts = stats[:, 0]
+    c0 = jnp.nanmedian(jnp.where(counts > 0, var[:, 0, 0] / jnp.where(counts > 0, counts, 1), jnp.nan))
+    # With no recorded photons there is no empirical calibration of one count. Use unit count weight.
+    c0 = jnp.where(jnp.isfinite(c0) & (c0 > 0), c0, 1.0)
+    t = jnp.sqrt(wcov[:, 0, 0]) / jnp.linalg.norm(centre, axis=1)
+    floor_sd = c0 * jnp.stack((jnp.ones_like(t), t, t, t, 2 * t**2), axis=1)
+    idx = jnp.arange(5)
+    sigma = var.at[:, idx, idx].add(floor_sd**2)
+    sd = jnp.sqrt(sigma[:, idx, idx])
+    lam, u = jnp.linalg.eigh(sigma / sd[:, :, None] / sd[:, None, :])
+    keep = (lam >= 1e-12 * lam[:, -1:]) & (lam > 0)
+    w = jnp.where(keep, jax.lax.rsqrt(jnp.where(keep, lam, 1)), 0)[:, :, None] * u.swapaxes(1, 2) / sd[:, None, :]
+
+    # Congruence by sd preserves an inverse, but not a Moore-Penrose inverse on a proper subspace.
+    # Restrict the whitener to the Euclidean range of the retained covariance, span(diag(sd) U_keep).
+    def project() -> jax.Array:
+        q, _ = jnp.linalg.qr((sd[:, :, None] * u)[:, :, ::-1])
+        q = q * keep[:, None, ::-1]
+        return (w @ q) @ q.swapaxes(1, 2)
+
+    return jax.lax.cond(jnp.all(keep), lambda: w, project), (~keep).sum(axis=1)
+
+
+def whiteners(var: ArrayLike, stats: ArrayLike, centre: ArrayLike, wcov: ArrayLike) -> jax.Array:
+    """Return one float64 whitener per window, with a one-count floor and a Jacobi-scaled rank cut.
+
+    The metric is the pseudoinverse of the retained covariance. An entirely empty scan uses a
+    unit weight per count. :func:`refine_map` also reports the discarded feature counts.
+    """
+    with float64():
+        return _whiten(*(jnp.asarray(a, jnp.float64) for a in (var, stats, centre, wcov)))[0]
+
+
+def pcg(
+    apply_normal: Callable, rhs: ArrayLike, precondition: Callable, x0: ArrayLike, epsilon: float = 0.1,
+    delay: int = 10, max_iter: int = 2000,
+) -> tuple:  # fmt: skip
+    """Solve symmetric normal equations with a fixed-shape delayed energy-decrement test (:eq:`rf-stop`).
+
+    Both operators act on arrays of the shape of x0. The newest iterate is returned. Its most recent
+    complete group of ``delay`` decrements bounds the squared energy error of the iterate that began
+    that group from below. This is an estimate, and does not certify an upper bound. An exactly zero
+    residual needs no look-ahead. A curvature breakdown or an exhausted iteration budget is reported.
+    """
+    if delay < 1 or max_iter < 1:
+        raise ValueError("delay and max_iter must be positive")
+    with float64():
+        x = jnp.asarray(x0, jnp.float64)
+        r = jnp.asarray(rhs, jnp.float64) - apply_normal(x)
+        z = precondition(r)
+        rz = jnp.vdot(r, z)
+        zero = jnp.all(r == 0)
+        # Re-sum a short ring each step: subtracting early, large decrements from a running
+        # sum would lose the tiny decrements that actually decide convergence.
+        hist = jnp.full((delay,), jnp.inf, x.dtype)
+        initial = (jnp.int32(0), x, r, z, rz, hist, jnp.where(zero, 0.0, jnp.inf), zero, ~zero & (rz > 0))
+
+        def condition(state: tuple) -> jax.Array:
+            it, *_, done, live = state
+            return (it < max_iter) & live & ~done
+
+        def step(state: tuple) -> tuple:
+            it, x, r, p, rz, hist, _, _, _ = state
+            ap = apply_normal(p)
+            pap = jnp.vdot(p, ap)
+            valid = (pap > 0) & jnp.isfinite(pap)
+            alpha = jnp.where(valid, rz / jnp.where(valid, pap, 1), 0)
+            x = x + alpha * p
+            r = r - alpha * ap
+            z = precondition(r)
+            new_rz = jnp.vdot(r, z)
+            hist = hist.at[it % delay].set(alpha * rz)
+            exact = jnp.all(r == 0)
+            estimate = jnp.where(exact, 0.0, hist.sum())
+            live = valid & jnp.isfinite(new_rz) & (new_rz > 0)
+            done = valid & (exact | ((new_rz >= 0) & (estimate <= epsilon**2)))
+            return it + 1, x, r, z + (new_rz / rz) * p, new_rz, hist, estimate, done, live
+
+        it, x, _, _, rz, _, estimate, done, _ = jax.lax.while_loop(condition, step, initial)
+        return x, {"iterations": it, "estimate_squared": estimate, "rz": rz, "converged": done & (it < max_iter)}
+
+
+def _mv(matrix: jax.Array, vector: jax.Array) -> jax.Array:
+    return (matrix @ vector[..., None])[..., 0]
+
+
+@jax.jit
+def _preconditioner(normal: jax.Array) -> tuple:
+    eig, u = jnp.linalg.eigh(normal)
+    keep = (eig >= 1e-12 * eig[:, -1:]) & (eig > 0)
+    inverse = jnp.where(keep, 1 / jnp.where(keep, eig, 1), 0)
+    return (u * inverse[:, None, :]) @ u.swapaxes(1, 2), (~keep).sum(axis=1), eig, u[:, :, 0]
+
+
+@partial(jax.jit, static_argnames="chunk")
+def _small_gram(system: dict, anchor: jax.Array, metric: jax.Array, chunk: int) -> jax.Array:
+    """Accumulate the exact small normal matrix, keeping just one chunk of window responses."""
+    n = len(anchor)
+    batches = refmap._chunks(len(metric), chunk)
+    index = jnp.arange(chunk)
+
+    def accumulate(gram: jax.Array, batch: jax.Array) -> tuple:
+        window, neighbours = refmap._window_chunk(system, batch, chunk)
+
+        def add(response: jax.Array, entries: jax.Array) -> tuple:
+            k, pair = refmap._pairs(system, anchor, window, entries)
+            return response.at[index, k].add(pair), None
+
+        response = jax.lax.scan(add, jnp.zeros((chunk, n, 5, 16), anchor.dtype), neighbours)[0]
+        a = response.transpose(0, 2, 1, 3).reshape(chunk, 5, n * 16)
+        flat = a.reshape(-1, n * 16)
+        return gram + flat.T @ (metric[window] @ a).reshape(flat.shape), None
+
+    return jax.lax.scan(accumulate, jnp.zeros((n * 16, n * 16), anchor.dtype), batches)[0]
+
+
+@partial(jax.jit, static_argnames=("chunk", "delay", "max_iter"))
+def _solve_frozen(
+    system: dict, anchor: jax.Array, metric: jax.Array, rhs: jax.Array, x: jax.Array, inverse: jax.Array,
+    epsilon: float, chunk: int, delay: int, max_iter: int,
+) -> tuple:  # fmt: skip
+    # On a laptop-size block, repeated evaluation of the same Gaussian solves dominates CG.
+    # Cache only the contracted normal if it fits in 8 MiB. At map scale both applications
+    # stream windows, with no quadratic-in-populations storage. Both use the same pair blocks.
+    if x.size**2 <= 2**20:
+        gram = _small_gram(system, anchor, metric, min(chunk, max(1, 2**18 // (5 * x.size))))
+
+        def normal(v: jax.Array) -> jax.Array:
+            return (gram @ v.ravel()).reshape(v.shape)
+    else:
+        def normal(v: jax.Array) -> jax.Array:
+            y = refmap.forward(v, anchor, system, chunk)
+            return refmap.transpose(_mv(metric, y), anchor, system, len(x), chunk)
+
+    dx, info = pcg(normal, rhs, lambda r: _mv(inverse, r), jnp.zeros_like(x), epsilon, delay, max_iter)
+    return x + dx, info
+
+
+def _window_groups(system: dict, n_rows: int) -> tuple:
+    """Equal indexed centres in one row and branch have exactly the same width, neighbours and response."""
+    bounds = np.searchsorted(system["row"], np.arange(n_rows + 1))
+    representatives = []
+    group = np.empty(len(system["row"]), np.int32)
+    count = 0
+    for lo, hi in zip(bounds[:-1], bounds[1:]):
+        keys = np.column_stack((system["branch"][system["src"][lo:hi]], system["centre"][lo:hi]))
+        _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+        representatives.append(lo + first)
+        group[lo:hi] = count + inverse.ravel()
+        count += len(first)
+    return np.concatenate(representatives), group
+
+
+@partial(jax.jit, static_argnames="chunk")
+def _rhs(system: dict, anchor: jax.Array, w: jax.Array, stats: jax.Array, group: jax.Array,
+         x: jax.Array, chunk: int) -> jax.Array:  # fmt: skip
+    # Subtract at the warm start before weighting. Duplicate observations still contribute
+    # individually, even when supplied statistics or weights differ between equal windows.
+    predicted = refmap.forward(x, anchor, system, chunk)
+    delta = _mv(w.swapaxes(1, 2), _mv(w, stats - predicted[group]))
+    return refmap.transpose(jax.ops.segment_sum(delta, group, len(predicted)), anchor, system, len(x), chunk)
+
+
+def _render_plan(system: dict, omega: np.ndarray, dty: np.ndarray, batch: int) -> tuple:
+    """Partition sorted lit entries into single-row batches; remember how to undo final-batch padding."""
+    rows = [make_row(o, y) for o, y in zip(omega, dty)]
+    motors = jax.tree_util.tree_map(lambda *v: np.stack(v), *rows)
+    bounds = np.searchsorted(system["row"], np.arange(len(rows) + 1))
+    row_ids, sources, take = [], [], []
+    for row, (lo, hi) in enumerate(zip(bounds[:-1], bounds[1:])):
+        for live, padded in catalogue._batches(system["src"][lo:hi], batch):
+            take.append(len(sources) * batch + np.arange(len(live), dtype=np.int32))
+            sources.append(padded)
+            row_ids.append(row)
+    return jax.device_put((motors, omega, np.asarray(row_ids, np.int32), np.stack(sources), np.concatenate(take)))
+
+
+@partial(jax.jit, static_argnames=("window", "det_shape"))
+def _render_lit(plan: tuple, source: dict, entries: dict, hkls: jax.Array, f2: jax.Array,
+                geom: dict, window: tuple, det_shape: tuple) -> tuple:  # fmt: skip
+    """Re-render only the original row/source pairs. All intermediates with a pixel axis are batch-local."""
+    rows, omega, row_ids, ids, take = plan
+
+    def render(args: tuple) -> tuple:
+        r, s = args
+        row = jax.tree_util.tree_map(lambda a: a[r], rows)
+        fr, px, light, _ = render_peaks(
+            source["pop"][s], source["refl"][s], source["branch"][s], entries, hkls, f2, geom, row, window, det_shape
+        )
+        return moments.rendered_sources(fr, px, light, omega[r], det_shape[1], geom, source["g0"][s])
+
+    outputs = jax.lax.map(render, (row_ids, ids))
+    return tuple(a.reshape((-1,) + a.shape[2:])[take] for a in outputs)
+
+
+@jax.jit
+def _update_mean(x: jax.Array, previous: jax.Array) -> tuple:
+    volume = x[:, 0]
+    mean = jnp.eye(3) + x[:, 1:10].reshape(-1, 3, 3) / jnp.where(volume > 0, volume, 1)[:, None, None]
+    valid = (volume > 0) & jnp.isfinite(mean).all(axis=(1, 2)) & (jnp.linalg.det(mean) > 0)
+    updated = jnp.where(valid[:, None, None], mean, previous)
+    return updated, ~valid, jnp.max(jnp.abs(updated - previous))
+
+
+_read_physical = jax.jit(jax.vmap(rays._physical))
+
+
+def refine_map(
+    stats: ArrayLike | None, var: ArrayLike | None, start: dict, scan: dict, geom: dict, *,
+    rel_width: float, reach: float, tolerance: float, epsilon: float = 0.1, max_outer: int = 50,
+    min_mass: float = 1e-7, etacut: float = 0.2, batch: int = 32, chunk: int = 256,
+    block_size: int = 4096, delay: int = 10, max_iter: int = 2000, chunks: Iterable | None = None,
+    log: Callable | None = None,
+) -> dict:  # fmt: skip
+    """Refine one renderer node per indexed population against complete or recording-corrected statistics.
+
+    Supply ``start`` renderer entries with the indexed reference UBIs in ``ubi``, positions, and optional
+    intrinsic spread or optical depth. Initial volumes are one. ``scan`` supplies hkls, f2, omega, dty,
+    window and det_shape, as for :func:`anri.refine.catalogue.assemble`. Arrays stats and var must match
+    that catalogue's window order. Alternatively pass both as None and supply a one-pass sparse cell
+    iterable via chunks, including raw counts for monitor-normalised data as for reading.map_statistics.
+
+    The absolute component tolerance applies to the change in the mean reciprocal deformation. Nonpositive
+    volumes and improper means retain the previous renderer mean. The physical readouts use the local
+    block rank, which cannot diagnose dependencies between populations. The residual is W (A x - stats)
+    at the last solved linearisation. Timings are wall seconds, including compilation and device work.
+    """
+    if not (np.isfinite(epsilon) and epsilon > 0 and np.isfinite(tolerance) and tolerance > 0):
+        raise ValueError("epsilon and tolerance must be finite and positive")
+    if min(max_outer, max_iter, delay, block_size, chunk, batch) < 1 or not np.isfinite(reach) or reach < 0:
+        raise ValueError("iteration and batch sizes must be positive and reach finite and nonnegative")
+    if (stats is None) != (var is None) or (chunks is None) == (stats is None):
+        raise ValueError("supply either stats and var, or a sparse cell iterable")
+    refs = np.asarray(start["ubi"], np.float64)
+    if not len(refs):
+        raise ValueError("at least one indexed population is required")
+    n = len(refs)
+    entries = {**start, "ubi": refs, "density": np.ones(n)}
+    omega, dty = (np.asarray(scan[k], np.float64) for k in ("omega", "dty"))
+    window, shape = (tuple(scan[k]) for k in ("window", "det_shape"))
+    timings: dict = {"outer": []}
+
+    def report(message: str) -> None:
+        if log is not None:
+            log(message)
+
+    report("Building the fixed catalogue")
+    begin = perf_counter()
+    system = catalogue.assemble(refs, entries, scan["hkls"], scan["f2"], omega, dty, geom, shape, window,
+                                min_mass, batch, rel_width, reach + 1, etacut)
+    length = len(system["row"])
+    if length == 0:
+        raise ValueError("no lit measurement windows in the scan")
+    with float64():
+        unique, group_of_window = _window_groups(system, len(omega))
+        repeat = jnp.asarray(group_of_window)
+        fixed = {k: system[k][unique] for k in ("centre", "wcov", "nbr")}
+        plan = _render_plan(system, omega, dty, batch)
+        sources = jax.device_put({k: system[k] for k in ("g0", "pop", "refl", "branch")})
+        operator = refmap._arrays({**system, **fixed})
+        ent, h, f = _phase_jax(entries, scan["hkls"], scan["f2"])
+        geo = jax.device_put(geom)
+        timings["catalogue"] = perf_counter() - begin
+        report(f"Catalogue {timings['catalogue']:.3f} s, {length} windows ({len(unique)} distinct), "
+               f"{system['nbr'].shape[1]} neighbour slots")
+
+        begin = perf_counter()
+        if chunks is not None:
+            measured = {**system, **fixed, "row": system["row"][unique], "src": system["src"][unique]}
+            s, v = reading.map_statistics(chunks, geom, measured, len(omega), reach, block_size)
+            stats, var = s[group_of_window], v[group_of_window]
+        if np.shape(stats) != (length, 5) or np.shape(var) != (length, 5, 5):
+            raise ValueError("stats and var must match the fixed catalogue's windows")
+        data = jnp.asarray(stats, jnp.float64)
+        w, feature_nulls = _whiten(jnp.asarray(var, jnp.float64), data, operator["centre"][repeat],
+                                   operator["wcov"][repeat])
+        metric = jax.ops.segment_sum(w.swapaxes(1, 2) @ w, repeat, len(unique))
+        metric.block_until_ready()
+        timings["reading"] = perf_counter() - begin
+        report(f"Reading and whitening {timings['reading']:.3f} s")
+
+        identity = jnp.broadcast_to(jnp.eye(3), (n, 3, 3))
+        state = identity
+        group, share = jnp.arange(n, dtype=jnp.int32), jnp.ones(n)
+        x = jnp.zeros((n, 16)).at[:, 0].set(1)
+        changes, history = [], []
+        status = "outer iteration limit"
+        for step in range(1, max_outer + 1):
+            report(f"Outer {step} started")
+            begin = perf_counter()
+            ubi, anchor = block._nodes(state, identity, refs, group, share, n)
+            # assemble already rendered this exact start at unit volume.
+            if step > 1:
+                mass, mean, cov = _render_lit(plan, sources, {**ent, "ubi": ubi}, h, f, geo, window, shape)
+                operator.update(mass=mass, mean=mean, cov=cov)
+            normal = refmap.normal_blocks(anchor, operator, n, metric, chunk)
+            inverse, nulls, eigenvalues, weakest = _preconditioner(normal)
+            rhs = _rhs(operator, anchor, w, data, repeat, x, chunk)
+            x, info = _solve_frozen(operator, anchor, metric, rhs, x, inverse, epsilon, chunk, delay, max_iter)
+            state, invalid, change = _update_mean(x, state)
+            change, info = jax.device_get((change, info))
+            changes.append(float(change))
+            history.append({k: v.item() for k, v in info.items()})
+            elapsed = perf_counter() - begin
+            timings["outer"].append(elapsed)
+            report(f"Outer {step} {elapsed:.3f} s, change {change:.4g}, PCG {info['iterations']}, "
+                   f"delayed energy {info['estimate_squared']:.4g}, converged {info['converged']}")
+            if not info["converged"]:
+                status = "PCG iteration limit" if info["iterations"] >= max_iter else "PCG breakdown"
+                break
+            if change <= tolerance:
+                status = "converged"
+                break
+
+        determined = nulls == 0
+        physical = _read_physical(x, jnp.broadcast_to(determined[:, None], x.shape))
+        residual = _mv(w, refmap.forward(x, anchor, operator, chunk)[repeat] - data)
+        return {
+            **physical, "x": x, "render_mean": state, "locally_determined": determined,
+            "flagged": invalid | ~determined, "null_directions": nulls, "discarded_features": feature_nulls,
+            "normal_eigenvalues": eigenvalues, "weakest_direction": weakest,
+            "row": system["row"], "src": system["src"], "residual": residual,
+            "changes": np.asarray(changes), "pcg": history, "timings": timings,
+            "converged": status == "converged", "status": status,
+        }

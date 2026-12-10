@@ -1,0 +1,276 @@
+"""Read truncated reciprocal-space windows from sparse detector cells, one scan row at a time."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from functools import reduce
+from itertools import groupby
+from operator import add, itemgetter
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.typing import ArrayLike
+
+from anri.geom.detector import det_to_lab
+from anri.maths.utils import float64
+
+from . import moments
+
+
+def branch_of(g_lab: ArrayLike, geom: dict) -> jax.Array:
+    """Return renderer branch 0 (+etasign) or 1 (-etasign) for lab vectors [..., 3].
+
+    The Ewald derivative has the sign of g_lab dotted with beam cross scanned axis
+    (:eq:`dif-omega-harmonic`). An outgoing ray gives the same sign since the beam
+    lies in the separating plane. Exactly on that plane the branches meet; return 0.
+    """
+    with float64():
+        axis = jnp.asarray(geom["frame"]["R_L"], jnp.float64)[:, 2]
+        normal = jnp.cross(jnp.asarray(geom["k_in_lab"], jnp.float64), axis)
+        return (jnp.asarray(g_lab, jnp.float64) @ normal < 0).astype(jnp.int32)
+
+
+def _capacity(n: int) -> int:
+    return 1 << (int(n) - 1).bit_length()
+
+
+_SIDE = 1 << 20  # Three 20-bit grid coordinates and one branch bit fit in int64.
+_UPPER = np.triu_indices(5)
+
+
+def _key(xyz: np.ndarray | jax.Array, branch: np.ndarray | jax.Array) -> np.ndarray | jax.Array:
+    x, y, z = xyz.T
+    return (((x * _SIDE + y) * _SIDE + z) * 2) + branch
+
+
+def _row_grid(centre: np.ndarray, wcov: np.ndarray, branch: np.ndarray, reach: float) -> tuple:
+    """Index the windows' bounding balls in two grids sharing one origin and edge."""
+    if not np.isfinite(centre).all() or np.any(np.all(centre == 0, axis=1)):
+        raise ValueError("window centres must be finite and nonzero")
+    if not np.isfinite(wcov).all() or not np.array_equal(wcov, wcov.swapaxes(-1, -2)):
+        raise ValueError("window covariances must be finite and symmetric")
+    whitener = np.linalg.inv(np.linalg.cholesky(wcov))
+    origin = centre.min(axis=0)
+    local = centre - origin
+    sd = np.sqrt(np.linalg.eigvalsh(wcov)[:, -1])
+    # Allow for the one-cell halo at both ends, even for arbitrarily narrow windows.
+    edge = max((reach or 1.0) * sd.max(), local.max() / (_SIDE - 4))
+    u = local / edge + 1
+    base = np.floor(u).astype(np.int64)
+    radius = (reach * sd / edge)[:, None]
+    lo = np.floor(np.nextafter(u - radius, -np.inf))
+    hi = np.floor(np.nextafter(u + radius, np.inf))
+    # At most 27 cells per ball. Keep the bounding box; the kernel tests the exact ellipsoid.
+    keys, entries = [], []
+    for offset in np.ndindex(3, 3, 3):
+        xyz = base + (np.asarray(offset) - 1)
+        idx = np.flatnonzero(np.all((lo <= xyz) & (xyz <= hi), axis=1))
+        keys.append(_key(xyz[idx], branch[idx]))
+        entries.append(idx.astype(np.int32))
+    key = np.concatenate(keys)
+    order = np.argsort(key, kind="stable")
+    unique, first, count = np.unique(key[order], return_index=True, return_counts=True)
+    slot = np.arange(len(order)) - np.repeat(first, count)
+    nk = _capacity(len(unique))
+    table = np.full((nk, _capacity(count.max())), -1, np.int32)
+    table[np.repeat(np.arange(len(unique)), count), slot] = np.concatenate(entries)[order]
+    keys_padded = np.concatenate((unique, (1 << 62) + np.arange(nk - len(unique), dtype=np.int64)))
+    pad = _capacity(len(centre)) - len(centre)
+    return (
+        origin,
+        edge,
+        keys_padded,
+        table,
+        np.pad(centre, ((0, pad), (0, 0)), mode="edge"),
+        np.pad(whitener, ((0, pad), (0, 0), (0, 0)), mode="edge"),
+    )
+
+
+def _terms(
+    g: jax.Array, corrected: jax.Array, count: jax.Array, centre: jax.Array, whitener: jax.Array, reach2: jax.Array
+) -> jax.Array:
+    d = whitener @ (g - centre)
+    distance2 = d @ d
+    # One unit-weight cell reads precisely the five rf-round features.
+    unit = jnp.ones(1, g.dtype)
+    f = moments.window_statistics(g[None], unit, centre, unit)
+    total = jnp.where((distance2 <= reach2) & (count > 0), jnp.exp(-0.5 * distance2) * corrected, 0.0)
+    variance = total * (total / jnp.where(count > 0, count, 1.0))
+    i, j = _UPPER
+    return jnp.concatenate((total * f, variance * (f[i] * f[j])))
+
+
+def _segment(ids: jax.Array, terms: jax.Array, n: int, pairwise: bool) -> jax.Array:
+    if pairwise:
+        # Sorted runs let a binary scan sum each window's cells (rf-round R3).
+        order = jnp.argsort(ids)
+        ids, terms = ids[order], terms[order]
+
+        def combine(left: tuple, right: tuple) -> tuple:
+            i, a = left
+            j, b = right
+            return j, jnp.where((i == j)[..., None], a + b, b)
+
+        _, terms = jax.lax.associative_scan(combine, (ids, terms))
+        end = jnp.append(ids[1:] != ids[:-1], True)
+        ids = jnp.where(end, ids, -1)
+    return jax.ops.segment_sum(terms, ids, n)
+
+
+@jax.jit
+def _read_block(
+    block: jax.Array,
+    geom: dict,
+    grid: tuple,
+    reach2: jax.Array,
+) -> jax.Array:
+    slow, fast, omega, value, count = block
+    origin, edge, keys, table, centre, whitener = grid
+    g, v = moments.cell_readings(slow, fast, omega, value, geom)
+    det = (geom["det_trans"], geom["beam_cen_shift"], geom["x_distance_shift"])
+    ray = jax.vmap(det_to_lab, (0, 0, None, None, None))(slow, fast, *det)
+    xyz = jnp.clip(jnp.floor((g - origin) / edge + 1), 0, _SIDE - 1).astype(jnp.int64)
+    key = _key(xyz, branch_of(ray, geom))
+    pos = jnp.minimum(jnp.searchsorted(keys, key), keys.size - 1)
+    ids = jnp.where((keys[pos] == key)[:, None], table[pos], -1)
+    safe = jnp.maximum(ids, 0)
+    windows = jax.vmap(_terms, (None, None, None, 0, 0, None))
+    cells = jax.vmap(windows, (0, 0, 0, 0, 0, None))
+    terms = cells(g, v, count, centre[safe], whitener[safe], reach2)
+    return _segment(ids.ravel(), terms.reshape(-1, 20), centre.shape[0], slow.size > 10_000)
+
+
+def _row_chunks(chunks: Iterable[tuple], n_rows: int) -> Iterator[tuple]:
+    """Group each incoming chunk by scan row, retaining the file order within each row."""
+    for item in chunks:
+        if len(item) == 2:
+            chunk, count = item
+        else:
+            chunk, count = item, item[-1]
+        slow, fast, omega, row, value = chunk
+        row, count = np.asarray(row), np.asarray(count)
+        if count.shape != row.shape or np.any(count < 0):
+            raise ValueError("supply one nonnegative raw count per cell")
+        if not row.size:
+            continue
+        if row.max() >= n_rows:
+            raise ValueError("scan row exceeds n_rows")
+        fields = tuple(np.asarray(x) for x in (slow, fast, omega, value, count))
+        if np.all(row == row[0]):
+            if row[0] >= 0:
+                yield int(row[0]), fields
+            continue
+        order = np.argsort(row, kind="stable")
+        sorted_rows = row[order]
+        for idx in np.split(order, np.flatnonzero(sorted_rows[1:] != sorted_rows[:-1]) + 1):
+            r = int(row[idx[0]])
+            if r >= 0:
+                yield r, tuple(x[idx] for x in fields)
+
+
+def _cell_blocks(parts: Iterable[tuple], size: int) -> Iterator[np.ndarray]:
+    """Pack successive chunks of this row into fixed blocks, padding only the last."""
+    block = np.empty((5, size), np.float64)
+    used = 0
+    for _, fields in parts:
+        start = 0
+        while start < len(fields[0]):
+            n = min(size - used, len(fields[0]) - start)
+            for dest, source in zip(block, fields):
+                dest[used : used + n] = source[start : start + n]
+            start += n
+            used += n
+            if used == size:
+                yield block
+                block = np.empty_like(block)  # a dispatched block can still be in use
+                used = 0
+    if used:
+        block[:3, used:] = block[:3, :1]
+        block[3:, used:] = 0.0
+        yield block
+
+
+def _add_partial(stack: list, current: jax.Array) -> None:
+    """Binary carry: combine equally deep sums on the device."""
+    for level, previous in enumerate(stack):
+        if previous is None:
+            stack[level] = current
+            return
+        current = previous + current
+        stack[level] = None
+    stack.append(current)
+
+
+def _total(stack: list) -> jax.Array:
+    return reduce(add, (part for part in stack if part is not None))
+
+
+def map_statistics(
+    chunks: Iterable[tuple], geom: dict, system: dict, n_rows: int, reach: float, block_size: int = 65536
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read each lit entry's five statistics and their within-window plug-in Poisson covariance.
+
+    Supply the fixed window arrays ``row`` (sorted), ``src``, ``centre``, ``wcov`` and source
+    ``branch`` in ``system``. Only cells of the same row and branch within ``reach`` Mahalanobis
+    widths contribute. Negative scan rows are skipped. Individual chunks can mix or revisit rows.
+
+    An unscaled :func:`anri.io.imaged11.stream_sparse` chunk is (slow, fast, omega, row, count)
+    in float64. For monitor-scaled data supply (chunk, raw_count), where the chunk's last array
+    is the scaled value and raw_count holds the original recorded counts in identical cell order.
+    For example, pair the monitored chunks with the count arrays from an unmonitored
+    stream read with the same chunk size and selection.
+
+    For raw count N > 0 and corrected value v = value / LP, one photon contributes
+    a = phi * (v / N) * f, with Gaussian weight phi and the five features f of :eq:`rf-round`.
+    The outputs sum N * a and N * outer(a, a), respectively. A zero count contributes zero.
+    They have shapes [lit entries, 5] and [lit entries, 5, 5], both float64. The covariance
+    assumes independent Poisson cells and returns the diagonal window blocks of :eq:`rf-box-cov`.
+
+    Cell blocks are padded. Dense hash buckets use smaller fixed blocks to bound the number of
+    candidate pairs in flight. Row sums stay on device until their single final transfer.
+    """
+    if n_rows < 1 or block_size < 1 or not np.isfinite(reach) or reach < 0:
+        raise ValueError("n_rows and block_size must be positive and reach finite and nonnegative")
+    rows = np.asarray(system["row"])
+    if np.any(rows[1:] < rows[:-1]) or np.any((rows < 0) | (rows >= n_rows)):
+        raise ValueError("system rows must be sorted and in range")
+    bounds = np.searchsorted(rows, np.arange(n_rows + 1))
+    src, branch = np.asarray(system["src"]), np.asarray(system["branch"])
+    centres, covs = np.asarray(system["centre"], np.float64), np.asarray(system["wcov"], np.float64)
+    if src.shape != rows.shape or centres.shape != (len(rows), 3) or covs.shape != (len(rows), 3, 3):
+        raise ValueError("supply a source, centre and covariance for each lit entry")
+    if np.any((branch != 0) & (branch != 1)) or np.any((src < 0) | (src >= len(branch))):
+        raise ValueError("invalid source or branch index")
+    branch = branch.astype(np.int32, copy=False)
+
+    # Carry pairs of equally deep block sums, also for rows revisited later in the stream.
+    stacks: dict[int, list] = {}
+    with float64():
+        reading: dict = {
+            k: jnp.asarray(geom[k], jnp.float64)
+            for k in ("det_trans", "beam_cen_shift", "x_distance_shift", "k_in_lab", "pol_factor", "wavelength")
+        }
+        reading["frame"] = {k: jnp.asarray(geom["frame"][k], jnp.float64) for k in ("R_L", "R_A")}
+        for r, parts in groupby(_row_chunks(chunks, n_rows), key=itemgetter(0)):
+            a, b = bounds[r : r + 2]
+            if a == b:
+                continue
+            grid = jax.device_put(_row_grid(centres[a:b], covs[a:b], branch[src[a:b]], reach))
+            size = min(block_size, max(1, 65536 // grid[3].shape[1]))
+            stack: list = []
+            for block in _cell_blocks(parts, size):
+                _add_partial(stack, _read_block(block, reading, grid, np.float64(reach**2)))
+            # A row contiguous in the file retains only its final sum. A revisited row
+            # keeps a second binary tree over visits, irrespective of how chunks were split.
+            _add_partial(stacks.setdefault(r, []), _total(stack))
+
+        stats = np.zeros((len(rows), 5))
+        var = np.zeros((len(rows), 5, 5))
+        i, j = _UPPER
+        for r, stack in stacks.items():
+            a, b = bounds[r : r + 2]
+            total = np.asarray(_total(stack))[: b - a]
+            stats[a:b] = total[:, :5]
+            var[a:b, i, j] = var[a:b, j, i] = total[:, 5:]
+    return stats, var

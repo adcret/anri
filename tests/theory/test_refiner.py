@@ -264,6 +264,60 @@ def test_window_block_code():
     np.testing.assert_allclose(block[:, 1:], np.asarray(design(ref, weight, c))[:, 1:], **tol(scale, n=48))
 
 
+def test_map_operator():
+    """Derive the dense frozen block from the complete-ray moments, then contract the two tensors directly."""
+    g, c = vec("g"), vec("c")
+    length = c.norm()
+    x = sp.Matrix(sp.symbols("x:16"))
+    anchor = sp.Matrix([1, *sp.symbols("a:15")])
+    target = sp.Matrix([1, *sp.symbols("t:4")])
+    w = sp.Symbol("w", positive=True)
+
+    def projections(z):
+        xx, yy, zz, yz, xz, xy = z[10:]
+        E = sp.Matrix([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]])
+        return z[1:10, :].reshape(3, 3) * g, g.dot(E * g)
+
+    # Differentiate rf-complete-ray with respect to the integrated moments in rf-round's basis.
+    u, q = projections(x)
+    v = x[0]
+    complete = sp.Matrix([v, *((v * (g - c) + u) / length), (v * (g.dot(g) - c.dot(c)) + q) / length**2])
+    B = w * complete.jacobian(x)
+    J = B + (w * target - B * anchor) * sp.eye(16)[0, :]
+    u0, q0 = projections(anchor)
+    reduced = w * (v * target + sp.Matrix([0, *((u - v * u0) / length), (q - v * q0) / length**2]))
+    assert is_zero(J * x - reduced)
+
+
+def test_map_operator_code():
+    """Compare all three map actions with independent dense contractions of the reference pair blocks."""
+    from anri.refine import map as refmap
+    from tests.unit.refine.test_map import dense_pairs, map_example
+
+    system, anchor, x, r, metric = map_example(37)
+    i, j, k, J = dense_pairs(system, anchor)
+    # Absolute products bound cancellation in each contraction. The pair's Gaussian involves 3x3 solves
+    # and determinants. The dense and streamed contractions also round their inner and accumulation sums.
+    cond = max(np.linalg.cond(system["wcov"]).max(), np.linalg.cond(system["wcov"][i] + system["cov"][j]).max())
+    forward = np.zeros_like(r)
+    adjoint = np.zeros_like(x)
+    normal = np.zeros((len(x), 16, 16))
+    jt = J.swapaxes(1, 2)
+    np.add.at(forward, i, (J @ x[k, :, None])[..., 0])
+    np.add.at(adjoint, k, (jt @ r[i, :, None])[..., 0])
+    np.add.at(normal, k, jt @ metric[i] @ J)
+    for got, expected, groups, terms in (
+        (refmap.forward(x, anchor, system, 3), forward, i, (abs(J) @ abs(x[k, :, None]))[..., 0]),
+        (refmap.transpose(r, anchor, system, len(x), 3), adjoint, k, (abs(jt) @ abs(r[i, :, None]))[..., 0]),
+        (refmap.normal_blocks(anchor, system, len(x), metric, 3), normal, k, abs(jt) @ abs(metric[i]) @ abs(J)),
+    ):
+        scale = np.zeros_like(expected)
+        np.add.at(scale, groups, terms)
+        # Two Gaussian factors on the normal path, two matrix products and one sum over pairs.
+        n = 2 * 48 + 16 + 5 + np.bincount(groups).max()
+        np.testing.assert_allclose(got, expected, **tol(cond * scale.max(), n=n))
+
+
 def test_photon_moments_linear():
     """rf-moments: a population's sub-volumes (any number, any deformations F_i, volumes V_i) send photons with
     g = F_i g0; their volume-weighted moments of g, |g|^2 and g g^T are linear in V, sum V_i F_i, sum V_i F_i^T F_i
