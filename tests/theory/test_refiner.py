@@ -4188,3 +4188,46 @@ def test_outer_stop():
         mean_w = ones / n
         ratio2 = ((mean_w.T * hn * (t * ones))[0]) ** 2 / (mean_w.T * hn * mean_w)[0]
         assert is_zero(ratio2 - t**2 * n * (1 + (n - 1) * rho))
+
+
+def test_local_null():
+    """rf-local-null: a null direction of one population's block is a null direction of the coupled normal."""
+    g = sp.Matrix(4, 4, lambda i, j: sp.Symbol(f"g{i}{j}", real=True))
+    # Population 0 owns columns 0-1 and its two columns are proportional: its block is singular.
+    t = sp.Symbol("t", real=True)
+    g[:, 1] = t * g[:, 0]
+    h = g.T * g
+    v = sp.Matrix([t, -1, 0, 0])
+    assert is_zero(h[:2, :2] * v[:2, :])
+    assert is_zero((v.T * h * v)[0])
+    assert is_zero(g * v)  # so H v = G^T G v = 0
+    assert is_zero(h * v)
+    r = sp.Matrix(sp.symbols("r0:4", real=True))
+    assert is_zero((g.T * r).T * v)
+    # The block's projector: P = H_kk^+ H_kk fixes its range and removes v_k.
+    block = h[:2, :2]
+    proj = block.pinv() * block
+    assert is_zero(proj * v[:2, :])
+    assert is_zero(proj * block - block)
+
+
+def test_local_null_code():
+    from anri.maths.utils import float64
+    from anri.refine import solve
+
+    rng = np.random.default_rng(3)
+    a = rng.normal(size=(30, 16))
+    a[:, 5] = 2 * a[:, 3]  # one dependent column: a one-dimensional null space
+    block = a.T @ a
+    eig, u = np.linalg.eigh(block)
+    null = u[:, 0]
+    with float64():
+        inverse, nulls, *_ = solve._preconditioner(block[None])
+        dx = rng.normal(size=(1, 16))
+        out = np.asarray(solve._determined(dx + 3 * null, inverse, block[None], nulls))
+        kept = np.asarray(solve._determined(dx, inverse, block[None], np.zeros(1, int)))
+    expected = dx[0] - (dx[0] @ null) * null
+    assert int(nulls[0]) == 1
+    # P = H^+ H rounds through two 16 x 16 products and an eigendecomposition: ulps times the condition on the range.
+    np.testing.assert_allclose(out[0], expected, **tol(np.linalg.norm(dx) * eig[-1] / eig[1], n=64))
+    np.testing.assert_array_equal(kept, dx)

@@ -46,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Map refinement's Levenberg damping also acts on each population's volume and metric coordinates (`rf-damping`), and
+  each population's step stays in the range of its own normal block (`rf-local-null`). From the indexer's output on
+  the 81-voxel fine-frame bed, with two false populations 45 degrees away in neighbouring voxels, the fit now converges
+  in 9 outer steps (it stalled, with the false pair trading a volume step a hundred times their volume); the false
+  pair is flagged and reported empty, and every other population matches the fit without them.
+
 - Map refinement reports the sandwich covariance under the recorded counts' variance (`rf-sandwich-floor`) in place
   of the inverse normal of its working weights, whose one-count floor is not noise. On the 29-voxel bed the predicted
   strain sd falls from 1.32 to 0.99 of the measured scatter. The rendered outer iteration stops when the undamped

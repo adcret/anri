@@ -48,6 +48,24 @@ PRESETS = {
 }
 
 
+LIMIT_GB = 16.0  # host memory: exit cleanly rather than let LSF kill the interactive session
+
+
+def memory_guard():
+    """Exit the process if its resident memory passes LIMIT_GB (checked every second)."""
+    import os
+    from time import sleep
+
+    page = os.sysconf("SC_PAGE_SIZE")
+    while True:
+        sleep(1)
+        with open("/proc/self/statm") as f:
+            rss = int(f.read().split()[1]) * page / 2**30
+        if rss > LIMIT_GB:
+            log(f"resident memory {rss:.1f} GiB above the {LIMIT_GB} GiB limit: stopping")
+            os._exit(75)
+
+
 def log(msg):
     print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {perf_counter() - BEGIN:8.2f}s {msg}", flush=True)
 
@@ -86,14 +104,24 @@ def peaks(preset, n, work):
         log(f"{preset}: {len(bed['grain'])} voxels, {len(bed['hkls'])} reflections, render support {bed['window']}, "
             f"up to {max_frames} frames")
         r = len(bed["omega"]) // 2
-        frame, pixel, lam, _ = render_row(bed["entries"], bed["hkls"], bed["f2"], bed["geom"],
-                                          make_row(bed["omega"][r], bed["dty"][r]), bed["det_shape"], bed["window"],
-                                          batch=32, min_value=1e-3, max_frames=max_frames)
-    frame, pixel, lam = (np.asarray(a) for a in (frame, pixel, lam))
-    # Merge cells rendered twice, then join 26-neighbours above 0.5 photons into peaks with sparse matching.
-    ny, nx = bed["det_shape"]
-    key, inverse = np.unique((frame.astype(np.int64) * ny + pixel // nx) * nx + pixel % nx, return_inverse=True)
-    value = np.bincount(inverse, weights=lam)
+        ny, nx = bed["det_shape"]
+        omega, dty = bed["omega"][r], bed["dty"][r]
+        keys, values = [], []
+        # Render 180 frames at a time (a peak split between chunks is summed below), keeping cells above 0.5 photons.
+        for lo in range(0, len(omega), 180):
+            sl = slice(lo, lo + 180)
+            frame, pixel, lam, _ = render_row(bed["entries"], bed["hkls"], bed["f2"], bed["geom"],
+                                              make_row(omega[sl], dty[sl]), bed["det_shape"], bed["window"],
+                                              batch=32, min_value=1e-3, max_frames=max_frames)
+            frame, pixel, lam = (np.asarray(a) for a in (frame, pixel, lam))
+            k, inv = np.unique((frame.astype(np.int64) + lo) * (ny * nx) + pixel, return_inverse=True)
+            v = np.bincount(inv, weights=lam)
+            keys.append(k[v > 0.05])
+            values.append(v[v > 0.05])
+            del frame, pixel, lam, k, inv, v
+    key, inverse = np.unique(np.concatenate(keys), return_inverse=True)
+    value = np.bincount(inverse, weights=np.concatenate(values))
+    # Join 26-neighbours above 0.5 photons into peaks with sparse matching.
     lit = value > 0.5
     key, value = key[lit], value[lit]
     f, rest = np.divmod(key, ny * nx)
@@ -147,6 +175,7 @@ def prepare(preset, n, work):
         window, max_frames = support(probe)
         bed = small_map(sparse, n=n, cut=4, pixels_in_spot=3, rings=RINGS, dty_step=STEP, ostep=0.05,
                         omega_range=(-90.0, 90.0), window=window, max_frames=max_frames, min_capture=0.0,
+                        frames_per_sweep=180,
                         **options(preset, n))
     geo = bed["geom"]
     log(f"Recorded {bed['photons']} photons, support {bed['window']}, capture {bed['stats']['captured_min'].min():.6f}")
@@ -186,5 +215,8 @@ if __name__ == "__main__":
     args = p.parse_args()
     utils.setup(2)
     BEGIN = perf_counter()
+    from threading import Thread
+
+    Thread(target=memory_guard, daemon=True).start()
     args.work.mkdir(parents=True, exist_ok=True)
     (peaks if args.action == "peaks" else prepare)(args.preset, args.n, args.work)

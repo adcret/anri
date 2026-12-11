@@ -180,6 +180,13 @@ def initial(work, label):
             start["sig_rot"] = np.full(len(start["ubi"]), spread[0])
     elif label == "double-spread":
         start["sig_rot"] *= 2
+    if label.startswith("drop-"):
+        # Diagnostic: the indexed start without the listed populations (indices into the populations file).
+        drop = [int(i) for i in label[5:].split("-")]
+        keep = np.setdiff1d(np.arange(len(start["ubi"])), drop)
+        for key in ("ubi", "pos", "density", "sig_rot", "voxel", "population", "fraction", "seen"):
+            if key in start:
+                start[key] = start[key][keep]
     if label in ("main", "main-true-spread"):
         # Oracle ablation on these beds: the matched truth has one population at
         # every occupied position and the main indexed slot contains that population.
@@ -266,6 +273,8 @@ def fit_map(work, label, seconds=None, rebuild_after=0):
                 "converged",
                 "changes_sd",
                 "null_directions",
+                "last_mean_step",
+                "last_step",
             )
         },
     )
@@ -389,7 +398,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=("prepare", "index", "tables", "fine-tables", *FINE_CASES, *("sd-" + case for case in FINE_CASES)),
+        choices=("prepare", "index", "tables", "fine-tables", *FINE_CASES, *("sd-" + case for case in FINE_CASES),
+                 "drop-24", "drop-26"),
     )
     parser.add_argument("--work", type=Path, default=Path("/private/tmp/anri-index-study"))
     parser.add_argument("--out", type=Path, default=Path("/private/tmp/anri-refine-index.json"))

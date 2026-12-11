@@ -117,7 +117,7 @@ def test_zero_template_can_regain_volume():
         stats = jnp.zeros((2, 5)).at[:, 0].set(jnp.array([0.75, 1.5]))
         metric = jnp.broadcast_to(jnp.eye(5), (2, 5, 5))
         inverse = jnp.broadcast_to(jnp.eye(16), (3, 16, 16))
-        damping = (jnp.zeros((3, 9)), jnp.zeros((3, 9)))
+        damping = (jnp.zeros((3, 9)), jnp.zeros((3, 9)), jnp.zeros((3, 7)))
         proposal, info = solve._solve_cached(cache, metric, stats, x, inverse, None, 1e-8, 3, 32, damping)
         fitted = refmap._cached_forward(proposal, cache)
     assert info["converged"]

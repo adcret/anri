@@ -231,17 +231,21 @@ def test_rendered_cache_and_flat_turn(example):
 
 
 def test_damped_domain_preconditioner(example):
-    # The same nine mean-increment rows must enter the PCG product and each local
-    # Cholesky factor, even in a padded group with a non-unit fitted volume.
+    # The same penalty (nine mean-increment rows, and the volume and metric diagonal) must enter the PCG product and
+    # each local Cholesky factor, even in a padded group with a non-unit fitted volume.
     _, anchor, x, _, _ = example
     weight = 1 + np.abs(x[:, 1:10])
     constraints = np.zeros((len(x), 9, 16))
     constraints[:, :, 0] = -anchor[:, :9]
     constraints[:, :, 1:10] = np.eye(9)
     gram = constraints.swapaxes(1, 2) @ (weight[:, :, None] * constraints)
+    # rf-damping: a plain diagonal on volume and the six metric coordinates as well.
+    linear = 0.5 + np.abs(x[:, (0, 10, 11, 12, 13, 14, 15)])
+    idx = np.r_[0, 10:16]
+    gram[:, idx, idx] += linear
     members = np.array([[2, 0], [1, -1]])
     with float64():
-        damping = tuple(jax.device_put(v) for v in (anchor[:, :9], weight))
+        damping = tuple(jax.device_put(v) for v in (anchor[:, :9], weight, linear))
         actual = np.asarray(solve._damp_blocks(jax.device_put(np.zeros((2, 32, 32))), members, damping))
         product = solve._damp(jax.device_put(x), damping)
     wanted = np.zeros_like(actual)

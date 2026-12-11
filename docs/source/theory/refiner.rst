@@ -3564,7 +3564,22 @@ the Jacobian column for :math:`F_{ab}` is :math:`V` times the integrated column 
 population and coordinate during the pass as the Levenberg scale. In integrated
 coordinates apply this scale divided by the current :math:`V^2` to
 :math:`dD-(D/V)dV`. A population losing volume then keeps a finite trust penalty
-on its intensive step. Include the same term when factoring the current PCG blocks.
+on its intensive step. Include the same term when factoring the current PCG blocks. Volume and the six metric
+coordinates enter the model linearly, but not the step through them: a volume step across zero is clipped, and a large
+volume change moves the intensive mean by :math:`(dD - u\,dV)/V`. A population that is nearly degenerate with another
+(the same false orientation indexed in two neighbouring voxels) has a nearly flat direction in its volume and metric,
+just above the rank cut, along which the undamped step was a hundred times its volume and no trial could descend. So
+the same strength also damps them, with the diagonal of their own normal:
+
+.. math::
+    :label: rf-damping
+
+    \Delta(\vec{d}) = \mu\,\big[\, s\,(V\,d\vec{u})^2 + \textstyle\sum_{i \in \{V, E\}} H_{ii}\, d_i^2 \,\big],
+
+with :math:`\mu` the strength, :math:`s` the intensive scale above and :math:`H_{ii}` the current local normal's
+diagonal. Its gradient is zero at zero increment, so the fixed point is unchanged, and the confirming step is undamped.
+
+**Definition:** the Levenberg penalty. **Code:** ``anri.refine.solve._damp``.
 Its quadratic penalty has zero gradient at zero increment. Reduce it
 when the rendered decrease agrees with the predicted decrease and increase it after a poor
 prediction. A zero response contributes zero
@@ -3679,6 +3694,33 @@ Cauchy-Schwarz bound, symbolic; the two-population and :math:`n`-population case
 and :math:`n = 2, 3, 4`).
 
 **Code:** :func:`anri.refine.solve.refine_map` (its stopping test).
+
+**Directions no population's own data determine.** Let :math:`\matr{H}_{kk}` be population :math:`k`'s diagonal
+block of :math:`\matr{H}` and :math:`\vec{v}` a step that is zero outside :math:`k` with
+:math:`\matr{H}_{kk}\vec{v}_k = \vec{0}`. Then
+
+.. math::
+    :label: rf-local-null
+
+    \vec{v}^T\matr{H}\vec{v} = \vec{v}_k^T\matr{H}_{kk}\vec{v}_k = 0 \;\Rightarrow\; \matr{H}\vec{v} = \vec{0},
+    \qquad \vec{b}^T\vec{v} = 0, \qquad \matr{P}_k = \matr{H}_{kk}^+\matr{H}_{kk},
+
+the first because :math:`\matr{H}` is positive semidefinite (:math:`\matr{H} = \matr{G}^T\matr{G}` in whitened
+units, so :math:`\vec{v}^T\matr{H}\vec{v} = |\matr{G}\vec{v}|^2 = 0` gives :math:`\matr{G}\vec{v} = \vec{0}`), the
+second because :math:`\vec{b} = \matr{G}^T\vec{r}`. A locally undetermined direction is undetermined for the whole map,
+adds nothing to the step's gain or to the linearised fit, and is moved only by the preconditioner
+(:eq:`rf-null-bias`). The outer step therefore keeps each population's change in the range of its own block,
+:math:`\matr{P}_k\vec{\delta}_k`. This matters where a population has left its own windows: an indexed population
+that is not in the sample (one about 45° from a real one, sharing some of its reflections) can take light from others,
+move its spots by degrees, and lose the information in most of its sixteen coordinates. Moving it along them
+arbitrarily made the rendered objective, which is not linear there, refuse every trial. Such a population is
+flagged (``null_directions``); its determined coordinates are still fitted.
+
+**Proof:** ``tests/theory/test_refiner.py::test_local_null`` (the quadratic form and :math:`\matr{G}\vec{v}`,
+symbolic, on a design whose block for one population is singular; :math:`\vec{b}^T\vec{v} = 0`; the projector),
+``tests/theory/test_refiner.py::test_local_null_code``.
+
+**Code:** ``anri.refine.solve._determined``.
 
 The cost per iteration is set by :math:`F` and the reflections per voxel. Sub-populations per bin
 (:eq:`rf-bin-moments`) multiply :math:`F` by the bins each voxel lights. The iterations are set by the beam's

@@ -216,6 +216,7 @@ def small_map(
     dty_step=1.0,
     max_frames=None,
     min_capture=0.99,
+    frames_per_sweep=None,
     **inputs,
 ):
     """Write one ImageD11 sparse count file and return its motor grids, geometry, truth and indexed start.
@@ -235,7 +236,7 @@ def small_map(
     exposure, keeping the fluence per unit translation distance fixed. Further keyword ``inputs`` go to
     ``_map_inputs`` (voxel step, material, phantom options, scan geometry). ``max_frames`` lets broad peaks take
     larger windows (window classes of :func:`anri.fwd.render.render_row`); ``min_capture`` is the smallest peak
-    capture accepted.
+    capture accepted. ``frames_per_sweep`` bounds the frames rendered at once (default: two sweeps per row).
     """
     with float64():
         bed = _map_inputs(seed, n, fluence, omega_range, ostep, rings=rings, dty_step=dty_step, **inputs)
@@ -244,6 +245,9 @@ def small_map(
         omega, dty = bed["omega"], bed["dty"]
         rows, frames = omega.shape
         parts = 2 if frames >= 4 else 1
+        if frames_per_sweep is not None:
+            # Each sweep holds every rendered cell of the peaks it reaches: bound its frames to bound host memory.
+            parts = max(parts, -(-frames // frames_per_sweep))
         width = (frames + parts - 1) // parts
         pad = width * parts - frames
         # A partial last sweep needs the same shape. Discard these extra exposures when joining.

@@ -187,17 +187,24 @@ def _solve_frozen(
     return x + dx, {**info, "linear_gain": 2 * jnp.vdot(rhs, dx) - jnp.vdot(predicted, _mv(metric, predicted))}
 
 
+_LINEAR = np.r_[0, 10:16]  # volume and the six metric coordinates
+
+
 def _damp(v: jax.Array, damping: tuple) -> jax.Array:
-    """Local mean-increment penalty, allowing volume and the independent metric to refit freely."""
-    d, diagonal = damping
+    """Levenberg penalty (:eq:`rf-damping`): on the intensive mean increment, and on volume and metric."""
+    d, diagonal, linear = damping
     delta = diagonal * (v[:, 1:10] - v[:, :1] * d)
-    return jnp.zeros_like(v).at[:, 0].set(-jnp.sum(delta * d, axis=1)).at[:, 1:10].set(delta)
+    out = jnp.zeros_like(v).at[:, 0].set(-jnp.sum(delta * d, axis=1)).at[:, 1:10].set(delta)
+    return out.at[:, _LINEAR].add(linear * v[:, _LINEAR])
 
 
 def _damp_blocks(gram: jax.Array, members: jax.Array, damping: tuple) -> jax.Array:
     """Add the same mean penalty to the principal blocks used only for preconditioning."""
     ids = jnp.maximum(members, 0)
-    d, diagonal = damping
+    d, diagonal, linear = damping
+    linear = jnp.where(members[..., None] >= 0, linear[ids], 0)
+    lin = 16 * jnp.arange(members.shape[1])[:, None] + jnp.asarray(_LINEAR)
+    gram = gram.at[:, lin, lin].add(linear)
     diagonal = jnp.where(members[..., None] >= 0, diagonal[ids], 0)
     cross = -diagonal * d[ids]
     vol = 16 * jnp.arange(members.shape[1])
@@ -312,6 +319,13 @@ def _intensive_step(x: jax.Array, direction: jax.Array, alpha: float, template: 
     u = jnp.where(volume > 0, x[:, 1:] / scale, template)
     du = (direction[:, 1:] - u * dv) / scale
     return jnp.column_stack((new_volume, new_volume * jnp.where(volume > 0, u + alpha * du, template)))
+
+
+@jax.jit
+def _determined(dx: jax.Array, inverse: jax.Array, normal: jax.Array, nulls: jax.Array) -> jax.Array:
+    """Project each population's step onto the range of its own normal block (:eq:`rf-local-null`)."""
+    projected = _mv(inverse @ normal, dx)
+    return jnp.where((nulls > 0)[:, None], projected, dx)
 
 
 @jax.jit
@@ -626,7 +640,10 @@ def _fit_catalogue(
             if exact:
                 v2 = x[:, :1] ** 2
                 mean_scale = jnp.maximum(mean_scale, v2 * jnp.diagonal(normal, axis1=1, axis2=2)[:, 1:10])
-                damping = (anchor[:, :9], jnp.where(v2 > 0, strength * mean_scale / jnp.where(v2 > 0, v2, 1), 0))
+                # rf-damping: volume and metric enter linearly, but a step across zero volume or along a nearly
+                # flat direction leaves the region where the rendered model is linear in the intensive mean.
+                linear = strength * jnp.diagonal(normal, axis1=1, axis2=2)[:, _LINEAR]
+                damping = (anchor[:, :9], jnp.where(v2 > 0, strength * mean_scale / jnp.where(v2 > 0, v2, 1), 0), linear)
             pcg_inverse = _damped_inverse(normal, damping) if damping is not None and domains is None else inverse
             # rf-outer-stop adds the inner solve's remaining error to the step's gain: solve to epsilon / 2,
             # so that error costs at most a quarter of the outer test.
@@ -642,7 +659,10 @@ def _fit_catalogue(
                     factors = (row, col, _inverse_blocks(lower, scale, ids))
                 proposal, info = _solve_cached(cache, metric, corrected, x, pcg_inverse, factors, inner, delay,
                                                max_iter, damping)
-            direction = proposal - x
+            # rf-local-null: a population's locally undetermined directions are undetermined for the whole map,
+            # carry no gain, and are moved only by the preconditioner. Keep each step in its own block's range.
+            direction = _determined(proposal - x, inverse, normal, nulls)
+            proposal = x + direction
             if exact:
                 template_metric = operator["metric_offset"] + anchor[:, 9:]
                 template = jnp.column_stack((anchor[:, :9], template_metric))
@@ -765,7 +785,7 @@ def _fit_catalogue(
             "chi2": np.asarray(chi2), "trials": np.asarray(trials).reshape(-1, 3),
             "damping": np.asarray(damping_history),
             "accepted": accepted, "rejected": rejected, "response": response,
-            "last_mean_step": mean_step,
+            "last_mean_step": mean_step, "last_step": direction,
             "fixed_render_support": support_ubi is not None, "support_ubi": support_ubi,
             "converged": status == "converged", "status": status,
         }
