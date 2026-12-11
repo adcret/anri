@@ -382,7 +382,7 @@ def refine_map(
     stats: ArrayLike | None, var: ArrayLike | None, start: dict, scan: dict, geom: dict, *,
     rel_width: float, reach: float = 6, merge: float = 0.25, tolerance: float | None = None, epsilon: float = 0.1,
     max_outer: int = 50,
-    min_mass: float = 1e-7, etacut: float = 0.2, batch: int = 32, chunk: int = 256,
+    min_mass: float = 1e-7, etacut: float = 0.2, batch: int = 1024, chunk: int = 256,
     block_size: int = 4096, delay: int = 10, max_iter: int = 2000, chunks: Iterable | Callable[[], Iterable] | None = None,
     log: Callable | None = None, cache_bytes: int = 256 << 20, response: str = "rendered",
     return_linearisation: bool = False, rebuild_after: int = 0, probes: int = 0,

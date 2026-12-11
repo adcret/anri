@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The map refiner renders 1024 lit sources per batch by default (`--batch`, was 32). On the 317-population bed on an A100: 1.43 s per outer step instead of 9.7 s, 0.26 GB more device memory, chi2 the same to the run-to-run spread of GPU summation order (bitwise equal between runs with `XLA_FLAGS=--xla_gpu_deterministic_ops=true`).
+
 - The map refiner logs each outer step's render seconds and inner-solve seconds (`timings["render"]`, `timings["inner"]`; the inner time also holds the previous step's linearisation, still queued on the device), with no host sync added.
 
 - The map refiner's censoring correction (`anri.refine.recording.deficit_statistics`) is about twice as fast: it renders 2^14 peaks at a time (its own `batch`; the solver no longer passes its entry chunk, which rendered 32 peaks per call), and gathers each pixel's 5 x 5 neighbourhood on the device (`anri.io.imaged11.sorted_neighbourhoods`, which `neighbourhoods` now wraps; the same values). One evaluation on an 81-voxel bed: 24.3 s to 13.0 s on an A100.

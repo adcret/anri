@@ -171,7 +171,7 @@ def refine(
     populations: str, sparse: str, out: str | None = None, *, rel_width: float | None = None,
     reach: float = 6, merge: float = 0.25, tolerance: float | None = None, epsilon: float = 0.1,
     max_outer: int = 50, rebuild_after: int = 0, min_mass: float = 1e-7, etacut: float = 0.2, cut: float = 0,
-    pixels_in_spot: int = 1, response: str = "rendered", batch: int = 32, chunk: int = 256,
+    pixels_in_spot: int = 1, response: str = "rendered", batch: int = 1024, chunk: int = 256,
     block_size: int = 4096, sparse_chunk: int = 32768, cache_bytes: int = 256 << 20, delay: int = 10, max_iter: int = 2000,
     window: tuple = (3, 7, 7), intensity_scale: float = 1.0, dense_bytes: int = 256 << 20,
     probes: int = 32, check: bool = False, command: str | None = None, origin: dict | None = None,
