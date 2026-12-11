@@ -1471,8 +1471,8 @@ def neighbourhoods(frame: np.ndarray, pixel: np.ndarray, values: np.ndarray, det
 
 
 def _pad_key(key: np.ndarray) -> int:
-    """A key past every cell's and its neighbours' (the largest key plus two frames' worth is far enough)."""
-    return int(np.max(key)) + 2 ** 40 if key.size else 2 ** 40
+    """Return a padding key past every cell's neighbours (the largest key plus 2^40)."""
+    return int(np.max(key)) + 2**40 if key.size else 2**40
 
 
 def sorted_neighbourhoods(key: jax.Array, values: jax.Array, at: jax.Array, det_shape: tuple[int, int],

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from functools import partial
 
 import jax
@@ -42,7 +41,7 @@ def _read_slice(key: jax.Array, light: jax.Array, cells: jax.Array, start: jax.A
 
 def _chunk_arrays(frame: np.ndarray, pixel: np.ndarray, light: np.ndarray, cells: tuple, shape: tuple,
                   size: int) -> tuple:  # fmt: skip
-    """The chunk's keys (sorted), light and cells, padded to size x a power of 2 cells (few compiles), on the device.
+    """Put the chunk's sorted keys, light and cells on the device, padded to size x a power of 2 (few compiles).
 
     Padding cells take keys past every cell's neighbours and no light, so they read nothing.
     """
