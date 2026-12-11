@@ -215,7 +215,7 @@ def test_split_light_shared_window_and_monitor(scan, corrections):
 def test_frame_chunks_match_whole_rows(scan, corrections):
     # The cut and group rule act within a frame (rec-reach): rendering a row in chunks of frames changes no sum.
     bed, _, args = scan
-    loss, fraction, _, _ = corrections
+    loss, _, _, _ = corrections
     chunked, share = recording.deficit_statistics(bed["entries"], **args, cut=1, pixels_in_spot=3, frames_per_render=3)
     whole, whole_share = recording.deficit_statistics(bed["entries"], **args, cut=1, pixels_in_spot=3,
                                                       frames_per_render=None)
