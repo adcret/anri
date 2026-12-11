@@ -2769,7 +2769,12 @@ On the 29-voxel bed (eight Poisson draws), :math:`\matr{H}^+` predicts 1.32 time
 the working variance is floor. Weights from the expected light (:eq:`rf-box-cov`'s specification) would lower the
 strain sd by 18 % on that bed (2.5 times in its brightest, single-cell grain): the floor also costs efficiency.
 Dropping the floor from the plug-in weights does not work: windows of one or two counts get weights that follow
-their own noise, and the line search fails.
+their own noise, and the line search fails. Weights from the start's rendered light (:eq:`rf-box-cov`, with the counts'
+weights kept where the data exceed the model by three of its sds) do not realise the gain either. Without a floor, a
+narrow peak's five features are nearly dependent, the start's light (grain-mean orientation, unstrained) puts the
+near-silent combinations in the wrong place, and they get unbounded weight: :math:`\chi^2` per degree of freedom 32
+and no convergence. With the floor added the scatter is unchanged (37.9 against 37.6 microstrain, eight draws). The
+bound needs weights at the solution, as iteratively reweighted least squares would give; that is not derived here.
 
 **Measured:** ``tests/unit/refine/study_floor.py`` (``--bound`` for the expected-light weights).
 
