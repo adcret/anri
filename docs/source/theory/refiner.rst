@@ -1892,6 +1892,39 @@ of voxels), at one solve each. Which ones is the maintainer's choice.
 **Proof:** ``tests/theory/test_refiner.py::test_sign_probes`` (three blocks: the expectation and variance over the eight
 sign patterns; the bound).
 
+**Is there measurable volume?** In the final linearised working noise model let
+:math:`H` be the coupled normal matrix and :math:`e` select one population's volume.
+For an estimable volume its variance is :math:`e^T H^+ e`. A component of :math:`e`
+in the joint null space makes the volume undetermined; report infinite SD and leave
+the detection test undecided. Under the Gaussian approximation and the point null
+:math:`V=0`, reject zero in favour of positive volume when
+
+.. math::
+    :label: rf-volume-test
+
+    \widehat V > \Phi^{-1}(0.95)\,\sigma_V .
+
+The ``empty`` flag marks an estimable volume that fails this one-sided 5% test.
+At a single active volume boundary with a fixed template and regular nuisance
+parameters the local estimator is the positive part of the Gaussian amplitude.
+Taking its positive part leaves every positive upper-tail threshold unchanged.
+This is a per-population test conditional on the fitted response, catalogue and noise
+model. Index selection and systematic error can affect its calibration. Keep the
+volume and every fitted population. The dense report uses the coupled inverse;
+the large-map report uses the same component of each inverse-action probe in
+:eq:`rf-probe`, so its estimated SD also carries sampling uncertainty.
+
+For a region with positive total volume :math:`S` and mean readout :math:`\bar y`,
+adding volume :math:`t` at a retained boundary template with readout :math:`y_0`
+gives :math:`(S\bar y+t y_0)/(S+t)`. Its derivative at zero is
+:math:`(y_0-\bar y)/S`. Include this amplitude contrast in the coupled regional
+SD. A region with zero total volume has undefined mean and infinite SD.
+
+**Proof:** ``tests/theory/test_refiner.py::test_volume_test`` (the variance of the
+coordinate contrast and the upper tail of the normal), ``tests/theory/test_refiner.py::test_volume_test_code``.
+
+**Code:** :func:`anri.refine.report.volume_report`.
+
 Histograms
 ----------
 
@@ -3281,6 +3314,30 @@ the difference between its direct sum on the renderer's cells and :math:`t_*` is
 at the anchor. It does not bound changes of the sample's shape away from the anchor.
 ``tests/theory/test_refiner.py::test_source_moments_code`` checks the discrete moments against direct
 sums. Empty sources have zero mass and response.
+
+For corrected cell lights :math:`w_i` with positive sum :math:`M`, differentiate
+:math:`w_i=M p_i` before dividing. This gives
+
+.. math::
+    :label: rf-cell-share
+
+    \dot p_i = (\dot w_i - p_i \textstyle\sum_j \dot w_j)/M .
+
+Common multiplicative changes in light leave the mean and covariance invariant.
+In binary64 the quotient rule as two separate terms can overflow its intermediate
+:math:`M^{-2}`. Multiplying both operands by the same locally constant power of
+two leaves the share and its differential invariant. For a positive binary64 mass
+below :math:`2^{-510}`, multiplying by :math:`2^{564}` puts the denominator
+between :math:`2^{-510}` and :math:`2^{54}`, where its inverse square is representable.
+At zero recorded mass the source contributes zero light and zero tangent. Its
+reported mean uses the reference as a placeholder.
+
+**Proof:** ``tests/theory/test_refiner.py::test_cell_share`` (differentiation
+of normalised discrete light) and ``tests/theory/test_refiner.py::test_cell_share_code``
+(the two-cell common-scale and redistribution directions).
+
+**Code:** :func:`anri.refine.moments.source_moments`.
+
 :func:`anri.refine.moments.rendered_sources` applies this reading to a fixed-size batch from
 :func:`anri.fwd.render.render_peaks`. With distortion it adds the row and column corrections to
 the integer pixel in float64. The omega array is in file order, as are the renderer's frame indices.
@@ -3428,8 +3485,11 @@ and ``tests/theory/test_refiner.py::test_response_pair_code``.
 The three tangents of :math:`\theta` with respect to :math:`a` give all nine deformation
 columns, since :math:`\partial a_i/\partial F_{mn}=\delta_{im}(g_j)_n`.
 Choose each raw integration patch at the trial mean and hold its integer origins fixed in
-the derivative. For complete counts, when the proposed mean step is within one local standard deviation, retain
-the accepted patch for the final iterations. Its value at the switch is identical. This
+the derivative. For complete counts retain the accepted patch once the proposed mean step is
+within one local standard deviation. Dropping and adding boundary pixels can produce a
+finite jump for an arbitrarily small step. After a rejection with moving origins,
+retry the trial in the patch used to compute the derivative. Retain that patch if it
+restores descent. Its value at the switch is identical. This
 keeps a sharp peak inside the integration patch during large moves and removes changes of
 quadrature domain during the final convergence check. For censored counts the direction
 conditions on the current deficit. Recompute the deficit at each trial with both raw
@@ -3437,14 +3497,92 @@ renders centred on the trial mean. The measurement windows stay fixed.
 Re-render the proposed integrated moments, halve the step until the squared whitened residual
 decreases, and report a failed search if the trial fraction reaches the square root of
 machine precision without descent. Positive
-step scaling preserves the stationary equation. Levenberg damping of the mean increment uses
-the current diagonal normal in the nine mean coordinates, applied to
-:math:`dD-(D/V)dV`. Include the same term when factoring the current PCG blocks.
+step scaling preserves the stationary equation. In the nine intensive mean coordinates
+the Jacobian column for :math:`F_{ab}` is :math:`V` times the integrated column for
+:math:`D_{ab}` at fixed volume and metric. Its squared weighted norm is therefore
+:math:`V^2 H_{D_{ab},D_{ab}}`. Use the largest such diagonal encountered for that
+population and coordinate during the pass as the Levenberg scale. In integrated
+coordinates apply this scale divided by the current :math:`V^2` to
+:math:`dD-(D/V)dV`. A population losing volume then keeps a finite trust penalty
+on its intensive step. Include the same term when factoring the current PCG blocks.
 Its quadratic penalty has zero gradient at zero increment. Reduce it
 when the rendered decrease agrees with the predicted decrease and increase it after a poor
 prediction. Confirm convergence with an undamped proposal. The stopping test uses the full proposed
 noise-scaled step and the relative decrease in objective. A zero response contributes zero
 Fisher information in its direction. Damping adds no information to the reported covariance.
+
+A trial in integrated coordinates can divide a mean increment computed at unit volume
+by a trial volume close to zero. Write :math:`m=(D,E)` (packed), :math:`u=m/V`,
+and let :math:`(v,h)` be the integrated Gauss--Newton direction. Step in volume
+and intensive moments, extending the physical volume domain to its closed boundary:
+
+.. math::
+    :label: rf-intensive-step
+
+    V_\alpha=\max(0,V+\alpha v),\qquad
+    m_\alpha=V_\alpha\,[u+\alpha(h-uv)/V]\quad (V>0).
+
+The intensive displacement uses the current accepted volume. Differentiating the
+product at zero step gives the original integrated tangent :math:`(v,h)`. At a boundary
+crossing retain the previous template and set all sixteen integrated moments to zero.
+For a fixed template the population's contribution is :math:`V f(u)`. At zero
+volume its intensive derivatives vanish and its amplitude derivative is :math:`f(u)`.
+If the gradient of half the objective along this amplitude is nonnegative, the
+one-sided stationary condition holds. Keep the slot in the catalogue and recheck
+its score at each linearisation. A negative gradient permits it to regain volume
+with its retained template. The undamped covariance includes the amplitude column
+even at a stationary boundary. There the volume SD is conditional on the template;
+the intensive readouts are undefined. The detection flag never enters this update.
+
+For a fresh complete-count rendered fit the count row at fixed indexed templates has design
+:math:`B_{ik}=\sum_{j\in k}w_{ij}`. Use its weighted least-squares estimate to
+initialise volume with :math:`\max(0,\widehat V_k)`. Use the count variances
+and one-count floor of the working noise model. The subsequent joint fit tests
+all five features, including at a slot started on the boundary.
+
+**Proof:** ``tests/theory/test_refiner.py::test_intensive_step``,
+``tests/theory/test_refiner.py::test_intensive_step_code``.
+
+**Code:** :func:`anri.refine.solve._intensive_step`.
+
+**Rebuilding a measurement.** Let :math:`N` denote the sparse cell counts, :math:`L`
+the linear reading in a particular catalogue (including the LP correction and feature
+weights), and :math:`\lambda(x)` the forward expectation in the cells. For each fixed
+choice of windows,
+
+.. math::
+    :label: rf-rebuild
+
+    \operatorname{E}[L N]=L\lambda(x),\qquad
+    \operatorname{Cov}(L N)=L\operatorname{Cov}(N)L^T .
+
+Thus each fixed set gives consistent estimating equations under its forward and
+recording models, subject to their stated approximations. Changing the windows changes
+the measurement. Re-read the same cells and recompute their weights and covariance
+after a rebuild. No past readings enter the new objective. The estimate and covariance
+use the last window set. They are conditional on that choice; selecting windows using
+the same noisy data can affect finite-sample bias and coverage.
+
+An optional restart renders the lit sources at the full fitted reciprocal bases.
+To recenter the measurement at the fitted orientation, take the rotation :math:`R`
+of the retained mean :math:`F=RH`. A source at indexed vector :math:`g`
+then centres its window at :math:`Rg` and renders light at :math:`Fg`.
+Rotation preserves the indexed ring radius and the scale of its merge grid.
+The window and renderer UBIs are respectively the indexed UBI times :math:`R^T`
+and times :math:`F^{-1}` on the right. Keep the integrated moments and all response derivatives in the
+original indexed reference. Compare lit identities, merged memberships and contributing
+pairs, and compare continuous centre motion in units of the window SD. Keep the last
+actual measurement when these discrete sets agree and centre motion is below the
+specified numerical tolerance. Convergence also requires the ordinary undamped
+full-step check on that measurement. Record each pass separately since its objective
+uses different readings.
+
+**Proof:** ``tests/theory/test_refiner.py::test_rebuild`` (the expectation and
+covariance of two linear readings, and rotating the indexed reciprocal basis);
+``tests/theory/test_refiner.py::test_rebuild_bases_code``.
+
+**Code:** :func:`anri.refine.solve._rebuild_bases` (the two UBIs).
+The choice and stopping of a catalogue are an algorithm, checked on stage files.
 
 The cost per iteration is set by :math:`F` and the reflections per voxel. Sub-populations per bin
 (:eq:`rf-bin-moments`) multiply :math:`F` by the bins each voxel lights. The iterations are set by the beam's

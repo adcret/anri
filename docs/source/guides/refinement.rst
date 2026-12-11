@@ -186,10 +186,24 @@ xx, yy, zz, yz, xz, xy order. Tension is positive and the shears are tensor comp
 ``rotation_sd`` gives the three principal rotation-vector component SDs in radians. ``strain_sd``
 gives six dimensionless SDs in strain order. ``unresolved`` marks a flagged population, an undefined
 physical readout or an unmeasurable component. Infinite SD denotes unavailable precision.
+Read ``volume`` with its coupled ``volume_sd``. An ``empty`` slot has a finite SD
+and its volume is at most 1.645 SD above zero (a one-sided 5% test).
+An infinite volume SD leaves the test undecided. All slots retain their fitted values.
+A fitted zero has undefined strain and orientation. Its volume SD describes how much
+light could be added with the last fitted template.
+Regional SDs include the change in mean if that template regains volume.
+A block containing only zero-volume slots has undefined mean and infinite SD.
 ``not_converged`` marks a fit that missed a stopping condition. Finite point values in flagged
 directions describe the fitted projection. Inspect ``history`` (objective, full-step changes,
 trials, inner PCG and timings), ``windows`` (row, branch, whitened residual and deficit fraction)
 and ``provenance/results`` (status and counts).
+
+Use ``--rebuild-after N`` to check the catalogue after N outer steps and at convergence.
+Changed lit sources, merged memberships, neighbours or centres moving more than
+``epsilon`` window SD trigger a fresh sparse reading. The outer budget covers all
+passes. Inspect objectives within each ``history/passes`` group. The final estimate,
+uncertainty and window residuals belong to the last fitted measurement. Its
+``windows/centre`` vectors are in inverse angstroms in the sample frame.
 
 The coupled noise calculation uses the accepted undamped linearisation and the fit's working
 independent-window covariance. Dense reports store the moment covariance, its rank and null

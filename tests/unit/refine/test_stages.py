@@ -154,6 +154,7 @@ def test_stage_and_cli(files, tmp_path, monkeypatch, capsys):
             "strain_sd": (5, 6),
             "x": (5, 16),
             "volume": (5,),
+            "volume_sd": (5,),
         }.items():
             assert a[name].shape == shape and a[name].dtype == np.float64
             np.testing.assert_array_equal(a[name][:], b[name][:])
@@ -169,7 +170,8 @@ def test_stage_and_cli(files, tmp_path, monkeypatch, capsys):
             "uncertainty/matrix",
         ):
             np.testing.assert_array_equal(a[name][:], b[name][:])
-        assert a["unresolved"].dtype == a["not_converged"].dtype == np.bool_
+        assert a["empty"].dtype == a["unresolved"].dtype == a["not_converged"].dtype == np.bool_
+        np.testing.assert_equal(a["empty"][:], b["empty"][:])
         np.testing.assert_array_equal(a["phase_id"][:], np.full(5, 7))
         assert a["not_converged"][:].all() == (not a["provenance/results"].attrs["converged"])
         assert a["uncertainty"].attrs["rank"] == 80
@@ -184,6 +186,9 @@ def test_stage_and_cli(files, tmp_path, monkeypatch, capsys):
     maps = diagnostics.maps(path)
     assert maps["rotation_angle"].shape == (3, 3, 1) and maps["present"].sum() == 5
     assert np.isnan(maps["effective_strain"][~maps["present"]]).all()
+    with h5py.File(path) as a:
+        np.testing.assert_equal(maps["empty"][maps["present"]], a["empty"][:])
+        np.testing.assert_equal(maps["volume_sd"][maps["present"]], a["volume_sd"][:])
     res = diagnostics.resolution_map(path, 2, target=1e8)
     np.testing.assert_equal(res[maps["present"]], 1)
     with h5py.File(pop.parent / "hist.h5", "r+") as h:
@@ -234,8 +239,35 @@ def test_probe_report(files, tmp_path):
         assert h["uncertainty"].attrs["solves_passed"]
         assert h["uncertainty"].attrs["test_contrast_variance"] > 0
         assert np.isfinite(h["strain_sd"][:]).all()
+        assert np.isfinite(h["volume_sd"][:]).all()
     res = diagnostics.resolution_map(path, 2, target=1e8)
     assert np.isfinite(res).sum() == 5
+
+
+def test_rebuild_reads_each_measurement(files, tmp_path, monkeypatch):
+    pop, sparse, opts = files
+    options = dict(opts)
+    indexed = start.from_index(pop, window=options.pop("window"))
+    options.update(rebuild_after=1, max_outer=3)
+    original = solve.reading.map_statistics
+    centres = []
+    reference = solve.catalogue.sources(indexed["ubi"], indexed["scan"]["hkls"])
+
+    def observe(chunks, geom, system, *args):
+        centres.append(np.copy(system["centre"]))
+        np.testing.assert_array_equal(reference["g0"], system["g0"])
+        return original(chunks, geom, system, *args)
+
+    monkeypatch.setattr(solve.reading, "map_statistics", observe)
+    args = (None, None, indexed, indexed["scan"], indexed["geom"])
+    with pytest.raises(ValueError, match="fresh sparse cell reader"):
+        solve.refine_map(*args, chunks=indexed["chunks"], **options)
+    path = stages.refine(pop, sparse, tmp_path / "restarted.h5", window=opts["window"], **options)
+    with h5py.File(path) as h:
+        passes = h["history/passes"]
+        assert len(centres) == len(passes) >= 2
+        assert sum(len(p["changes_sd"]) for p in passes.values()) <= options["max_outer"]
+        np.testing.assert_array_equal(centres[-1], h["windows/centre"][:])
 
 
 def test_sliced_monitor_and_raw_pixel_mask(tmp_path):

@@ -69,7 +69,9 @@ def maps(path: str) -> dict:
         angle = np.full(len(rotation), np.nan)
         if valid.any():
             angle[valid] = Rotation.from_matrix(rotation[valid]).magnitude()
-        fields = {k: _grid(h, h[k][:], np.nan) for k in ("effective_strain", "rotation_sd", "strain_sd")}
+        fields = {k: _grid(h, h[k][:], np.nan) for k in ("effective_strain", "rotation_sd", "strain_sd", "volume")}
+        if "volume_sd" in h:  # Older stage files predate the volume detection test.
+            fields.update(volume_sd=_grid(h, h["volume_sd"][:], np.nan), empty=_grid(h, h["empty"][:], False))
         return {
             **fields,
             "rotation_angle": _grid(h, angle, np.nan),
@@ -119,7 +121,8 @@ def resolution_map(
             }
         # The lattice-membership rounding bound uses the precision of the original coordinates.
         pos = h["pos"][:].astype(h["pos"].attrs["indexed_dtype"], copy=False)
-        blocks = report.block_means(
-            {"x": x}, pos, labels, block, covariance, voxel_size=h.attrs["voxel_size"], **kwargs
-        )
+        fit = {"x": x}
+        if "boundary_template" in h:
+            fit["boundary_template"] = h["boundary_template"][:]
+        blocks = report.block_means(fit, pos, labels, block, covariance, voxel_size=h.attrs["voxel_size"], **kwargs)
         return _grid(h, report.resolution_map(blocks, target), np.nan)

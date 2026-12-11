@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Map refinement reports each population's fitted volume, coupled standard deviation and one-sided
+  5% empty flag in the stage file and diagnostic maps. The optional `--rebuild-after` re-reads the
+  sparse cells when the fitted catalogue changes and records the history of each measurement.
+- Rendered source moments retain finite derivatives at extremely small positive mass. The rendered
+  map solver initialises volumes from recorded counts and takes trial steps in nonnegative
+  volume and intensive moments. A population at zero retains its template and can regain volume.
+
 - `python -m anri.refine refine` fits an indexed population map to its original sparse pixels, with a catalogue sizing dry run, an ID-checked stage file and a replayable option log. The file reports rotations, effective strains, coupled uncertainties and convergence flags. Voxel and grain-restricted block diagnostics preserve separate populations at a shared voxel.
 
 - Joint orientation and strain refinement primitives in `anri.refine`. Recorded cells and expected light share
