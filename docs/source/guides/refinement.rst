@@ -40,9 +40,8 @@ sub-volumes. Each can have its own deformation. ``population`` identifies the vo
 to fit. The source catalogue lists the entry, reflection and Ewald branch for every contributor.
 Include sources of other phases wherever their light reaches these windows. Window covariances are
 in squared inverse angstroms. A trial tolerance of :math:`10^{-10}` controls the numerical fixed point.
-Angular precision and strain precision depend on the data. A large block needs a different, sparse
-solver. The source catalogue and windows for a whole experimental indexed map are currently external
-inputs.
+Angular precision and strain precision depend on the data. The map stage below builds its own sparse
+catalogue and fixed measurement windows from an indexer's populations.
 
 The simulated scan contains no threshold loss. An experimental sparse scan requires the acquisition's
 monitor, threshold, grouping, gaps, saturation and background to be accounted for. The scan reader
@@ -55,8 +54,8 @@ Reading an answer
 -----------------
 
 Inspect ``status``, ``changes``, ``rank``, ``singular_values``, ``determined`` and the residuals.
-The polar rotation composes on the left of the indexed orientation. Effective strain is the right
-stretch of the mean reciprocal metric minus the identity in the sense of :eq:`rf-effective-stretch`.
+The polar rotation composes on the left of the indexed orientation. Effective strain is the inverse
+square root of the mean reciprocal metric minus the identity, as in :eq:`rf-effective-stretch`.
 It recovers a common direct stretch even with varying orientation. A changing stretch makes the
 measured quantity an effective strain. A missing tensor is returned as NaN. The projected integrated
 moments and their right singular vectors show which combinations remain estimable.
@@ -108,3 +107,107 @@ and model isolated numerical and model bias. Gaussian compression of each render
 29.2 microstrain of error at the stated width. Directly summing the cells removed that bias to
 the iteration tolerance. These checks cover separate sources of error. Experimental angular resolution
 still requires measured counts and a calibration with uncertainties.
+
+Refining an indexed map
+-----------------------
+
+Keep the populations HDF5 beside its companion entries NPZ. Supply the original sparse pixel file.
+The stage follows the index file IDs back to the fit and histogram, including the calibration,
+unstrained lattice, per-frame motor trajectories and monitor. The current renderer needs positive,
+finite monitor readings on the fitted frames. Each run fits one indexed phase.
+Overlapping light from an omitted phase contributes a systematic error. Choose the relative
+width from measured arcs and their indexed offsets. For example, for a measured width of 0.025::
+
+    python -m anri.refine refine sample_populations.h5 sample_sparse.h5 --rel-width 0.025 --check
+    python -m anri.refine refine sample_populations.h5 sample_sparse.h5 --rel-width 0.025 --out sample_refine.h5
+    python -m anri.refine show sample_refine.h5 --log
+
+``run`` is an alias for this single stage. ``--params file.toml`` reads its ``[refine]`` table.
+Explicit command-line options take precedence. ``--n-cpu`` sets the number of JAX CPU devices
+(default 2). From Python call :func:`anri.refine.stages.refine` with the same options using underscores.
+The returned path defaults to the source name with the refine suffix.
+
+The dry run renders the indexed sources to count lit rows and constructs the same merged windows
+and neighbour lists as the fit. It prints population, source, lit-entry, window and live-pair counts,
+the padded pair coefficient bytes, a render batch estimate and the catalogue and dense-report sizes.
+It returns before streaming photons or writing a file. Allow additional memory for XLA, temporary
+device buffers, the sparse reader, per-window weights and grouped preconditioners.
+
+.. list-table:: Choosing stage options
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Option and default
+     - What determines it
+   * - ``--rel-width`` (required), ``--reach 6``, ``--merge 0.25``
+     - Window SD as a fraction of indexed vector length, cutoff in SDs, and merge-grid fraction
+       of the narrowest SD per row and branch. Compare fits at doubled width and inspect whitened
+       residuals by row and branch. Check catalogue counts when changing the merge fraction.
+   * - ``--window 3 7 7``, ``--min-mass 1e-7``, ``--etacut 0.2``
+     - Odd render support in frames, slow pixels and fast pixels. Check captured light including
+       broad arcs. The row mass must exceed the specified fraction of that source's brightest row.
+       The absolute sine of eta must reach the cut. Examine row tails and near-axis broadening.
+   * - ``--cut 0``, ``--pixels-in-spot 1``, ``--intensity-scale 1``
+     - Use the actual raw photon threshold and connected group size from segmentation (up to three
+       pixels). Inspect the predicted missing fraction. For monitor-normalised data the raw counts
+       set the Poisson variance and threshold, and the frame multiplier normalises the readings.
+       Calibrate the multiplier on the histogram's squared structure factors for absolute volumes.
+   * - ``--response rendered``, ``--epsilon 0.1``, ``--tolerance none``
+     - The rendered tangent follows the forward response. ``unit`` selects the unit-slope comparison.
+       Epsilon controls the delayed inner energy estimate and the outer step in local SDs.
+       Tolerance adds an absolute cap on the change of a mean-deformation component.
+       Inspect the objective, full-step changes and line-search history.
+   * - ``--max-outer 50``, ``--delay 10``, ``--max-iter 2000``
+     - Outer limit, inner decrement look-ahead and inner PCG limit. Inspect the stopping reason and
+       PCG convergence before interpreting an iteration-limited result.
+   * - ``--batch 32``, ``--chunk 256``, ``--block-size 4096``, ``--sparse-chunk 32768``, ``--cache-bytes 268435456``
+     - Sources per render batch, windows per operator chunk and measured cells per reading block.
+       Sparse chunk limits the pixel records per HDF5 read. Use the catalogue dry run and measured
+       memory to size them. The cache budget covers pair
+       coefficients and grouped factors. Zero selects the streaming operator.
+   * - ``--dense-bytes 268435456``, ``--probes 32``
+     - Budget for host dense covariance workspace. Above it the stage checks one independent
+       moment-space contrast by PCG, then estimates every marginal variance with reproducible sign
+       probes. At 32 probes the one-standard-error bound on a positive variance is 25%.
+       Increase the probes when a resolution decision is near the target.
+
+Reading the map and its resolution
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each root row represents one indexed population. ``voxel`` and ``population`` are its flat index and
+slot, ``pos`` is in micrometres, and ``phase_id`` identifies the named phase (zero when the
+index supplies only its name). ``grain_id`` is present when supplied by the index. ``x`` holds the 16 fitted
+integrated moments and ``volume`` their first component. ``polar_rotation`` is the sample-frame
+rotation applied on the left of the indexed orientation. ``effective_strain`` holds
+:math:`C^{-1/2}-I` from the measured mean reciprocal metric in the indexed sample axes, in
+xx, yy, zz, yz, xz, xy order. Tension is positive and the shears are tensor components.
+``ubi`` combines this rotation and effective direct stretch with the indexed UBI.
+
+``rotation_sd`` gives the three principal rotation-vector component SDs in radians. ``strain_sd``
+gives six dimensionless SDs in strain order. ``unresolved`` marks a flagged population, an undefined
+physical readout or an unmeasurable component. Infinite SD denotes unavailable precision.
+``not_converged`` marks a fit that missed a stopping condition. Finite point values in flagged
+directions describe the fitted projection. Inspect ``history`` (objective, full-step changes,
+trials, inner PCG and timings), ``windows`` (row, branch, whitened residual and deficit fraction)
+and ``provenance/results`` (status and counts).
+
+The coupled noise calculation uses the accepted undamped linearisation and the fit's working
+independent-window covariance. Dense reports store the moment covariance, its rank and null
+directions. Matrix-free reports store the operator, whitener and preconditioner needed for subsequent
+contrasts. Their precision estimates are conditional on numerical invertibility. A failed
+inverse-solve check is recorded and yields infinite SDs. Shared photons across windows, calibration
+error, missing sources and recording bias can all affect experimental precision.
+
+:func:`anri.refine.diagnostics.maps` returns the rotation angle (radians), strain, SDs, presence and
+flags on the index grid with a separate population-slot axis. In a large, similarly oriented grain
+many voxel contrasts can be weak while the grain mean is precise. Use
+:func:`anri.refine.diagnostics.resolution_map` with a strain SD target (default :math:`10^{-4}`)::
+
+    from anri.refine import diagnostics
+    maps = diagnostics.maps("sample_refine.h5")
+    width = diagnostics.resolution_map("sample_refine.h5", block=4, labels=grain_ids)
+
+Supply one region label per population if the index has no grain IDs. This example tests
+squares of side 1, 2 and 4 voxels within each grain. It returns the smallest tested width at
+which all six SDs meet the target, with NaN where none qualifies. Each volume-weighted
+block mean includes cross-population covariance. The unfiltered point estimates remain available.

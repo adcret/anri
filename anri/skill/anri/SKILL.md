@@ -1,8 +1,8 @@
 ---
 name: anri
 description: >-
-  Index scanning-3DXRD (S3DXRD) data from scratch, calibrate its geometry, and simulate datasets from a grain map,
-  with the anri Python package (python -m anri.index, python -m anri.calib, python -m anri.simulate, anri.fwd). Read
+  Index scanning-3DXRD (S3DXRD) data, refine indexed orientation and strain, calibrate geometry, and simulate datasets,
+  with anri (python -m anri.index, python -m anri.refine, python -m anri.calib, python -m anri.simulate, anri.fwd). Read
   it before running an anri stage on a dataset; before calibrating the detector and beam geometry; before choosing
   the indexer's options (rings, y0, sample mask, lit cut, orientation grid, pruning, coarse-to-fine occupancy fit,
   populations); before judging an anri stage file or the map it holds; before rendering
@@ -15,10 +15,10 @@ compatibility: >-
   JAX has one. This file and its references ship inside the package; the manual is at https://jadball.github.io/anri/
 ---
 
-# Indexing, calibrating and simulating scanning-3DXRD data with anri
+# Indexing, refining, calibrating and simulating scanning-3DXRD data with anri
 
-anri indexes a scanning-3DXRD dataset into orientation populations per voxel, calibrates the geometry on it, and
-renders a map back into detector frames. All three run as **stages**: each reads files, writes one HDF5 file, and records in it how it was made. The files
+anri indexes a scanning-3DXRD dataset into orientation populations per voxel, refines their rotation and strain,
+calibrates the geometry and renders a map back into detector frames. Each **stage** reads files, writes one HDF5 file and records how it was made. The files
 are the record of what you did. This file is the order of work, and the checks to make before you believe a number.
 
 ## Routing
@@ -26,6 +26,7 @@ are the record of what you did. This file is the order of work, and the checks t
 | When | Load |
 |---|---|
 | choosing an indexer option, or reading what a stage wrote | [index](references/index.md) |
+| fitting indexed populations to sparse pixels, sizing refinement or judging strain precision | [refinement](references/refinement.md) |
 | simulating a dataset, rendering a map or phantom, calling `anri.fwd` | [simulate](references/simulate.md) |
 | calibrating the geometry: powder rings, then the indexed scan | [calib](references/calib.md) |
 | making a phantom to test a method (`anri.phantom`), and judging a method on it | [phantom](references/phantom.md) |

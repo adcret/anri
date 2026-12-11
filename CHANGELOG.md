@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `python -m anri.refine refine` fits an indexed population map to its original sparse pixels, with a catalogue sizing dry run, an ID-checked stage file and a replayable option log. The file reports rotations, effective strains, coupled uncertainties and convergence flags. Voxel and grain-restricted block diagnostics preserve separate populations at a shared voxel.
+
 - Joint orientation and strain refinement primitives in `anri.refine`. Recorded cells and expected light share
   float64 scattering-vector and window statistics. A small-block solver iterates the direct rendered response with independent volume,
   mean deformation and reciprocal metric per population. It reports polar rotations, effective strain, numerical

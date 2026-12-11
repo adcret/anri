@@ -291,6 +291,7 @@ def refine_map(
     min_mass: float = 1e-7, etacut: float = 0.2, batch: int = 32, chunk: int = 256,
     block_size: int = 4096, delay: int = 10, max_iter: int = 2000, chunks: Iterable | None = None,
     log: Callable | None = None, cache_bytes: int = 256 << 20, response: str = "rendered",
+    return_linearisation: bool = False,
 ) -> dict:  # fmt: skip
     """Refine one renderer node per indexed population against complete or recording-corrected statistics.
 
@@ -317,6 +318,8 @@ def refine_map(
     ``cache_bytes`` budgets the frozen pair coefficients, window normalisations and grouped
     Cholesky factors. Index arrays, source projections and kernel workspace are additional.
     Zero selects the streaming operator with population-block preconditioning.
+    With return_linearisation, the additional linearisation field holds the final operator,
+    anchor, undamped metric, whitener, population-block inverse and optional pair cache.
     """
     if not (np.isfinite(epsilon) and epsilon > 0) or (
         tolerance is not None and not (np.isfinite(tolerance) and tolerance > 0)
@@ -344,7 +347,7 @@ def refine_map(
     fit, _ = _fit_catalogue(system, entries, scan, geom, stats, var, chunks, begin=begin, report=report,
                             reach=reach, epsilon=epsilon, tolerance=tolerance, batch=batch, chunk=chunk,
                             block_size=block_size, delay=delay, max_iter=max_iter, max_outer=max_outer,
-                            cache_bytes=cache_bytes, response=response)
+                            cache_bytes=cache_bytes, response=response, return_linearisation=return_linearisation)
     return fit
 
 
@@ -353,7 +356,7 @@ def _fit_catalogue(
     chunks: Iterable | None, *, begin: float, report: Callable, reach: float, epsilon: float, tolerance: float | None,
     batch: int, chunk: int, block_size: int, delay: int, max_iter: int, max_outer: int,
     initial_mean: ArrayLike | None = None, cache_bytes: int = 256 << 20, response: str = "rendered",
-    deadline: float | None = None,
+    deadline: float | None = None, return_linearisation: bool = False,
 ) -> tuple:  # fmt: skip
     """Fit fixed windows. Also return the last linearisation for small-system uncertainty studies."""
     refs = entries["ubi"]
@@ -562,7 +565,7 @@ def _fit_catalogue(
 
         determined = nulls == 0
         physical = _read_physical(x, jnp.broadcast_to(determined[:, None], x.shape))
-        return {
+        fit = {
             **physical, "x": x, "render_mean": state, "locally_determined": determined,
             "flagged": state_invalid | ~determined, "null_directions": nulls, "discarded_features": feature_nulls,
             "local_mean_sd": mean_sd,
@@ -575,7 +578,11 @@ def _fit_catalogue(
             "last_mean_step": mean_step,
             "fixed_render_support": support_ubi is not None, "support_ubi": support_ubi,
             "converged": status == "converged", "status": status,
-        }, (operator, anchor, metric)
+        }
+        if return_linearisation:
+            fit["linearisation"] = {"operator": operator, "anchor": anchor, "metric": metric, "whitener": w,
+                                    "inverse": inverse, "cache": cache}
+        return fit, (operator, anchor, metric)
 
 
 def _domain_plan(system: dict, indices: tuple, n: int, cap: int, coefficients: int = 6) -> tuple | None:

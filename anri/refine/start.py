@@ -90,7 +90,8 @@ def _entries(populations: Path, entries: str | Path, fit: str, resolved: dict, m
     }
 
 
-def _chunks(ds: dict, sparsefile: str, monitor: str | None, detector: dict) -> Iterator:
+def _chunks(ds: dict, sparsefile: str, monitor: str | None, detector: dict, *,
+            chunk: int = 32768, maps: tuple | None = None, mask: np.ndarray | None = None) -> Iterator:  # fmt: skip
     """Stream cells labelled by acquisition row, including raw counts for a monitored scan."""
     groups = list(dict.fromkeys(s.partition("::")[0] for s in ds["scans"]))
     # Each scan or scan slice uses its own frame trajectory in the renderer.
@@ -102,7 +103,7 @@ def _chunks(ds: dict, sparsefile: str, monitor: str | None, detector: dict) -> I
         np.arange(len(row_index) + 1) - 0.5,
         ds["omegamotor"],
         ds["dtymotor"],
-        32768,
+        chunk,
         groups=groups,
         scans=ds["scans"],
         dataset_omega=ds["omega"],
@@ -110,9 +111,17 @@ def _chunks(ds: dict, sparsefile: str, monitor: str | None, detector: dict) -> I
         masterfile=ds["masterfile"],
         dtype=np.float64,
     )
-    maps = spatial.read(detector["spatial"]) if "spatial" in detector else None
+    if maps is None and "spatial" in detector:
+        maps = spatial.read(detector["spatial"])
     cells = stream(spatial=maps, monitor=monitor)
-    if monitor:
+    if mask is not None:
+        # Test the raw pixel index, before its spatial correction. When neither
+        # coordinates nor counts changed, the corrected chunk is already raw.
+        pairs = zip(cells, stream()) if monitor or maps is not None else ((c, c) for c in cells)
+        for corrected, raw in pairs:
+            keep = ~mask[raw[0].astype(np.intp), raw[1].astype(np.intp)]
+            yield tuple(a[keep] for a in corrected), raw[-1][keep]
+    elif monitor:
         for corrected, raw in zip(cells, stream()):
             yield corrected, raw[-1]
     else:
@@ -126,6 +135,8 @@ def from_index(
     min_frac: float = 0.0,
     window: tuple = (3, 7, 7),
     intensity_scale: float = 1.0,
+    sparse_chunk: int = 32768,
+    detector_support: bool = False,
 ) -> dict:
     """Read renderer entries for one indexed phase, with the original frame motors and geometry.
 
@@ -146,6 +157,8 @@ def from_index(
     convergence, bandwidth and detector PSF come from the histogram's archived
     parameter file. A fit with per-row sample drift needs a moving-sample
     model, which the current map renderer does not implement.
+    sparse_chunk bounds the number of pixel records per file read. With detector_support,
+    the measured and rendered light share the indexed detector distortion and raw mask.
     """
     if not np.isfinite(min_frac) or not 0 <= min_frac <= 1:
         raise ValueError("min_frac must be a fraction in [0, 1]")
@@ -211,6 +224,17 @@ def from_index(
         "det_shape": shape,
         "window": tuple(window),
     }
+    detector = params.detector(tables)[1]
+    maps = mask = None
+    if detector_support:
+        if "spatial" in detector:
+            maps = spatial.read(detector["spatial"], shape=shape)
+            geometry["spatial"] = maps
+        if resolved.get("detector_mask"):
+            mask = ~imaged11.read_mask(str(cwd / resolved["detector_mask"]))
+            if mask.shape != shape:
+                raise ValueError("indexed detector mask must match the frame shape")
+            geometry["detector_mask"] = scan["mask"] = mask
     return {
         **entries,
         "scan": scan,
@@ -220,5 +244,6 @@ def from_index(
         "space_group": resolved["space_group"],
         "sparsefile": sparse,
         "dataset_file": dataset_file,
-        "chunks": _chunks(ds, sparse, histogram["options"].get("monitor"), params.detector(tables)[1]),
+        "chunks": _chunks(ds, sparse, histogram["options"].get("monitor"), detector,
+                          chunk=sparse_chunk, maps=maps, mask=mask),
     }

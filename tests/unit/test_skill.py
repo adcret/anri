@@ -15,7 +15,7 @@ import unittest
 import anri
 
 SKILL = os.path.join(os.path.dirname(anri.__file__), "skill", "anri")
-COMMAND = re.compile(r"python -m anri\.(index|calib|simulate|io) ([a-z]+)([^`\n]*)")
+COMMAND = re.compile(r"python -m anri\.(index|calib|simulate|refine|io) ([a-z]+)([^`\n]*)")
 FLAG = re.compile(r"(?<![\w-])(--[a-z][a-z0-9-]*)")
 DOTTED = re.compile(r"`(anri\.[\w.]+)")
 PLOT = re.compile(r"`(plot_\w+)`")
@@ -100,7 +100,8 @@ class TestSkill(unittest.TestCase):
         subs = {"index": ("histogram", "search", "filter", "fit", "localsearch", "populations", "run", "show",
                           "powder", "phases", "lattice"),
                 "calib": ("rings", "detector", "fit", "rotation", "pars", "params", "show"),
-                "simulate": ("prepare", "render", "assemble", "run", "show"), "io": ("import", "export")}  # fmt: skip
+                "simulate": ("prepare", "render", "assemble", "run", "show"), "refine": ("refine", "run", "show"),
+                "io": ("import", "export")}  # fmt: skip
         known = {(cli, sub): options(cli, sub) for cli, names in subs.items() for sub in names}
         every = set().union(*known.values())
         n = 0

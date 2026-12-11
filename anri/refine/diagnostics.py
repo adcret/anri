@@ -1,0 +1,125 @@
+"""Voxel maps and region-restricted resolution from a refinement stage file."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from functools import partial
+
+import h5py
+import jax
+import jax.numpy as jnp
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from anri.io import provenance
+from anri.maths.utils import float64
+from anri.refine import map as refmap
+from anri.refine import report
+
+
+def _product(matrix: jax.Array, v: jax.Array) -> jax.Array:
+    return (matrix @ v[..., None])[..., 0]
+
+
+def _adjoint(forward: Callable, y: jax.Array, *, n: int) -> jax.Array:
+    return jax.linear_transpose(forward, jnp.zeros((n, 16), y.dtype))(y)[0]
+
+
+def _weighted_transpose(transpose: Callable, w: jax.Array, z: jax.Array) -> jax.Array:
+    return transpose(_product(w.swapaxes(1, 2), z))
+
+
+def _normal(forward: Callable, wt: Callable, w: jax.Array, x: jax.Array) -> jax.Array:
+    return wt(_product(w, forward(x)))
+
+
+def _operators(frozen: dict, chunk: int) -> tuple:
+    """Bind the final undamped normal, population preconditioner and whitened adjoint."""
+    bind = jax.tree_util.Partial
+    w, inverse = frozen["whitener"], frozen["inverse"]
+    n = len(inverse)
+    if frozen.get("cache") is None:
+        args = {"anchor": frozen["anchor"], "system": frozen["operator"]}
+        forward = bind(partial(refmap.forward, chunk=chunk), **args)
+        transpose = bind(partial(refmap.transpose, n_populations=n, chunk=chunk), **args)
+    else:
+        forward = bind(refmap._cached_forward, cache=frozen["cache"])
+        transpose = bind(partial(_adjoint, n=n), forward)
+    wt = bind(_weighted_transpose, transpose, w)
+    return bind(_normal, forward, wt, w), bind(_product, inverse), wt
+
+
+def _grid(h: h5py.File, values: np.ndarray, fill: bool | float) -> np.ndarray:
+    shape = tuple(h.attrs["grid_shape"])
+    out = np.full((shape[0] * shape[1], shape[2], *values.shape[1:]), fill, dtype=values.dtype)
+    out[h["voxel"][:], h["population"][:]] = values
+    return out.reshape(*shape, *values.shape[1:])
+
+
+def maps(path: str) -> dict:
+    """Return index-grid arrays [row, column, population slot, ...], with angles and rotation SDs in radians.
+
+    Empty sites have NaN numerical values. Consult present before interpreting boolean flags.
+    Strain and strain_sd use xx, yy, zz, yz, xz, xy in the indexed sample axes.
+    """
+    provenance.chain(path)
+    with h5py.File(path) as h:
+        rotation = h["polar_rotation"][:]
+        valid = np.isfinite(rotation).all(axis=(1, 2))
+        angle = np.full(len(rotation), np.nan)
+        if valid.any():
+            angle[valid] = Rotation.from_matrix(rotation[valid]).magnitude()
+        fields = {k: _grid(h, h[k][:], np.nan) for k in ("effective_strain", "rotation_sd", "strain_sd")}
+        return {
+            **fields,
+            "rotation_angle": _grid(h, angle, np.nan),
+            "present": _grid(h, np.ones(len(angle), bool), False),
+            **{k: _grid(h, h[k][:], False) for k in ("unresolved", "not_converged")},
+        }
+
+
+def resolution_map(
+    path: str, block: int | Sequence[int], *, labels: Sequence | np.ndarray | None = None, target: float = 1e-4
+) -> np.ndarray:
+    """Smallest tested dyadic width meeting target SD in every strain, on the same grid as maps.
+
+    Supply a grain/region label per population if the index has no grain IDs. At width
+    one without labels each population is evaluated separately. Every mean uses the full
+    coupled covariance or the stored matrix-free operator. NaN marks unqualified sites.
+    """
+    provenance.chain(path)
+    with h5py.File(path) as h, float64():
+        x = h["x"][:]
+        if labels is None:
+            if "grain_id" in h:
+                labels = np.asarray(h["grain_id"])
+            elif np.all(np.asarray(block) == 1):
+                labels = np.arange(len(x))
+            else:
+                raise ValueError("supply one region label per population for block means across voxels")
+        source = h["uncertainty"]
+        kwargs: dict = {}
+        if "matrix" in source:
+            covariance = {k: source[k][:] for k in ("matrix", "null")}
+        else:
+            if not source.attrs["solves_passed"]:
+                raise ValueError("the matrix-free covariance failed its inverse-solve check")
+            frozen = {k: source[k][:] for k in ("whitener", "inverse")}
+            if "cache" in source:
+                frozen["cache"] = {k: arr[:] for k, arr in source["cache"].items()}
+            else:
+                frozen["anchor"] = source["anchor"][:]
+                frozen["operator"] = {k: arr[:] for k, arr in source["operator"].items()}
+            normal, pre, wt = _operators(frozen, int(source.attrs["chunk"]))
+            covariance = (normal, pre)
+            kwargs = {
+                "voxel_probes": int(source.attrs["probes"]),
+                "whitened_transpose": wt,
+                "data_shape": frozen["whitener"].shape[:2],
+            }
+        # The lattice-membership rounding bound uses the precision of the original coordinates.
+        pos = h["pos"][:].astype(h["pos"].attrs["indexed_dtype"], copy=False)
+        blocks = report.block_means(
+            {"x": x}, pos, labels, block, covariance, voxel_size=h.attrs["voxel_size"], **kwargs
+        )
+        return _grid(h, report.resolution_map(blocks, target), np.nan)

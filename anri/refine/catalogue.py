@@ -97,6 +97,8 @@ def _render_read(pop: jax.Array, refl: jax.Array, branch: jax.Array, entries: di
                  reference: jax.Array, origins: tuple | None = None) -> tuple:  # fmt: skip
     """Render a batch and read its ten moments without returning its raw pixels to the host."""
     fr, px, light, _ = render_peaks(pop, refl, branch, entries, hkls, f2, geom, row, window, det_shape, origins)
+    if "detector_mask" in geom:
+        light = jnp.where(geom["detector_mask"][px // det_shape[1], px % det_shape[1]], 0, light)
     return moments.rendered_sources(fr, px, light, omega, det_shape[1], geom, reference)
 
 
