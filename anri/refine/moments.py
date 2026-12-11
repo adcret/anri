@@ -106,8 +106,12 @@ def window_statistics(g: ArrayLike, corrected: ArrayLike, centre: ArrayLike, win
 
 @jax.jit
 def _source_moments(g: jax.Array, light: jax.Array, reference: jax.Array) -> tuple:
-    mass = _sum_cells(light)
-    share = light / jnp.where(mass > 0, mass, 1)
+    total = _sum_cells(light)
+    lit = total > 0
+    mass = jnp.where(lit, total, 0)
+    # rf-cell-share: keep the inverse square in the quotient JVP representable.
+    scale = jnp.where(lit & (mass < 2.0**-510), 2.0**564, 1.0)
+    share = jnp.where(lit, light * scale, 0) / jnp.where(lit, mass * scale, 1)
     delta = g - reference
     first = _sum_cells(share[:, None] * delta)
     centred = delta - first

@@ -104,6 +104,27 @@ def test_outer_step_volume_units():
     np.testing.assert_allclose((absolute, sd), rescaled[2:], rtol=8 * np.finfo(float).eps, atol=0)
 
 
+def test_zero_template_can_regain_volume():
+    # Each window sees both a current contributor and one boundary template.
+    # The same template must stay at zero for excess light and re-enter for a deficit.
+    with float64():
+        k = jnp.array([0, 1, 0, 2])
+        unit = jnp.zeros((4, 5)).at[:, 0].set(1.)
+        cache = {"column": unit, "jac": jnp.zeros((4, 5, 3)), "weight": jnp.zeros(4),
+                 "source": jnp.arange(4), "pop": k, "g": jnp.ones((4, 3)), "dyad": jnp.ones((4, 6)),
+                 "window": jnp.array([0, 0, 1, 1]), "inv_l": jnp.ones(2), "inv_l2": jnp.ones(2)}
+        x = jnp.zeros((3, 16)).at[0, 0].set(1.)
+        stats = jnp.zeros((2, 5)).at[:, 0].set(jnp.array([0.75, 1.5]))
+        metric = jnp.broadcast_to(jnp.eye(5), (2, 5, 5))
+        inverse = jnp.broadcast_to(jnp.eye(16), (3, 16, 16))
+        damping = (jnp.zeros((3, 9)), jnp.zeros((3, 9)))
+        proposal, info = solve._solve_cached(cache, metric, stats, x, inverse, None, 1e-8, 3, 32, damping)
+        fitted = refmap._cached_forward(proposal, cache)
+    assert info["converged"]
+    assert proposal[1, 0] == 0 and proposal[2, 0] > 0
+    np.testing.assert_allclose(fitted, stats)
+
+
 def test_frozen_map_closure():
     with float64():
         bed = _map_inputs(0, 7, 400, (-180, 180), 0.25)
@@ -133,6 +154,11 @@ def test_frozen_map_closure():
         # A dark population exercises a singular principal block and the padded group solve.
         n = len(x0) + 1
         indices = refmap._pair_indices(system["nbr"], 1 << 20, 16)
+        count_var = weights[:, 0, 0]
+        volume_stream, stream_ok = solve._starting_volume(operator, anchor, None, stats, count_var, 1e-10, 16, 10, 2000)
+        volume_cache, cache_ok = solve._starting_volume(operator, anchor, indices, stats, count_var, 1e-10, 16, 10, 2000)
+        assert stream_ok and cache_ok
+        np.testing.assert_allclose(volume_stream, volume_cache, rtol=32 * np.finfo(float).eps)
         cache = refmap._pair_cache(operator, anchor, *indices)
         # A shared catalogue window groups the two measured populations for preconditioning.
         merged = {**system, "win": np.zeros_like(system["win"])}
@@ -181,12 +207,17 @@ def complete_bed(tmp_path_factory):
 def _fit_complete(bed, width, tolerance):
     start = {**bed["entries"], "ubi": bed["reference_ubi"]}
     kernels = (solve.block._nodes, solve._render_lit, refmap._pair_cache, refmap._cached_blocks,
-               solve._preconditioner, solve._domain_factor, solve._inverse_blocks, solve._solve_cached, solve._update_mean)
+               solve._preconditioner, solve._domain_factor, solve._inverse_blocks, solve._solve_cached,
+               solve._update_mean, solve._starting_volume, solve._intensive_step)
     before = np.array([fn._cache_size() for fn in kernels])
     chunks = stream_sparse(bed["path"], bed["ybinedges"], "rot_center", "dty", 4096, dtype=np.float64)
     fit = solve.refine_map(None, None, start, bed, bed["geom"], chunks=chunks, rel_width=width, reach=6,
                            tolerance=tolerance, epsilon=0.1, etacut=0, block_size=BLOCK)
-    assert np.all(np.array([fn._cache_size() for fn in kernels]) - before <= 1)
+    # After a rejection, backtracking computes only the objective. The renderer
+    # has one fixed-shape program for values and one for values plus tangents.
+    for fn, prior in zip(kernels, before):
+        bound = 2 if fn is solve._render_lit and fit["rejected"] else 1
+        assert fn._cache_size() - prior <= bound, fn.__name__
     return fit
 
 

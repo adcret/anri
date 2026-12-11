@@ -136,7 +136,7 @@ def index(work, rings=10):
 # equally for the two fits. Retain the independent PCG and outer stopping tests.
 OPTIONS: dict = {"rel_width": 0.015, "reach": 4.0, "etacut": 0.35, "merge": 1.0, "batch": 32, "min_mass": 1e-6}
 RENDER_WINDOW = (5, 9, 9)
-FINE_CASES = ("truth", "indexed", "true-spread", "double-spread", "cut")
+FINE_CASES = ("truth", "indexed", "true-spread", "double-spread", "cut", "main", "main-true-spread")
 
 
 def fine_scan(work):
@@ -172,7 +172,7 @@ def initial(work, label):
                 fraction=np.ones(n),
                 seen=np.ones(n),
             )
-    elif label == "true-spread":
+    elif label in ("true-spread", "main-true-spread"):
         with np.load(work / "truth.npz") as t:
             spread = np.unique(t["sig_rot"])
             if len(spread) != 1:
@@ -180,6 +180,12 @@ def initial(work, label):
             start["sig_rot"] = np.full(len(start["ubi"]), spread[0])
     elif label == "double-spread":
         start["sig_rot"] *= 2
+    if label in ("main", "main-true-spread"):
+        # Oracle ablation on these beds: the matched truth has one population at
+        # every occupied position and the main indexed slot contains that population.
+        keep = start["population"] == 0
+        for key in ("ubi", "pos", "density", "sig_rot", "voxel", "population", "fraction", "seen"):
+            start[key] = start[key][keep]
     return start
 
 
@@ -199,12 +205,14 @@ def paired_cut(work, start):
             photons += count
     scan.update(cut=1, pixels_in_spot=3, min_value=1e-3)
     # This synthetic dataset has neither a monitor nor a spatial distortion file.
-    start["chunks"] = _chunks(imaged11.read_dataset(start["dataset_file"]), str(path), None, {})
+    ds = imaged11.read_dataset(start["dataset_file"])
+    start["open_chunks"] = lambda: _chunks(ds, str(path), None, {})
+    start["chunks"] = start["open_chunks"]()
     log(f"Same Poisson exposures after cut=1 and pixels_in_spot=3: {photons} photons")
     return photons
 
 
-def fit_map(work, label, seconds=None):
+def fit_map(work, label, seconds=None, rebuild_after=0):
     from unittest.mock import patch
 
     from anri.refine import solve
@@ -234,7 +242,8 @@ def fit_map(work, label, seconds=None):
             start,
             start["scan"],
             start["geom"],
-            chunks=start["chunks"],
+            chunks=start["open_chunks"] if rebuild_after else start["chunks"],
+            rebuild_after=rebuild_after,
             log=log,
             epsilon=0.1,
             max_outer=50 if fine else 7,
@@ -261,7 +270,10 @@ def fit_map(work, label, seconds=None):
         },
     )
     if fine:
-        history = {k: res[k] for k in ("changes", "changes_sd", "chi2", "trials", "accepted", "rejected", "pcg")}
+        history = {k: res[k] for k in ("changes", "changes_sd", "chi2", "trials", "damping", "accepted", "rejected", "pcg")}
+        if "passes" in res:
+            history.update(passes=res["passes"], accepted=sum(p["accepted"] for p in res["passes"]),
+                           rejected=sum(p["rejected"] for p in res["passes"]), rebuild_after=rebuild_after)
         history.update(
             fit_s=perf_counter() - begin,
             deadline_s=seconds,
@@ -383,6 +395,7 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("/private/tmp/anri-refine-index.json"))
     parser.add_argument("--fine-n", type=int, choices=(7, 11), help="five rings and 0.05 degree frames")
     parser.add_argument("--full-turn", action="store_true")
+    parser.add_argument("--rebuild-after", type=int, default=0, help="check the measurement catalogue every N steps")
     parser.add_argument(
         "--seconds", type=float, help="fit deadline including catalogue construction and sparse reading"
     )
@@ -404,7 +417,7 @@ def main():
     elif args.action == "tables":
         tables(args.work, args.out)
     else:
-        fit_map(args.work, args.action, args.seconds)
+        fit_map(args.work, args.action, args.seconds, args.rebuild_after)
 
 
 PACK = ((0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1))
@@ -484,7 +497,7 @@ def measurements(work, label, truth, truth_y):
             "population_count": len(x),
         }
     tr = sparse.block_diag(change_reference(q), format="csr")
-    matrix = null = None
+    matrix = null = volumes = None
     with np.load(work / f"{label}_cov.npz") as cov:
         status.update(rank=int(cov["rank"]) if "rank" in cov else None, dimension=x.size)
         if "seconds" in cov:
@@ -492,6 +505,8 @@ def measurements(work, label, truth, truth_y):
         if "error" in cov:
             status["covariance_failure"] = json.loads(str(cov["error"]))
         else:
+            volumes = report.volume_report(x, {"matrix": cov["matrix"], "null": cov["null"]})
+            status["empty"] = int(volumes["empty"].sum())
             matrix = (tr @ cov["matrix"]) @ tr.T
             null = tr @ cov["null"]
             if null.shape[1]:
@@ -533,6 +548,8 @@ def measurements(work, label, truth, truth_y):
                 "initial_error_deg": angle[i],
                 "start_rotvec_deg": Rotation.from_matrix(q[i]).as_rotvec(degrees=True),
                 "volume": x[i, 0],
+                "volume_sd": None if volumes is None else volumes["volume_sd"][i],
+                "empty": None if volumes is None else volumes["empty"][i],
                 "flagged": flags[i],
                 "local_null_directions": local_nulls[i],
                 "valid": valid[i],

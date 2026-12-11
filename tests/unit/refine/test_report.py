@@ -213,11 +213,17 @@ def test_probe_diagonal():
         return v
 
     probe = report.probe_diagonal({"x": x}, same, same, same, x.shape, probes=64, seed=7)
+    np.testing.assert_array_equal(probe["volume_variance"], np.ones(len(x)))
     jac = np.asarray(report.readout_jacobian(x))
     truth = (jac**2).sum(axis=-1)
     np.testing.assert_allclose(probe["variance"][:, 3:], truth[:, 3:])
     np.testing.assert_allclose(probe["variance"][:, :3], truth[:, :3], rtol=3 * probe["relative_se_bound"])
     assert probe["relative_se_bound"] == (2 / 64) ** 0.5
+    boundary = x.copy()
+    boundary[0] = 0
+    zero = report.probe_diagonal({"x": boundary}, same, same, same, x.shape, probes=4)
+    assert zero["volume_variance"][0] == 1
+    assert np.isinf(zero["variance"][0]).all()
 
     # Two populations share a voxel. Compare all 81 entries of its probed
     # covariance to the same fixed sign perturbations propagated independently.

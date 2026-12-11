@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import h5py
+import jax
 import jax.numpy as jnp
 import numpy as np
 from Dans_Diffraction import Crystal
@@ -16,6 +17,22 @@ from anri.io.imaged11 import geom_from_pars, stream_sparse, write_scan
 from anri.maths.utils import float64
 from anri.refine import block, moments
 from tests.gonio import nscope_pars
+
+
+def test_dark_source_jvp():
+    # Two equal cells whose squared total underflows in the quotient JVP. An absent
+    # source keeps its reference placeholder even for a nonzero light seed.
+    with float64():
+        g = jnp.array([[1., 0., 0.], [1., 1., 0.]])
+        for mass in (0., 1e-225):
+            light = jnp.full(2, mass / 2)
+            seed = light if mass else jnp.ones_like(light)
+            value, change = jax.jvp(lambda w: moments.source_moments(g, w, g[0]), (light,), (seed,))
+            assert value[0] == change[0] == mass
+            for tangent in change[1:]:
+                assert np.isfinite(tangent).all()
+                if mass == 0:
+                    np.testing.assert_array_equal(tangent, 0)
 
 
 def quartz_block(path, seed=19, fluence=100.0):

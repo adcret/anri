@@ -117,6 +117,7 @@ def _uncertainty(
         _write_arrays(group, {k: cov[k] for k in ("matrix", "null")})
         group.attrs["rank"] = cov["rank"]
         sd = report.region_means({"x": safe}, np.arange(len(x)), cov)["mean_sd"]
+        volumes = report.volume_report(x, cov)
         log(f"Coupled rank {cov['rank']} of {x.size} integrated moments")
     else:
         normal, pre, wt = diagnostics._operators(frozen, chunk)
@@ -125,15 +126,20 @@ def _uncertainty(
         # Test an independent, continuous moment-space contrast against the true
         # residual first. A successful solve is a numerical check, not a rank proof.
         contrast = np.random.default_rng(0).standard_normal((1, *x.shape))
+        if "boundary" in frozen["operator"]:
+            # At zero the amplitude is the sole parameter of the retained template.
+            contrast[:, np.asarray(frozen["operator"]["boundary"]), 1:] = 0
         group.attrs.update(chunk=chunk, probes=probes, relative_variance_se_bound=np.sqrt(2 / probes))
         try:
             variance = report.contrast_variance(contrast, normal, pre)
             group.attrs["test_contrast_variance"] = float(variance[0])
             sample = report.probe_diagonal({"x": safe}, normal, pre, wt, w.shape[:2], probes=probes)
             sd = np.sqrt(sample["variance"])
+            volumes = report.volume_report(x, sample)
             group.attrs["solves_passed"] = True
         except ArithmeticError as err:
             sd = np.full((len(x), 9), np.inf)
+            volumes = report.volume_report(x, {"volume_variance": np.full(len(x), np.inf)})
             group.attrs["solves_passed"] = False
             log(f"Unresolved coupled uncertainty: {err}")
         _write_arrays(group, {"whitener": w, "inverse": frozen["inverse"]})
@@ -143,13 +149,14 @@ def _uncertainty(
         else:
             _write_arrays(group.create_group("cache"), frozen["cache"])
     sd[~physical] = np.inf
-    return sd, ~np.all(np.isfinite(sd), axis=1) | np.asarray(fit["flagged"])
+    unresolved = ~np.all(np.isfinite(sd), axis=1) | ~np.isfinite(volumes["volume_sd"]) | np.asarray(fit["flagged"])
+    return sd, unresolved, volumes
 
 
 def refine(
     populations: str, sparse: str, out: str | None = None, *, rel_width: float | None = None,
     reach: float = 6, merge: float = 0.25, tolerance: float | None = None, epsilon: float = 0.1,
-    max_outer: int = 50, min_mass: float = 1e-7, etacut: float = 0.2, cut: float = 0,
+    max_outer: int = 50, rebuild_after: int = 0, min_mass: float = 1e-7, etacut: float = 0.2, cut: float = 0,
     pixels_in_spot: int = 1, response: str = "rendered", batch: int = 32, chunk: int = 256,
     block_size: int = 4096, sparse_chunk: int = 32768, cache_bytes: int = 256 << 20, delay: int = 10, max_iter: int = 2000,
     window: tuple = (3, 7, 7), intensity_scale: float = 1.0, dense_bytes: int = 256 << 20,
@@ -176,6 +183,8 @@ def refine(
         Inner energy stopping tolerance and outer change in local standard deviations.
     max_outer
         Maximum recentring steps.
+    rebuild_after
+        Check the measurement catalogue after this many steps and at convergence. Zero keeps fixed windows.
     min_mass
         Retain rows above this fraction of the strongest row of each source.
     etacut
@@ -215,6 +224,8 @@ def refine(
         )
     if response not in ("unit", "rendered"):
         raise ValueError("response must be rendered or unit")
+    if not isinstance(rebuild_after, (int, np.integer)) or rebuild_after < 0:
+        raise ValueError("rebuild_after must be a nonnegative integer")
     populations, sparse = str(populations), str(sparse)
     path = provenance.stage_path(populations, "refine", str(out) if out is not None else None)
     chain = provenance.chain(populations)
@@ -302,13 +313,14 @@ def refine(
         entries,
         scan,
         geom,
-        chunks=indexed["chunks"],
+        chunks=indexed["open_chunks"] if rebuild_after else indexed["chunks"],
         rel_width=rel_width,
         reach=reach,
         merge=merge,
         tolerance=tolerance,
         epsilon=epsilon,
         max_outer=max_outer,
+        rebuild_after=rebuild_after,
         min_mass=min_mass,
         etacut=etacut,
         batch=batch,
@@ -332,7 +344,7 @@ def refine(
     with TemporaryDirectory(dir=Path(path).parent) as tmp:
         pending = str(Path(tmp) / "refine.h5")
         with h5py.File(pending, "w") as h, float64():
-            sd, unresolved = _uncertainty(h.create_group("uncertainty"), fit, frozen, dense, probes, chunk, log)
+            sd, unresolved, volumes = _uncertainty(h.create_group("uncertainty"), fit, frozen, dense, probes, chunk, log)
             rotation, strain = (np.asarray(fit[k]) for k in ("polar_rotation", "effective_strain"))
             ubi = indexed["ubi"] @ (np.eye(3) + strain) @ rotation.swapaxes(1, 2)
             _write_arrays(
@@ -348,13 +360,18 @@ def refine(
                     "rotation_sd": sd[:, :3],
                     "strain_sd": sd[:, 3:],
                     "x": fit["x"],
-                    "volume": fit["x"][:, 0],
+                    **volumes,
                     "unresolved": unresolved,
                     "not_converged": np.full(n, not fit["converged"]),
                 },
             )
             if grain is not None:
                 h["grain_id"] = grain
+            h["empty"].attrs["test"] = "one-sided 5% volume test with the coupled working covariance"
+            zero = volumes["volume"] == 0
+            if zero.any():
+                h["boundary_template"] = report._boundary_template(fit, zero)
+                h["boundary_template"].attrs["rows"] = "zero-volume populations in x order"
             h["pos"].attrs.update(units="um", indexed_dtype=position_dtype)
             h["ubi"].attrs["units"] = "angstrom"
             h["rotation_sd"].attrs.update(components="rx ry rz", units="rad")
@@ -362,13 +379,20 @@ def refine(
                 h[key].attrs.update(components="xx yy zz yz xz xy", units="1")
             h.attrs.update(phase=indexed["phase"], grid_shape=(side, side, slots), voxel_size=float(geom["voxel_size"]))
             history = h.create_group("history")
-            _write_arrays(history, {k: fit[k] for k in ("chi2", "changes", "changes_sd", "trials")})
+            _write_arrays(history, {k: fit[k] for k in ("chi2", "changes", "changes_sd", "trials", "damping")})
             history["trials"].attrs["columns"] = "outer_step step_fraction chi2"
             _write_arrays(history.create_group("pcg"), {k: [row[k] for row in fit["pcg"]] for k in fit["pcg"][0]})
             _write_arrays(history.create_group("timings"), fit["timings"])
+            if "passes" in fit:
+                passes = history.create_group("passes")
+                for i, record in enumerate(fit["passes"]):
+                    _write_arrays(passes.create_group(str(i)), record)
             _write_arrays(
                 h.create_group("windows"), {k: fit[k] for k in ("wrow", "wbranch", "residual", "deficit_fraction")}
             )
+            if rebuild_after:
+                h["windows/centre"] = frozen["operator"]["centre"]
+                h["windows/centre"].attrs["units"] = "1/angstrom"
             provenance.write_provenance(h, "refine", populations, options, resolved, command, sources, parameter_file)
             if h["provenance"].attrs["source_id"] != source_id:
                 raise ValueError("populations were remade during refinement")
@@ -378,10 +402,11 @@ def refine(
             {
                 "status": fit["status"],
                 "converged": fit["converged"],
-                "outer_steps": len(fit["changes"]),
+                "outer_steps": sum(len(p["changes_sd"]) for p in fit.get("passes", [fit])),
                 "chi2": fit["chi2"][-1],
-                "accepted": fit["accepted"],
-                "rejected": fit["rejected"],
+                "accepted": sum(p["accepted"] for p in fit.get("passes", [fit])),
+                "rejected": sum(p["rejected"] for p in fit.get("passes", [fit])),
+                "empty": int(volumes["empty"].sum()),
                 "unresolved": int(unresolved.sum()),
             },
         )

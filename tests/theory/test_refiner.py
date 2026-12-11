@@ -17,6 +17,46 @@ def _mat(name: str) -> sp.Matrix:
     return sp.Matrix(3, 3, lambda i, j: sp.Symbol(f"{name}{i}{j}", real=True))
 
 
+def test_volume_test():
+    # Two distinct measurements of coupled volume and nuisance coordinates.
+    # Start with independent unit-variance errors in data space.
+    a = sp.Matrix([[2, 1], [1, 3]])
+    weight = a.inv()[0, :]
+    assert is_zero(weight.dot(weight) - (a.T * a).inv()[0, 0])
+    cutoff = sp.sqrt(2) * sp.erfinv(sp.Rational(9, 10))
+    assert is_zero((1 - sp.erf(cutoff / sp.sqrt(2))) / 2 - sp.Rational(1, 20))
+    S, y, t, template = sp.symbols("S y t template", positive=True)
+    mixed = (S * y + t * template) / (S + t)
+    assert is_zero(mixed.diff(t).subs(t, 0) - (template - y) / S)
+
+
+def test_volume_test_code():
+    from anri.refine import report
+
+    x = np.zeros((3, 16))
+    x[:, 0] = [1.64, 1.65, 0.]
+    null = np.eye(48)[:, 32:33]
+    cov = np.eye(48) - null @ null.T
+    expected = report.volume_report(x, {"matrix": cov, "null": null})
+    np.testing.assert_array_equal(expected["volume_sd"], [1., 1., np.inf])
+    np.testing.assert_array_equal(expected["empty"], [True, False, False])
+
+    # Add an amplitude with SD 2 to a region of volume 2. A template with
+    # C_xx=1/4 has direct strain 1, hence gives the mixed xx strain unit SD.
+    x[:, 0] = [2, 0, 0]
+    template = np.zeros((2, 15))
+    template[:, 9] = -0.75
+    fit = {"x": x, "boundary_template": template}
+    covariance = np.zeros((48, 48))
+    covariance[16, 16] = 4
+    region = report.region_means(fit, [0, 0, 1], covariance)
+    blocks = report.block_means(fit, [[0, 0], [0, 0], [1, 0]], [0, 0, 1], 1, covariance)
+    for r in (region, blocks[1]):
+        np.testing.assert_array_equal(r["mean"][0], 0)
+        np.testing.assert_array_equal(r["mean_sd"][0], [0, 0, 0, 1, 0, 0, 0, 0, 0])
+        assert np.isnan(r["mean"][1]).all() and np.isinf(r["mean_sd"][1]).all()
+
+
 def test_cell_readings_code():
     """rf-statistic: build both unit rays, the polarisation basis and the sample's lab axes independently."""
     from anri.refine.moments import cell_readings
@@ -202,6 +242,36 @@ def test_source_moments_code():
     scale = max(1.0, np.max(abs(np.asarray(g, float))) ** 2)
     for got, want in zip(result, (float(mass), np.array(mean, float).ravel(), np.array(cov, float))):
         np.testing.assert_allclose(got, want, **tol(scale))
+
+
+def test_cell_share():
+    w, v, dw, dv, t, scale = sp.symbols("w v dw dv t scale", positive=True)
+    weights = (w + t * dw, v + t * dv)
+    p = scale * weights[0] / (scale * sum(weights))
+    dp = p.diff(t).subs(t, 0)
+    assert is_zero(dp - (dw - p.subs(t, 0) * (dw + dv)) / (w + v))
+    assert is_zero(dp.subs({dw: w, dv: v}))
+
+
+def test_cell_share_code():
+    import jax
+    import jax.numpy as jnp
+
+    from anri.maths.utils import float64
+    from anri.refine.moments import source_moments
+
+    with float64():
+        g = jnp.array([[1., 0., 0.], [1., 1., 0.]])
+        for mass in (1., 1e-225):
+            w = mass * jnp.array([0.5, 0.5])
+            for tangent, dm, dy in ((w, mass, 0.), (w * jnp.array([-1., 1.]), 0., 0.5)):
+                value, delta = jax.jvp(lambda light: source_moments(g, light, g[0]), (w,), (tangent,))
+                # The y coordinate is Bernoulli(p), with variance p(1-p), stationary at 1/2.
+                np.testing.assert_array_equal(value[1], [1., 0.5, 0.])
+                np.testing.assert_array_equal(value[2], np.diag([0., 0.25, 0.]))
+                assert delta[0] == dm
+                np.testing.assert_allclose(delta[1], [0., dy, 0.], **tol(1.))
+                np.testing.assert_allclose(delta[2], 0., **tol(1.))
 
 
 def test_window_block():
@@ -3883,6 +3953,83 @@ def test_response_code():
         assert np.linalg.norm(slope - unit) < ray_error + np.linalg.norm(broad_mean) * np.radians(pitch) / 2
 
 
+def test_rebuild():
+    R = cayley(sp.Matrix([sp.Rational(1, 5), sp.Rational(-2, 7), sp.Rational(3, 11)]))
+    B = sp.Matrix([[2, 1, 0], [0, 3, 1], [1, 0, 2]])
+    H = sp.diag(2, 3, 5)
+    assert is_zero((R * B).inv() - B.inv() * R.T)
+    assert is_zero((R * H * B).inv() - B.inv() * (R * H).inv())
+    assert is_zero((R * B).T * (R * B) - B.T * B)
+    mu, nu = sp.symbols("mu nu", positive=True)
+    n, m = sp.symbols("n m")
+    # E[N(N-1)] = mu² for a Poisson count by shifting its probability sum.
+    # Independence supplies the mixed moment E[N M].
+    moments = {(0, 0): 1, (1, 0): mu, (0, 1): nu, (2, 0): mu**2 + mu,
+               (1, 1): mu * nu, (0, 2): nu**2 + nu}
+
+    def expectation(p):
+        return sum(c * moments[i] for i, c in sp.Poly(p, n, m).terms())
+
+    for L in (sp.Matrix([[1, 2], [3, 5]]), sp.Matrix([[5, 1], [1, 4]])):
+        y = L @ sp.Matrix([n, m])
+        mean = y.applyfunc(expectation)
+        assert is_zero(mean - L @ sp.Matrix([mu, nu]))
+        assert is_zero((y * y.T).applyfunc(expectation) - mean * mean.T - L @ sp.diag(mu, nu) @ L.T)
+
+
+def test_rebuild_bases_code():
+    from anri.maths.utils import float64
+    from anri.refine.solve import _rebuild_bases
+
+    B = sp.Matrix([[2, 1, 0], [0, 3, 1], [1, 0, 2]])
+    R = cayley(sp.Matrix([sp.Rational(1, 5), sp.Rational(-2, 7), sp.Rational(3, 11)]))
+    H = sp.Matrix([[2, 1, 0], [1, 3, 0], [0, 0, 4]])
+    with float64():
+        got = _rebuild_bases(np.array(B.inv(), float)[None], np.array(R * H, float)[None])
+    for array, expected in zip(got, ((R * B).inv(), (R * H * B).inv())):
+        value = np.array(expected, float)
+        np.testing.assert_allclose(array[0], value, **tol(np.linalg.cond(value) * np.linalg.norm(value), n=32))
+
+
+def test_intensive_step():
+    a, V, v, m, h = sp.symbols("a V v m h", positive=True)
+    jac = sp.Matrix([V, m / V]).jacobian([V, m])
+    dv, du = jac @ sp.Matrix([v, h])
+    volume = V + a * dv
+    moment = volume * (m / V + a * du)
+    assert is_zero(sp.Matrix([volume, moment]).diff(a).subs(a, 0) - sp.Matrix([v, h]))
+    u = sp.symbols("u")
+    f = sp.Function("f")(u)
+    assert (V * f).diff(u).subs(V, 0) == 0
+    assert (V * f).diff(V).subs(V, 0) == f
+    # A column of the integrated Jacobian has weighted squared norm H.
+    # In intensive coordinates its column is V times as large, and
+    # the trust penalty is invariant to a change in the unit of volume.
+    H, c = sp.symbols("H c", positive=True)
+    assert is_zero((c * V)**2 * H / c**2 - V**2 * H)
+    assert is_zero(V**2 * H * du**2 - H * (h - m * v / V)**2)
+
+
+def test_intensive_step_code():
+    from anri.maths.utils import float64
+    from anri.refine.solve import _intensive_step
+
+    # From V=2, m=1, take dV=-2, dm=1/2 for half a step. Each intensive
+    # coordinate moves from 1/2 to 7/8 by the differential of m/V.
+    x = np.array([[2.] + [1.] * 15])
+    dx = np.array([[-2.] + [0.5] * 15])
+    template = np.full((1, 15), 0.5)
+    with float64():
+        got = _intensive_step(x, dx, 0.5, template)
+        crossed = _intensive_step(x, dx, 2., template)
+        released = _intensive_step(crossed, -dx, 1., template)
+        larger = _intensive_step(x, -dx, 0.5, template)
+    np.testing.assert_array_equal(got[0], [1.] + [0.875] * 15)
+    np.testing.assert_array_equal(crossed, np.zeros_like(x))
+    np.testing.assert_array_equal(released, x)
+    np.testing.assert_array_equal(larger[0], [3.] + [0.375] * 15)
+
+
 def test_response_pair_code():
     """Differentiate the nonlinear window in integrated coordinates with a free metric residual."""
     from anri.maths.utils import float64
@@ -3914,10 +4061,13 @@ def test_response_pair_code():
     with float64():
         design = np.asarray(refmap.forward(direction[None], a[None], op, 1))[0]
         at_anchor = np.asarray(refmap.forward(z[None], a[None], op, 1))[0]
+        boundary = {**op, "boundary": [True]}
+        amplitude = np.asarray(refmap.forward(direction[None], a[None], boundary, 1))[0]
         primal = {k: v for k, v in op.items() if k not in ("response", "metric_offset")}
         rendered = refmap._rendered_value(z[None], a[None], refmap._arrays(primal), 1)[0]
     np.testing.assert_allclose(at_anchor, value, **tol(np.max(np.abs(value)), n=32))
     np.testing.assert_allclose(rendered, value, **tol(np.max(np.abs(value)), n=32))
+    np.testing.assert_allclose(amplitude, direction[0] * value / z[0], **tol(np.max(np.abs(value)), n=32))
     h = np.cbrt(np.finfo(float).eps)
     fine, coarse = [(state(d)[0] - state(-d)[0]) / (2 * d) for d in (h, 2 * h)]
     bound = np.abs(fine - coarse) + 32 * np.finfo(float).eps * np.maximum(np.abs(value), np.linalg.norm(g)) / h

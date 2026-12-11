@@ -22,6 +22,8 @@ def _arrays(system: dict) -> dict:
     for key in ("response", "metric_offset"):
         if key in system:
             data[key] = jnp.asarray(system[key], jnp.float64)
+    if "boundary" in system:
+        data["boundary"] = jnp.asarray(system["boundary"], bool)
     return data
 
 
@@ -41,7 +43,8 @@ def _window_chunk(system: dict, batch: jax.Array, chunk: int) -> tuple:
 
 
 def _response_pair(g: jax.Array, c: jax.Array, window: jax.Array, mass: jax.Array, mean: jax.Array,
-                   cov: jax.Array, anchor: jax.Array, offset: jax.Array, response: jax.Array) -> tuple:  # fmt: skip
+                   cov: jax.Array, anchor: jax.Array, offset: jax.Array, response: jax.Array,
+                   boundary: jax.Array | bool = False) -> tuple:  # fmt: skip
     """Five features differentiated in the three coordinates of the deformed source vector."""
     def statistic(da: jax.Array) -> tuple:
         dm = response @ da
@@ -56,7 +59,8 @@ def _response_pair(g: jax.Array, c: jax.Array, window: jax.Array, mass: jax.Arra
     jac = jac.at[4].add(-2 * w * (g + d) / (c @ c))
     column = design[:, 0] - jac @ d
     column = column.at[4].add(-design[4, 10:] @ anchor[9:])
-    return column, jac, w
+    template = design[:, 0].at[4].add(design[4, 10:] @ offset)
+    return jnp.where(boundary, template, column), jnp.where(boundary, 0, jac), jnp.where(boundary, 0, w)
 
 
 def _pair_terms(system: dict, anchor: jax.Array, window: jax.Array, entries: jax.Array) -> tuple:
@@ -74,7 +78,8 @@ def _pair_terms(system: dict, anchor: jax.Array, window: jax.Array, entries: jax
     args = g, c, W, jnp.where(active, mass, 0), mean, cov, anchor[k]
     if "response" in system:
         response = jnp.where(active[:, None, None], system["response"][j], 0)
-        column, jac, w = jax.vmap(_response_pair)(*args, system["metric_offset"][k], response)
+        boundary = system["boundary"][k] if "boundary" in system else jnp.zeros_like(k, bool)
+        column, jac, w = jax.vmap(_response_pair)(*args, system["metric_offset"][k], response, boundary)
         return k, g, column, jac, w
     design = jax.vmap(_window_design)(*args)
     return k, g, design[:, :, 0], None, design[:, 0, 0]

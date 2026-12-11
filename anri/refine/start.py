@@ -147,6 +147,7 @@ def from_index(
 
     The result is the start argument to solve.refine_map, with its scan and geom
     keys as the next two arguments and its single-pass chunks as the measured cells.
+    Pass open_chunks for a restart that re-reads those cells for a new catalogue.
     Set the scan's recording model for censored data. Positions are in µm, UBIs in angstrom, and
     sig_rot is the per-axis standard deviation in radians. The histogram stores
     mean-normalised squared structure factors. Multiply by a calibrated intensity_scale
@@ -235,6 +236,8 @@ def from_index(
             if mask.shape != shape:
                 raise ValueError("indexed detector mask must match the frame shape")
             geometry["detector_mask"] = scan["mask"] = mask
+    open_chunks = partial(_chunks, ds, sparse, histogram["options"].get("monitor"), detector,
+                          chunk=sparse_chunk, maps=maps, mask=mask)
     return {
         **entries,
         "scan": scan,
@@ -244,6 +247,6 @@ def from_index(
         "space_group": resolved["space_group"],
         "sparsefile": sparse,
         "dataset_file": dataset_file,
-        "chunks": _chunks(ds, sparse, histogram["options"].get("monitor"), detector,
-                          chunk=sparse_chunk, maps=maps, mask=mask),
+        "chunks": open_chunks(),
+        "open_chunks": open_chunks,
     }
