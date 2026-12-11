@@ -46,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Map refinement's Levenberg strength follows Nielsen's update, and the censoring model renders each row in chunks of
+  `frames_per_render` frames (default 240), which bounds host memory without changing any sum. A 1,259-population
+  phantom (17 rings, 3,600 frames, cut 4) passed 24 GB rendering whole rows.
+
 - Map refinement's error bars include photons shared between overlapping windows (`rf-cell-probes`): the reader draws
   `--probes` cell-level noise samples in its one pass, whose covariance is that of all windows together, and both the
   dense and the probe reports use them. From an indexed start, whose neighbouring voxels' windows overlap, the

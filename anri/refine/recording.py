@@ -55,7 +55,7 @@ def deficit_statistics(
     geom: dict, det_shape: tuple[int, int], window: tuple[int, int, int], system: dict, reach: float = 6, cut: float = 0,
     pixels_in_spot: int = 1, *, batch: int = 256, block_size: int = 4096, min_value: float = 0.0,
     transmission: np.ndarray | None = None, monitor_scale: np.ndarray | None = None, mask: np.ndarray | None = None,
-    max_frames: int | None = None,
+    max_frames: int | None = None, frames_per_render: int | None = 240,
 ) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
     """Return expected missing statistics [windows, 5] and the missing fraction per window.
 
@@ -73,6 +73,7 @@ def deficit_statistics(
     readings also supply the data's post-recording multiplier M_ref/M_frame in ``monitor_scale``.
     A nonzero raw detector mask excludes a pixel from both group formation and reading. Spatial
     distortion in ``geom`` corrects pixel positions only after group formation, as on data.
+    ``frames_per_render`` bounds the frames rendered at once (None: a whole row), which bounds host memory.
     """
     if not np.isfinite(cut) or cut < 0 or not isinstance(pixels_in_spot, (int, np.integer)) or pixels_in_spot > 3:
         raise ValueError("supply a finite nonnegative cut and an integer group size of at most 3")
@@ -117,30 +118,42 @@ def deficit_statistics(
         geo = jax.device_put(geom)
 
         def read_row(r: int, a: int, b: int) -> None:
-            row = make_row(omega[r], dty[r], None if transmission is None else transmission[r])
-            frame, pixel, lam, _ = render_phases(
-                device_phases,
-                geo,
-                row,
-                det_shape,
-                window=window,
-                batch=batch,
-                min_value=min_value,
-                max_frames=max_frames,
-            )
-            slow, fast = np.divmod(pixel, det_shape[1])
-            if mask is not None:
-                live = np.asarray(mask)[slow, fast] == 0
-                frame, pixel, lam, slow, fast = (v[live] for v in (frame, pixel, lam, slow, fast))
-            if not len(lam):
-                return
-            scale = np.ones_like(lam) if monitor_scale is None else monitor_scale[r][frame]
-            cells = (slow, fast, omega[r, frame], scale)
             grid = jax.device_put(reading._row_grid(centres[a:b], wcov[a:b], branch[a:b], reach))
             size = min(block_size, max(1, 65536 // grid[3].shape[1]))  # same pair budget as the data reader
             stack: list = []
-            for coords, patches in _blocks(frame, pixel, lam, cells, det_shape, size):
-                reading._add_partial(stack, _read_losses(coords, patches, geo, grid, reach**2, cut, pixels_in_spot))
+            # The cut and group rule act within a frame (rec-reach), so the row renders in chunks of frames: each
+            # chunk integrates its own exposures of every peak, and the chunks' window sums add.
+            n = omega.shape[1]
+            step = n if frames_per_render is None else max(2, frames_per_render)
+            edges = list(range(0, n, step)) + [n]
+            if len(edges) > 2 and edges[-1] - edges[-2] < 2:
+                edges.pop(-2)
+            for lo, hi in zip(edges[:-1], edges[1:]):
+                sl = slice(lo, hi)
+                row = make_row(omega[r, sl], dty[r, sl], None if transmission is None else transmission[r, sl])
+                frame, pixel, lam, _ = render_phases(
+                    device_phases,
+                    geo,
+                    row,
+                    det_shape,
+                    window=window,
+                    batch=batch,
+                    min_value=min_value,
+                    max_frames=max_frames,
+                )
+                slow, fast = np.divmod(pixel, det_shape[1])
+                if mask is not None:
+                    live = np.asarray(mask)[slow, fast] == 0
+                    frame, pixel, lam, slow, fast = (v[live] for v in (frame, pixel, lam, slow, fast))
+                if not len(lam):
+                    continue
+                scale = np.ones_like(lam) if monitor_scale is None else monitor_scale[r, sl][frame]
+                cells = (slow, fast, omega[r, sl][frame], scale)
+                for coords, patches in _blocks(frame, pixel, lam, cells, det_shape, size):
+                    reading._add_partial(stack, _read_losses(coords, patches, geo, grid, reach**2, cut, pixels_in_spot))
+                del frame, pixel, lam, slow, fast, cells
+            if not stack:
+                return
             sums = np.asarray(reading._total(stack))[: b - a]
             deficit[a:b] = sums[:, :5]
             np.divide(sums[:, 0], sums[:, 5], out=share[a:b], where=sums[:, 5] > 0)

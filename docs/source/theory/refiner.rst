@@ -3611,6 +3611,11 @@ the same strength also damps them, with the diagonal of their own normal:
 
 with :math:`\mu` the strength, :math:`s` the intensive scale above and :math:`H_{ii}` the current local normal's
 diagonal. Its gradient is zero at zero increment, so the fixed point is unchanged, and the confirming step is undamped.
+The strength follows Nielsen's rule: after a full step with gain ratio :math:`\rho` (rendered decrease over predicted)
+:math:`\mu \leftarrow \mu\max(1/3,\, 1 - (2\rho - 1)^3)`, and after a shortened or failed step :math:`\mu \leftarrow
+\nu\mu`, :math:`\nu \leftarrow 2\nu` (:math:`\nu = 2` after each success). Halving it after every good step and
+quadrupling it after every shortened one cycled on the 317-voxel bed, whose weak strain contrasts in large grains move
+by tens of local sds at the end: 50 outer steps without converging.
 
 **Definition:** the Levenberg penalty. **Code:** ``anri.refine.solve._damp``.
 Its quadratic penalty has zero gradient at zero increment. Reduce it

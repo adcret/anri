@@ -210,3 +210,16 @@ def test_split_light_shared_window_and_monitor(scan, corrections):
     # every feature is bounded by the count on this bed (reach times relative width = 0.024).
     np.testing.assert_allclose(actual[0], 2 * loss[i], rtol=0, atol=2 * BLOCK * np.spacing(actual[0, 0]))
     np.testing.assert_allclose(shares[0], fraction[i], rtol=2 * BLOCK * np.finfo(float).eps, atol=0)
+
+
+def test_frame_chunks_match_whole_rows(scan, corrections):
+    # The cut and group rule act within a frame (rec-reach): rendering a row in chunks of frames changes no sum.
+    bed, _, args = scan
+    loss, fraction, _, _ = corrections
+    chunked, share = recording.deficit_statistics(bed["entries"], **args, cut=1, pixels_in_spot=3, frames_per_render=3)
+    whole, whole_share = recording.deficit_statistics(bed["entries"], **args, cut=1, pixels_in_spot=3,
+                                                      frames_per_render=None)
+    scale = np.abs(whole).max()
+    np.testing.assert_allclose(chunked, whole, rtol=0, atol=1e-12 * scale)
+    np.testing.assert_allclose(share, whole_share, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(loss, whole, rtol=0, atol=1e-12 * scale)

@@ -87,7 +87,7 @@ def prepare(work, fine_n=None, full_turn=False):
     (work / "geometry.toml").write_text(params.dumps_tables(tables))
 
 
-def index(work, rings=10):
+def index(work, rings=10, gridstep=2):
     # The search uses the full fundamental zone. Only the fit histogram coarsens the native rows.
     timings = {}
 
@@ -108,7 +108,7 @@ def index(work, rings=10):
         **ROLES,
         parfile=str(work / "geometry.toml"),
         rings=rings,
-        gridstep=2,
+        gridstep=gridstep,
         bins=(0.5, 0.5),
         fit_factor=(4, 4),
         tth_tol=0.16,
@@ -153,12 +153,19 @@ def initial(work, label):
 
     pop = work / "bed_populations.h5"
     fine = fine_scan(work)
-    start = from_index(pop, window=tuple(fine["window"]) if fine else RENDER_WINDOW)
+    window = tuple(fine["window"]) if fine else RENDER_WINDOW
+    if fine and "refine_frames" in fine:  # phantoms rendered with window classes (study_phantom)
+        window = (fine["refine_frames"], *window[1:])
+    start = from_index(pop, window=window)
     scan = start["scan"]
-    # The simulation sets the strongest low-ring intensity to 400 photons times
-    # 0.5 um. This known exposure sets volume units equally for both starts.
+    # The simulation sets the strongest low-ring intensity to 400 photons times the dty step.
+    # This known exposure sets volume units equally for all starts.
     low = np.sum(scan["hkls"] ** 2, axis=1) <= 12
-    scan["f2"] *= 200 / scan["f2"][low].max()
+    scan["f2"] *= 400 * (fine["dty_step_um"] if fine else 0.5) / scan["f2"][low].max()
+    if fine and fine.get("cut"):
+        # The phantom's file was thresholded: model the recording (rec-expected), as the simulator rendered it.
+        scan.update(cut=fine["cut"], pixels_in_spot=fine["pixels_in_spot"], min_value=1e-3,
+                    max_frames=fine.get("max_frames"))
     if label == "truth":
         with np.load(work / "truth.npz") as t:
             n = len(t["pos"])
