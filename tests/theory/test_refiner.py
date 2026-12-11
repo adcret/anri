@@ -4247,3 +4247,241 @@ def test_cell_probes():
     assert is_zero(total / len(patterns) - sigma)
     # The cross-window entry is the shared cells' sum, absent from each window's own block.
     assert is_zero(sigma[0, 1] - sum(a[0, p] * a[1, p] / n[p] for p in range(3)))
+
+
+def _outer_jets(cubic: bool) -> tuple:
+    """A generic whitened model R^2 -> R^3 as a Taylor jet at 0, and a residual normal to its tangent plane there
+    (the stationary condition), for the outer iteration's proofs."""
+    x = sp.Matrix(sp.symbols("x0:2", real=True))
+    jac = sp.Matrix(3, 2, lambda i, a: sp.Symbol(f"j{i}{a}", real=True))
+    curv = [sp.Matrix(2, 2, lambda a, b, i=i: sp.Symbol(f"k{i}{min(a, b)}{max(a, b)}", real=True)) for i in range(3)]
+    phi = jac * x + sp.Matrix([(x.T * curv[i] * x)[0] / 2 for i in range(3)])
+    if cubic:  # third derivatives must not enter any result at the stationary point
+        phi += sp.Matrix([sp.Symbol(f"c{i}", real=True) * x[0] ** 2 * x[1] for i in range(3)])
+    rho0 = sp.Symbol("s", real=True) * jac[:, 0].cross(jac[:, 1])
+    return x, jac, curv, phi, rho0
+
+
+def test_outer_rate():
+    """rf-outer-rate: the derivative of the damped Gauss-Newton map at a stationary point, the Hessian, Newton's
+    map, the normal part of the curvature and its invariance under a change of coordinates."""
+    x, jac, curv, phi, rho0 = _outer_jets(cubic=True)
+    zero = dict.fromkeys(x, 0)
+    mu, d0, d1 = sp.symbols("mu d0 d1", positive=True)
+    damp = sp.diag(d0, d1)
+    g = phi.jacobian(x)
+    rho = rho0 - phi
+    assert is_zero(jac.T * rho0)
+    h = jac.T * jac
+    c = sum((rho0[i] * curv[i] for i in range(3)), sp.zeros(2, 2))
+    half = (rho.T * rho)[0] / 2
+    hess = sp.hessian(half, list(x))
+    assert is_zero(hess.subs(zero) - (h - c))
+    gmap = x + (g.T * g + mu * damp).inv() * (g.T * rho)
+    assert is_zero(gmap.subs(zero))
+    claim = sp.eye(2) - (h + mu * damp).inv() * (h - c)
+    assert is_zero(gmap.jacobian(x).subs(zero) - claim)
+    assert is_zero(claim.subs(mu, 0) - h.inv() * c)
+    newton = x - hess.inv() * sp.Matrix([half.diff(v) for v in x])
+    assert is_zero(newton.jacobian(x).subs(zero))
+    # The residual at a stationary point is normal to the tangent plane, so C sees only the normal curvature.
+    assert is_zero((sp.eye(3) - jac * h.inv() * jac.T) * rho0 - rho0)
+    # x = T z + z^T Q z / 2: C and H transform as tensors there, so H^-1 C keeps its eigenvalues.
+    x, jac, curv, phi, rho0 = _outer_jets(cubic=False)
+    c = sum((rho0[i] * curv[i] for i in range(3)), sp.zeros(2, 2))
+    z = sp.Matrix(sp.symbols("z0:2", real=True))
+    t = sp.Matrix(2, 2, lambda a, b: sp.Symbol(f"t{a}{b}", real=True))
+    quad = [sp.Matrix(2, 2, lambda a, b, i=i: sp.Symbol(f"q{i}{min(a, b)}{max(a, b)}", real=True)) for i in range(2)]
+    psi = t * z + sp.Matrix([(z.T * quad[i] * z)[0] / 2 for i in range(2)])
+    phi_z = phi.subs(dict(zip(x, psi)), simultaneous=True)
+    zero_z = dict.fromkeys(z, 0)
+    assert is_zero(phi_z.jacobian(z).subs(zero_z) - jac * t)
+    c_z = sum((rho0[i] * sp.hessian(phi_z[i], list(z)).subs(zero_z) for i in range(3)), sp.zeros(2, 2))
+    assert is_zero(c_z - t.T * c * t)
+
+
+def test_outer_weak():
+    """rf-outer-weak: the contraction condition, the damped map's factor on a shared mode of (H, D) and (C, D), the
+    damped step's fraction and gain on a mode, and the steps a weak mode needs at constant damping."""
+    n = 3
+    lam, mu, cc, beta = sp.symbols("lambda mu c beta", real=True)
+    h, c = (sp.Matrix(n, n, lambda a, b, s=s: sp.Symbol(f"{s}{min(a, b)}{max(a, b)}", real=True)) for s in "hc")
+    d = sp.diag(*sp.symbols(f"d0:{n}", positive=True))
+    # Eigenvalues of M^-1/2 (H - C) M^-1/2 in (0, 2): H - C > 0 and 2 M - (H - C) > 0, the latter H + C + 2 mu D.
+    assert is_zero(2 * (h + mu * d) - (h - c) - (h + c + 2 * mu * d))
+    # A shared mode: H u = lambda D u and C u = c D u give M u = (lambda + mu) D u and (H - C) u = (lambda - c) D u,
+    # so M (t u) = M u - (H - C) u exactly when t (lambda + mu) = mu + c. Here w stands for D u.
+    w = sp.Matrix(sp.symbols(f"w0:{n}", real=True))
+    t = (mu + cc) / (lam + mu)
+    assert is_zero(t * (lam + mu) * w - ((lam + mu) * w - (lam - cc) * w))
+    # With C = c D on the whole space the characteristic determinant of the rate matrix at t is a multiple of
+    # det(H - lambda D): every mode of the pencil has that factor.
+    assert is_zero(((h + mu * d) * (1 - t) - (h - cc * d)).det() - (-t) ** n * (h - lam * d).det())
+    # One mode of unit D-norm with score beta: the damped and undamped steps solve (lambda + mu) d = beta and
+    # lambda d = beta; the linear model's gain at a step d is 2 beta d - lambda d^2.
+    step = sp.Symbol("d", real=True)
+    damped = sp.solve((lam + mu) * step - beta, step)[0]
+    full = sp.solve(lam * step - beta, step)[0]
+    s = lam / (lam + mu)
+    assert is_zero(damped - s * full) and is_zero(1 - s - mu / (lam + mu))
+
+    def gain(v):
+        return 2 * beta * v - lam * v**2
+
+    assert is_zero(gain(damped) - (2 * s - s**2) * gain(full))
+    # Steps for the full gain to fall a hundredfold at constant mu: (mu / (lambda + mu))^(2 m) <= 1/100.
+    q = sp.Rational
+    for mu_v, steps in ((q(1, 100), 4), (q(4, 100), 11), (q(16, 100), 38), (q(64, 100), 149)):
+        factor = (mu_v / (q(1, 100) + mu_v)) ** 2
+        assert factor**steps <= q(1, 100) < factor ** (steps - 1)
+
+
+def test_outer_curvature():
+    """rf-outer-curvature: C is block diagonal by population; to first order in the noise its Rayleigh quotient is
+    the noise along the model's normal curvature; the bound by the amplification of the block-scaled normal."""
+    xa, xb, ya, yb = sp.symbols("xa xb ya yb", real=True)
+    pred = sp.Function("f")(xa, xb) + sp.Function("g")(ya, yb)
+    assert all(pred.diff(u, v) == 0 for u, v in itertools.product((xa, xb), (ya, yb)))
+    # First order in the noise: phi(x) = (x, b x + k x^2 / 2), truth x = 0, data s (e1, e2).
+    x, s, e1, e2, b, k, a1, a2 = sp.symbols("x s e1 e2 b k a1 a2", real=True)
+    phi = sp.Matrix([x, b * x + k * x**2 / 2])
+    eps = sp.Matrix([e1, e2])
+    rho = s * eps - phi
+    trial = a1 * s + a2 * s**2
+    series = sp.series((phi.diff(x).T * rho)[0].subs(x, trial), s, 0, 3).removeO()
+    xs = trial.subs(sp.solve([series.coeff(s, 1), series.coeff(s, 2)], [a1, a2], dict=True)[0])
+    ratio = (rho.T * phi.diff(x, 2))[0] / (phi.diff(x).T * phi.diff(x))[0]
+    ratio = sp.series(ratio.subs(x, xs), s, 0, 2).removeO()
+    j0 = phi.diff(x).subs(x, 0)
+    h0 = (j0.T * j0)[0]
+    normal = (sp.eye(2) - j0 * j0.T / h0) * phi.diff(x, 2).subs(x, 0) / h0  # P_perp k(u), u of unit H-norm
+    assert is_zero(ratio - s * (eps.T * normal)[0])
+    # Its variance under uncorrelated unit noise (E e1 e2 = 0, E e^2 = 1) is the squared length of P_perp k(u).
+    square = sp.expand((eps.T * normal)[0] ** 2)
+    assert is_zero(square.coeff(e1, 2) + square.coeff(e2, 2) - (normal.T * normal)[0])
+    # Photons: whitened phi scales as sqrt(N), so kappa scales as 1 / sqrt(N).
+    nph = sp.Symbol("N", positive=True)
+    j_n, k_n = sp.sqrt(nph) * j0, sp.sqrt(nph) * phi.diff(x, 2).subs(x, 0)
+    h_n = (j_n.T * j_n)[0]
+    assert is_zero((sp.eye(2) - j_n * j_n.T / h_n) * k_n / h_n - normal / sp.sqrt(nph))
+    # The bound, exactly, on two populations of one coordinate each and three whitened features.
+    q = sp.Rational
+    g = sp.Matrix([[1, q(9, 10)], [q(1, 2), q(1, 2)], [0, q(1, 5)]])
+    curv = sp.Matrix([q(1, 3), 1, q(1, 2)]), sp.Matrix([q(1, 4), -q(1, 2), 1])
+    hh = g.T * g
+    lone = max(sp.sqrt((kk.T * kk)[0]) / hh[i, i] for i, kk in enumerate(curv))
+    for u in (sp.Matrix([1, -1]), sp.Matrix([1, 1]), sp.Matrix([2, -3])):
+        norm = (u.T * hh * u)[0]
+        perp = (sp.eye(3) - g * hh.inv() * g.T) * (curv[0] * u[0] ** 2 + curv[1] * u[1] ** 2)
+        amplification = (hh[0, 0] * u[0] ** 2 + hh[1, 1] * u[1] ** 2) / norm
+        assert sp.sqrt((perp.T * perp)[0]) / norm <= amplification * lone
+    # The largest amplification is 1 / lambda_min of the block-scaled normal, reached by its weakest mode.
+    scale = sp.diag(1 / sp.sqrt(hh[0, 0]), 1 / sp.sqrt(hh[1, 1]))
+    weakest = scale * sp.Matrix([1, -1])
+    amplification = (hh[0, 0] * weakest[0] ** 2 + hh[1, 1] * weakest[1] ** 2) / (weakest.T * hh * weakest)[0]
+    assert is_zero(amplification - 1 / min((scale * hh * scale).eigenvals()))
+
+
+def test_outer_frames():
+    """rf-outer-frames: the curvature of a sharp peak's frame-centre reading for a common angular shift, as a sum
+    over the spots' phases, and its limit for phases that fill the edge's layer."""
+    mu, edge = sp.symbols("mu e", real=True)
+    sigma, pitch, nph = sp.symbols("sigma h N", positive=True)
+    # Near one edge the read angle takes the two frame centres e -+ h/2, the upper with probability p.
+    p = sp.Symbol("p", positive=True)
+    mean = (edge + pitch / 2) * p + (edge - pitch / 2) * (1 - p)
+    var = (edge + pitch / 2) ** 2 * p + (edge - pitch / 2) ** 2 * (1 - p) - mean**2
+    assert is_zero(var - pitch**2 * p * (1 - p))
+    cdf = (1 + sp.erf((mu - edge) / (sp.sqrt(2) * sigma))) / 2
+    density = sp.exp(-((mu - edge) ** 2) / (2 * sigma**2)) / (sp.sqrt(2 * sp.pi) * sigma)
+    slope, curve = mean.subs(p, cdf).diff(mu), mean.subs(p, cdf).diff(mu, 2)
+    assert sp.simplify(slope - pitch * density) == 0
+    assert sp.simplify(curve + pitch * (mu - edge) / sigma**2 * density) == 0
+    # Whitened by sqrt(N v): j^2 = N B'^2 / v = N omega(z) / sigma^2 and k^2 = N B''^2 / v = N z^2 omega(z) / sigma^4,
+    # with omega = phi^2 / (Phi (1 - Phi)) in the standard normal's phi and Phi at z = (mu - e) / sigma.
+    z = sp.Symbol("z", real=True)
+    at = {mu: edge + sigma * z}
+    phi, big = sp.exp(-(z**2) / 2) / sp.sqrt(2 * sp.pi), (1 + sp.erf(z / sp.sqrt(2))) / 2
+    omega = phi**2 / (big * (1 - big))
+    v = var.subs(p, cdf)
+    assert sp.simplify((nph * slope**2 / v).subs(at) - nph * omega / sigma**2) == 0
+    assert sp.simplify((nph * curve**2 / v).subs(at) - nph * z**2 * omega / sigma**4) == 0
+    # So |k| / j^T j = sqrt(sum z^2 omega) / (sqrt(N) sum omega): sigma cancels.
+    sz, so = sp.symbols("Sz So", positive=True)
+    assert is_zero(sp.sqrt(nph * sz / sigma**4) / (nph * so / sigma**2) - sp.sqrt(sz) / (sp.sqrt(nph) * so))
+    mpmath.mp.dps = 30
+
+    def weight(x):
+        return mpmath.npdf(x) ** 2 / (mpmath.ncdf(x) * mpmath.ncdf(-x))
+
+    one = 2 * mpmath.quad(weight, [0, 2, 6, 12, 40])
+    two = 2 * mpmath.quad(lambda x: x**2 * weight(x), [0, 2, 6, 12, 40])
+    assert rounds_to(one, "1.80639") and rounds_to(two, "2.20694") and rounds_to(mpmath.sqrt(two) / one, "0.822398")
+    # Phases filling one period uniformly at h / sigma = 10: R spots at spacing h / R have z spaced 10 / R, and the
+    # sums over z in [-5, 5) approach (R sigma / h) times the integrals. The coefficient of (N R)^(-1/2):
+    ratio, spots = 10, 4000
+    grid = [mpmath.mpf(ratio) * (mpmath.mpf(r) + mpmath.mpf(1) / 2) / spots - mpmath.mpf(ratio) / 2 for r in range(spots)]
+    coefficient = mpmath.sqrt(spots * sum(x**2 * weight(x) for x in grid)) / sum(weight(x) for x in grid)
+    limit = mpmath.sqrt(two) / one * mpmath.sqrt(ratio)
+    assert rounds_to(limit, "2.60") and abs(coefficient / limit - 1) < mpmath.mpf("1e-4")
+    # Not a bound: two spots a quarter frame (2.5 sigma) either side of an edge.
+    pair = mpmath.sqrt(2 * 2 * mpmath.mpf("2.5") ** 2 * weight(2.5)) / (2 * weight(2.5))
+    assert rounds_to(pair, "11.20") and pair > 4 * limit
+    assert rounds_to(mpmath.exp(-(mpmath.pi**2) / 2), "0.007")
+
+
+def test_outer_patch():
+    """rf-outer-patch: re-rounding a patch exchanges two cells of equal light whose centres are n h apart."""
+    xx, sigma, pitch = sp.symbols("x sigma h", positive=True)
+    n = sp.Symbol("n", positive=True)
+    lo, hi = sp.symbols("lo hi", real=True)
+
+    def density(v):
+        return sp.exp(-(v**2) / (2 * sigma**2)) / (sigma * sp.sqrt(2 * sp.pi))
+
+    def cdf(v):
+        return (1 + sp.erf(v / (sigma * sp.sqrt(2)))) / 2
+
+    # Peak at 0, at the offset where the rounding changes: the old patch is [-b, a], the new one [-a, b].
+    a, b = (n - 1) * pitch / 2, (n + 1) * pitch / 2
+    dropped, taken = cdf(-a) - cdf(-b), cdf(b) - cdf(a)
+    assert sp.simplify(dropped - taken) == 0
+    centre_dropped, centre_taken = (-b - a) / 2, (a + b) / 2
+    assert is_zero(centre_taken - centre_dropped - n * pitch)
+    nph = sp.Symbol("N", positive=True)
+    jump = nph * (centre_taken * taken - centre_dropped * dropped)
+    assert sp.simplify(jump - nph * n * pitch * (cdf(b) - cdf(a))) == 0
+    # The continuous first moment of the same exchange, for comparison: 2 sigma^2 (phi_sigma(a) - phi_sigma(b)).
+    assert is_zero(sp.simplify(sp.integrate(xx * density(xx), (xx, lo, hi)) - sigma**2 * (density(lo) - density(hi))))
+    # In units of sigma sqrt(N): sqrt(N) (z+ + z-) (Phi(z+) - Phi(z-)), since n h / sigma = z+ + z-.
+    assert is_zero((a + b) / sigma - n * pitch / sigma)
+    mpmath.mp.dps = 30
+    unit = 7 * (mpmath.ncdf(4) - mpmath.ncdf(3))
+    assert rounds_to(unit, "0.00923") and rounds_to(unit * mpmath.sqrt(360), "0.18") and rounds_to(unit * 100, "0.92")
+    # The objective's jump when the whitened prediction moves by delta at residual rho = data - prediction.
+    rho, delta = (sp.Matrix(sp.symbols(f"{name}0:3", real=True)) for name in ("rho", "delta"))
+    change = ((rho - delta).T * (rho - delta))[0] - (rho.T * rho)[0]
+    assert is_zero(change - (-2 * (rho.T * delta)[0] + (delta.T * delta)[0]))
+
+
+def test_outer_split():
+    """rf-outer-split: a trial's change in chi2 as the model's gain, the curvature term, its square and the patch
+    jump; descent of the damped step when the trial and its reference share one patch."""
+    rho, gd, q = (sp.Matrix(sp.symbols(f"{name}0:3", real=True)) for name in ("rho", "g", "q"))
+    jump = sp.Symbol("J", real=True)
+    new = ((rho - gd - q).T * (rho - gd - q))[0] + jump
+    old = (rho.T * rho)[0]
+    gain = 2 * (rho.T * gd)[0] - (gd.T * gd)[0]  # 2 b^T d - d^T H d with b = G^T rho
+    assert is_zero(new - old - (-gain - 2 * (q.T * (rho - gd))[0] + (q.T * q)[0] + jump))
+    # For a quadratic model the remainder is half the second derivative along the step: 2 rho^T q = d^T C d.
+    x, jac, curv, phi, rho0 = _outer_jets(cubic=False)
+    c = sum((rho0[i] * curv[i] for i in range(3)), sp.zeros(2, 2))
+    assert is_zero(2 * (rho0.T * (phi - jac * x))[0] - (x.T * c * x)[0])
+    # On one patch chi2 is differentiable with gradient -2 b. Along d = (H + mu D)^-1 b its slope is
+    # -2 d^T (H + mu D) d, negative for any nonzero step.
+    mu = sp.Symbol("mu", positive=True)
+    h = sp.Matrix(2, 2, lambda a, b: sp.Symbol(f"h{min(a, b)}{max(a, b)}", real=True))
+    damp = sp.diag(*sp.symbols("d0:2", positive=True))
+    b = sp.Matrix(sp.symbols("b0:2", real=True))
+    d = (h + mu * damp).inv() * b
+    assert is_zero(-2 * (b.T * d)[0] + 2 * (d.T * (h + mu * damp) * d)[0])

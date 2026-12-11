@@ -3760,6 +3760,213 @@ symbolic, on a design whose block for one population is singular; :math:`\vec{b}
 
 **Code:** ``anri.refine.solve._determined``.
 
+**How fast the outer iteration converges with noise.** Work in whitened units with the windows, the working weights
+and the integration patches fixed: :math:`\vec{\varphi}(\vec{x}) = \matr{W}^{1/2}\vec{f}(\vec{x})` the prediction,
+:math:`\vec{\rho} = \matr{W}^{1/2}(\vec{T} - \vec{f})` the residual, :math:`\matr{G} =
+\partial\vec{\varphi}/\partial\vec{x}`, :math:`\matr{H} = \matr{G}^T\matr{G}`, :math:`\vec{b} =
+\matr{G}^T\vec{\rho}`. Let :math:`\mu\matr{D}` be the damping's matrix (:eq:`rf-damping`: one strength for the map,
+:math:`\matr{D}` block diagonal by population, coupling volume to the mean within a block). The damped step is the
+map :math:`\mathcal{G}_\mu(\vec{x}) = \vec{x} + (\matr{H} + \mu\matr{D})^{-1}\vec{b}`. At a stationary point
+(:math:`\vec{b} = \vec{0}`) inside the domain, where :math:`\vec{\varphi}` is smooth,
+
+.. math::
+    :label: rf-outer-rate
+
+    \mathcal{G}_\mu' = \matr{1} - (\matr{H} + \mu\matr{D})^{-1}(\matr{H} - \matr{C}), \qquad
+    C_{ab} = \vec{\rho}^T\,\partial_a\partial_b\vec{\varphi}, \qquad
+    \tfrac{1}{2}\,\partial_a\partial_b\chi^2 = (\matr{H} - \matr{C})_{ab}, \qquad
+    \mathcal{G}_0' = \matr{H}^{-1}\matr{C}.
+
+An error :math:`\vec{e}` from the stationary point becomes :math:`\mathcal{G}_\mu'\vec{e}` after one step, to first
+order. Where the residual vanishes at the solution :math:`\matr{C} = \matr{0}` and the undamped step converges at
+least quadratically. With a residual the convergence is linear, at worst at the spectral radius of
+:math:`\matr{H}^{-1}\matr{C}`, and a direction with an eigenvalue above one in size is unstable. Third derivatives do
+not enter this first derivative; they do enter a step of finite length. At a stationary point :math:`\vec{\rho}` is
+normal to the range of :math:`\matr{G}`, so :math:`\matr{C}` sees only the part of the second derivative normal to
+the model's tangent plane. Under a smooth invertible change of coordinates with Jacobian :math:`\matr{T}` both
+:math:`\matr{H}` and :math:`\matr{C}` become :math:`\matr{T}^T(\cdot)\matr{T}`, so the eigenvalues of
+:math:`\matr{H}^{-1}\matr{C}` are the same in every regular chart of the model (integrated or intensive at positive
+volume): no choice of coordinates changes the undamped rate. Newton's step, with :math:`\matr{H} - \matr{C}` in place
+of :math:`\matr{H}`, has :math:`\mathcal{G}' = \matr{0}` at a stationary point where :math:`\matr{H} - \matr{C}` is
+invertible.
+
+**Proof:** ``tests/theory/test_refiner.py::test_outer_rate`` (a generic model from two unknowns to three features as
+a Taylor jet with free first and second derivatives and one free cubic coefficient per feature, the residual normal
+to its tangent plane, a constant diagonal :math:`\matr{D}`: the Hessian, the derivative of the damped map and of
+Newton's, the projector, the change of coordinates to second order; all symbolic).
+
+**Damping and the weak contrasts.** With :math:`\matr{M} = \matr{H} + \mu\matr{D}` positive definite, the damped
+step contracts strictly, in :math:`\matr{M}`'s norm, exactly when
+
+.. math::
+    :label: rf-outer-weak
+
+    \matr{H} - \matr{C} \succ 0 \quad\text{and}\quad \matr{H} + \matr{C} + 2\mu\matr{D} \succ 0; \qquad
+    \matr{H}\vec{u} = \lambda\matr{D}\vec{u},\ \matr{C}\vec{u} = c\,\matr{D}\vec{u}
+    \ \Rightarrow\ \mathcal{G}_\mu'\vec{u} = \frac{\mu + c}{\lambda + \mu}\,\vec{u}; \qquad
+    \vec{d}_\mu = s\,\vec{d}_0,\quad \frac{q(\vec{0}) - q(\vec{d}_\mu)}{q(\vec{0}) - q(\vec{d}_0)} = 2s - s^2,
+    \quad s = \frac{\lambda}{\lambda + \mu}.
+
+The first is that the eigenvalues of :math:`\matr{M}^{-1/2}(\matr{H} - \matr{C})\matr{M}^{-1/2}` lie between 0 and 2.
+The second holds for a direction that is a mode of both pencils; for it the conditions read :math:`c < \lambda` and
+:math:`\mu > (-c - \lambda)/2`. The third is for one mode of :math:`(\matr{H}, \matr{D})` under the linear model
+:math:`q` of :eq:`rf-outer-stop`. Here :math:`\lambda` is the mode's information in units of the damping's scale:
+with :math:`\matr{D}` the diagonal of a unit-diagonal :math:`\matr{H}` of common correlation :math:`\rho`, a
+contrast has :math:`\lambda = 1 - \rho`. So with :math:`c = 0` a mode takes the fraction :math:`s` of its step and
+keeps :math:`\mu/(\lambda + \mu)` of its error: the damping is a ridge on every mode with :math:`\lambda \lesssim
+\mu`, wherever on the map the reason for raising it lies. At constant strength a mode's remaining gain falls a
+hundredfold in 4 steps at :math:`\mu = \lambda`, 11 at :math:`4\lambda`, 38 at :math:`16\lambda` and 149 at
+:math:`64\lambda`. The undamped model's gain at the damped step is :math:`2s - s^2` of the mode's full gain, about
+:math:`2\lambda/\mu` for :math:`\lambda \ll \mu`. The code's ``linear_gain`` is this quantity for the solver's raw
+increment, summed over modes, before the projection of :eq:`rf-local-null`, the intensive step of
+:eq:`rf-intensive-step` and any halving.
+
+**Proof:** ``tests/theory/test_refiner.py::test_outer_weak`` (:math:`2\matr{M} - (\matr{H} - \matr{C})` as the
+second matrix; the factor on a shared mode from :math:`\matr{M}\vec{u} = (\lambda + \mu)\matr{D}\vec{u}`, and the
+characteristic determinant for :math:`\matr{C} = c\matr{D}` on three unknowns; the modal step solved from
+:math:`(\lambda + \mu)d = \beta` and its gain; the step counts in rationals; all symbolic or exact).
+
+**The curvature term.** Without the cut, a window's prediction is a sum over its pairs, each a function of one
+population's sixteen unknowns (:eq:`rf-map-operator`, :eq:`rf-response`). So :math:`\matr{C}` has no entries between
+populations: it is block diagonal, and the Hessian :math:`\matr{H} - \matr{C}` differs from :math:`\matr{H}` only in
+the sixteen by sixteen blocks (each block's residual still depends on every population in its windows). With the
+cut the deficit depends on the summed light of all populations in a cell, and this does not hold. For a direction
+:math:`\vec{u}` write :math:`\vec{k}(\vec{u}) = \sum_{ab}u_a u_b\,\partial_a\partial_b\vec{\varphi}`, and
+:math:`\matr{P}_\perp = \matr{1} - \matr{G}\matr{H}^{-1}\matr{G}^T`. At a correctly specified solution inside the
+domain, for any fixed working weights, the residual is :math:`\matr{P}_\perp\vec{\epsilon}` to first order in the
+whitened noise :math:`\vec{\epsilon}`, and for :math:`\vec{u}^T\matr{H}\vec{u} = 1`
+
+.. math::
+    :label: rf-outer-curvature
+
+    \vec{u}^T\matr{C}\vec{u} = \vec{\epsilon}^T\matr{P}_\perp\vec{k}(\vec{u}), \qquad
+    |\matr{P}_\perp\vec{k}(\vec{u})| \;\le\; \sum_k|\vec{k}_k(\vec{u}_k)| \;\le\;
+    \vec{u}^T\matr{H}_D\vec{u}\;\max_k\kappa_k, \qquad
+    \kappa_k = \max_{\vec{v}}\frac{|\vec{k}_k(\vec{v})|}{\vec{v}^T\matr{H}_{kk}\vec{v}},
+
+with :math:`\matr{H}_D` the block diagonal of :math:`\matr{H}` and the maximum over directions the block determines.
+The quotient has mean zero and variance :math:`\vec{z}^T\matr{S}\vec{z}`, :math:`\vec{z} =
+\matr{P}_\perp\vec{k}(\vec{u})`, :math:`\matr{S}` the whitened noise's covariance: sd :math:`|\vec{z}|` where the
+weights are the inverse of the true covariance. Where counts and their variance both scale with the exposure
+:math:`N`, it falls as :math:`N^{-1/2}`; a floor in the weights changes that law. The factor
+:math:`\vec{u}^T\matr{H}_D\vec{u}` (with :math:`\vec{u}^T\matr{H}\vec{u} = 1`) is at most :math:`1/\lambda_{\min}` of
+:math:`\matr{H}_D^{-1/2}\matr{H}\matr{H}_D^{-1/2}` on the fitted space, and is reached by its weakest mode, a
+contrast between populations that share their rays. This is a bound on one direction's sd. It does not decide
+convergence, which the realized matrix does (:eq:`rf-outer-weak`), and a bound above one does not show that the
+curvature is large: it says where it can be. It can be large only in the weak modes.
+
+**Proof:** ``tests/theory/test_refiner.py::test_outer_curvature`` (no mixed derivative between two populations'
+terms; the stationary point of a curved two-feature model as a series in the noise, and the quotient's first order;
+its variance under unit noise; the scaling with :math:`N`; the two inequalities are the triangle inequality and the
+definition of :math:`\kappa_k`, checked exactly, with the maximum's value, on two populations with three features).
+
+**A sharp peak's frames.** How large is :math:`\kappa_k`? Take one spot of :math:`N` photons with a Gaussian angular
+profile of sd :math:`\sigma \ll h` in frames of pitch :math:`h`, the read angle's sum as its one feature, weighted
+by its own counting variance, and one unknown, a common shift of the angle. Near an edge the read angle takes two
+values, with variance :math:`h^2\Phi(z)\Phi(-z)`, :math:`z = (\mu - e)/\sigma`, and :eq:`rf-response`'s
+:math:`B' = h\phi(z)/\sigma`. For :math:`R` spots at phases :math:`z_r`, with :math:`\omega = \phi^2/(\Phi(1 -
+\Phi))`,
+
+.. math::
+    :label: rf-outer-frames
+
+    \frac{|\vec{k}|}{\vec{j}^T\vec{j}} =
+    \frac{\big(\sum_r z_r^2\,\omega(z_r)\big)^{1/2}}{\sqrt{N}\,\sum_r\omega(z_r)}
+    \;\longrightarrow\; \frac{\sqrt{I_2}}{I_1}\sqrt{\frac{h}{\sigma N R}} = 0.822398\,\sqrt{\frac{h}{\sigma N R}},
+    \qquad I_1 = \int\omega\,dz = 1.80639, \quad I_2 = \int z^2\omega\,dz = 2.20694,
+
+the limit for phases that fill the edge's layer uniformly (:math:`R\sigma/h \gg 1`). It is a scale, not a bound: at
+:math:`h/\sigma = 10` the limit's coefficient of :math:`(NR)^{-1/2}` is 2.60, and two spots a quarter frame either
+side of an edge give 11.20. A spot far from an edge has almost no slope and a curvature that is large against it,
+so a population whose informative spots are few can have a large :math:`\kappa_k`. With :math:`NR = 4 \times 10^4`
+photons the limit is 0.013. For :math:`\sigma \gtrsim h/2` the frames' ripple in :math:`B''` is below
+:math:`(4\pi/h)\,e^{-2\pi^2\sigma^2/h^2}`, 0.7% of :math:`4\pi/h` at :math:`\sigma = h/2` (:eq:`rf-omega-saw`
+differentiated twice). Not derived: the other fifteen directions, the windows' and pixels' curvature, the floor.
+
+**Proof:** ``tests/theory/test_refiner.py::test_outer_frames`` (the two-point variance; :math:`B'` and :math:`B''`
+from the edge's probability; the finite sum; the phase sums against the two integrals by direct quadrature at
+:math:`h/\sigma = 10`; the integrals, their ratio and the two-spot value to 30 digits).
+
+**The patch's roughness.** The renderer integrates each source on a patch of whole cells, :math:`n` of pitch
+:math:`h` along one axis, centred by rounding, and reads each cell at its centre. When the rounding changes, the
+patch moves by one cell under a peak that has not moved: it drops the cell at one end and takes one at the other,
+their centres :math:`nh` apart. For a Gaussian profile of sd :math:`\sigma` on a uniform grid, at the half-cell
+offset where the rounding changes, the two cells hold equal light, and the read first moment moves, towards the
+new cell, by
+
+.. math::
+    :label: rf-outer-patch
+
+    \Delta m_1 = N\,n\,h\,\big[\Phi(z_+) - \Phi(z_-)\big], \qquad z_\mp = \frac{(n \mp 1)\,h}{2\sigma};
+    \qquad J = -2\vec{\rho}^T\vec{\delta} + |\vec{\delta}|^2 .
+
+In units of :math:`\sigma\sqrt{N}`, the sd of the spot's whole first-moment sum, this is :math:`\sqrt{N}\,(z_+ +
+z_-)[\Phi(z_+) - \Phi(z_-)]`: at :math:`z_- = 3`, :math:`z_+ = 4` (a patch of seven cells of pitch
+:math:`\sigma`), :math:`0.00923\sqrt{N}`, which is 0.18 at 360 photons and 0.92 at :math:`10^4`. The second
+equation is the jump in :math:`\chi^2` when the whitened prediction changes by :math:`\vec{\delta}` at residual
+:math:`\vec{\rho}`: it has either sign, several sources can cancel in one window, and a
+feature's jump in sd units does not give it without the residual. Masks, unequal frame weights and the detector's
+edges also break the equal light.
+
+**Proof:** ``tests/theory/test_refiner.py::test_outer_patch`` (the two exchanged cells' light and centres from the
+Gaussian's distribution function, symbolic; the continuous first moment's jump :math:`2\sigma N[\phi(z_-) -
+\phi(z_+)]` for comparison; :math:`J` by expansion; the numbers).
+
+**What one trial measures.** Let the linearisation be made on patches :math:`P`, a trial be rendered on patches
+:math:`P'`, :math:`\vec{d}` be the displacement actually tried (after projection, the intensive step and any
+halving), and :math:`\vec{q} = \vec{\varphi}_P(\vec{x} + \vec{d}) - \vec{\varphi}_P(\vec{x}) - \matr{G}\vec{d}` the
+model's remainder on :math:`P`. Then, exactly,
+
+.. math::
+    :label: rf-outer-split
+
+    \chi^2_{P'}(\vec{x} + \vec{d}) - \chi^2_P(\vec{x}) =
+    -\big[2\vec{b}^T\vec{d} - \vec{d}^T\matr{H}\vec{d}\big] - 2\vec{q}^T(\vec{\rho} - \matr{G}\vec{d}) + |\vec{q}|^2 + J,
+    \qquad J = \chi^2_{P'}(\vec{x} + \vec{d}) - \chi^2_P(\vec{x} + \vec{d}).
+
+The bracket is the linear model's gain for that displacement. The second term is the remainder against what the
+linear step leaves of the residual; its leading part is :math:`-\vec{d}^T\matr{C}\vec{d}`, and
+:math:`\vec{d}^T\matr{C}\vec{d}/\vec{d}^T\matr{H}\vec{d}` lies between the extreme eigenvalues of
+:math:`\matr{H}^{-1}\matr{C}`. At a finite step third derivatives add to it with either sign, so it is the short
+step's limit that bounds the spectral radius from below. The third term is the remainder alone and :math:`J` the
+patches' jump. All four need the trial's residual vector on :math:`P`, one more render where the patches moved, and
+the product :math:`\matr{G}\vec{d}`. For complete counts on one patch set, :math:`\chi^2_P` is differentiable and
+its slope along an exact damped step is :math:`-2\vec{d}^T(\matr{H} + \mu\matr{D})\vec{d} < 0`. Across patch sets
+:math:`J` need not vanish with the step.
+
+**Proof:** ``tests/theory/test_refiner.py::test_outer_split`` (the four terms as an identity in the residual, the
+linear step, the remainder and the jump; :math:`2\vec{\rho}^T\vec{q} = \vec{d}^T\matr{C}\vec{d}` for a quadratic
+model; the slope along the damped step; all symbolic).
+
+**The 317-population bed.** One Poisson draw, the solver before :eq:`rf-outer-stop`, read from its log and its
+dense normal (``tests/unit/refine/study_weak.py``). With :math:`\lambda` the eigenvalues of the diagonally scaled
+normal:
+
+- The smallest :math:`\lambda` is :math:`6.8 \times 10^{-4}` for 29 populations, :math:`4.2 \times 10^{-5}` for 81
+  and :math:`6.1 \times 10^{-8}` for 317, where 325 of the 5,072 modes are below :math:`10^{-4}` (7 of 1,296 for 81,
+  none for 29). The two smaller beds converge.
+- The patches were held from step 18. Steps 25 and 26 then proposed changes of 32 and 26 local sds at strengths
+  :math:`2.4 \times 10^{-6}` and :math:`10^{-5}`; their full trials raised :math:`\chi^2` by 9.5 and 8.1, and a
+  quarter of each was accepted. So :math:`J = 0` there and the strength was far below the modes concerned: neither
+  the patches nor the ridge of :eq:`rf-outer-weak` explains this tail. A tenth of the sd of a mode with
+  :math:`\lambda = 10^{-5}` is 32 local sds, and the model is not linear that far.
+- When the run was stopped at step 34 the undamped step's gain was 0.159, 98% of it from modes with :math:`\lambda <
+  10^{-3}`; no mode was further than 0.075 of its own sd from the linearised optimum, and in each decade of
+  :math:`\lambda` the fit's rms distance from the truth was that of the noise (0.83 against 0.76 sd at
+  :math:`10^{-5}`).
+
+**Measured:** ``/private/tmp/anri-weak`` on the development laptop, 11 December 2026, not re-run for this page.
+
+So what does not converge is the test, not the estimate. The weak modes multiply with the size of a grain in
+voxels; each needs a move of tens of local sds for a tenth of its own, the model's remainder over such a move
+(:eq:`rf-outer-split`'s second and third terms, bounded per direction by :eq:`rf-outer-curvature`'s amplification)
+rejects the full step, the one step fraction and the one strength then shorten every other mode's step, and
+:eq:`rf-outer-stop` asks the summed gain of all modes, however many, to pass :math:`\varepsilon^2`. Not yet in the
+code: none of the terms of :eq:`rf-outer-split` is logged. Not decided here: whether a fit stops on each reported
+number's change against its own error bar, whether the Hessian's blocks are added, and whether modes whose step
+leaves the linear range are reported as unresolved. The last two change what is reported and are the maintainer's
+to choose.
+
 The cost per iteration is set by :math:`F` and the reflections per voxel. Sub-populations per bin
 (:eq:`rf-bin-moments`) multiply :math:`F` by the bins each voxel lights. The iterations are set by the beam's
 sampling, not by the grid's size, once preconditioned.
