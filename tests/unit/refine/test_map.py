@@ -192,3 +192,63 @@ def test_domain_memory_budget():
     np.testing.assert_array_equal(row // 3, col // 3)
     np.testing.assert_array_equal(row[row == col], labels)
     assert solve._domain_plan(system, pairs, n, 4096) is None
+
+
+def test_rendered_cache_and_flat_turn(example):
+    from anri.refine import report
+
+    system, anchor, x, r, metric = example
+    g = system["g0"][system["src"]]
+    # A perfectly frame-locked response: the two visible vector coordinates are
+    # height and in-plane radius. Rotation about z is invisible to every source.
+    axis = np.cross([0, 0, 1], g)
+    unit = axis / np.linalg.norm(axis, axis=1)[:, None]
+    theta = np.zeros((len(g), 10, 3))
+    theta[:, 1:4] = np.eye(3) - unit[:, :, None] * unit[:, None, :]
+    anchor = anchor * 0
+    system = {**system, "response": theta, "metric_offset": anchor[:, 9:]}
+    probe = np.zeros_like(x)
+    probe[:, 2], probe[:, 4] = -1, 1
+    with float64():
+        indices = refmap._pair_indices(system["nbr"], 1 << 20, 3, 21)
+        cache = refmap._pair_cache(refmap._arrays(system), anchor, *indices)
+        def cached(v):
+            return refmap._cached_forward(v, cache)
+        np.testing.assert_allclose(cached(x), refmap.forward(x, anchor, system, 3), **tol(np.linalg.norm(x), n=64))
+        np.testing.assert_allclose(jax.linear_transpose(cached, x)(r)[0], refmap.transpose(r, anchor, system, len(x), 3),
+                                   **tol(np.linalg.norm(r), n=64))
+        nr = refmap.normal_blocks(anchor, system, len(x), metric, 3)
+        np.testing.assert_allclose(refmap._cached_blocks(cache, metric, len(x), 3), nr, **tol(np.linalg.norm(nr), n=64))
+        np.testing.assert_allclose(cached(probe), 0, **tol(np.linalg.norm(g), n=64))
+        x = probe * 0
+        x[:, 0] = 1
+        _, nulls, _, _, sd = solve._preconditioner(nr, x)
+        assert np.all(np.asarray(nulls) > 0)
+        assert np.isinf(np.asarray(sd)[:, (0, 1), (1, 0)]).all()
+        coupled = report.covariance(system, anchor, metric)
+        uncertainty = report.region_means({"x": x}, np.arange(len(x)), coupled)
+        assert np.isinf(uncertainty["mean_sd"][:, 2]).all()
+
+
+def test_damped_domain_preconditioner(example):
+    # The same nine mean-increment rows must enter the PCG product and each local
+    # Cholesky factor, even in a padded group with a non-unit fitted volume.
+    _, anchor, x, _, _ = example
+    weight = 1 + np.abs(x[:, 1:10])
+    constraints = np.zeros((len(x), 9, 16))
+    constraints[:, :, 0] = -anchor[:, :9]
+    constraints[:, :, 1:10] = np.eye(9)
+    gram = constraints.swapaxes(1, 2) @ (weight[:, :, None] * constraints)
+    members = np.array([[2, 0], [1, -1]])
+    with float64():
+        damping = tuple(jax.device_put(v) for v in (anchor[:, :9], weight))
+        actual = np.asarray(solve._damp_blocks(jax.device_put(np.zeros((2, 32, 32))), members, damping))
+        product = solve._damp(jax.device_put(x), damping)
+    wanted = np.zeros_like(actual)
+    for group, row in enumerate(members):
+        for slot, k in enumerate(row):
+            if k >= 0:
+                sl = slice(16 * slot, 16 * (slot + 1))
+                wanted[group, sl, sl] = gram[k]
+    np.testing.assert_allclose(actual, wanted, **tol(np.max(np.abs(wanted)), n=16))
+    np.testing.assert_allclose(product, (gram @ x[..., None])[..., 0], **tol(np.linalg.norm(gram) * np.linalg.norm(x), n=16))

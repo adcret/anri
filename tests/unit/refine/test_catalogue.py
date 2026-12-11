@@ -67,10 +67,10 @@ def _scan():
 def scan():
     with float64():
         options = _scan()
-        spy = patch.object(catalogue, "render_peaks", wraps=render_peaks)
+        spy = patch.object(catalogue, "_render_read", wraps=catalogue._render_read)
         with TestCase().assertLogs("jax", level="WARNING") as logs, jax.log_compiles(), spy as render:
             system = catalogue.assemble(**options)
-        compiled = sum("Compiling" in msg and "render_peaks" in msg for msg in logs.output)
+        compiled = sum("Compiling" in msg and "_render_read" in msg for msg in logs.output)
     return options, system, compiled, render.call_args_list
 
 

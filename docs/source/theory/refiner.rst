@@ -3392,6 +3392,60 @@ population in a window also give cross terms in that diagonal block of :math:`A^
 
 **Code:** :func:`anri.refine.map.forward`, :func:`anri.refine.map.transpose`, :func:`anri.refine.map.normal_blocks`.
 
+**The response to a mean deformation.** In turntable coordinates a photon diffracted at
+:math:`\omega` is read at its frame centre :math:`c`. For a fixed ray and scattering origin,
+turning the lattice about the stage axis by :math:`\delta` changes the rotation angle at diffraction to
+:math:`\omega-\delta`. Within one frame the read vector is invariant. For a Gaussian angular
+profile of sd :math:`\sigma` on a uniform grid of pitch :math:`h`, let :math:`B(\mu)` be the
+expected frame centre. Differentiating the bin probabilities gives a boundary term at each edge
+:math:`e`, with coefficient equal to the jump :math:`h` in the read angle. A broad profile
+samples many edges and has slope approaching one. An instrument-limited profile can have
+negligible slope at the frame centre and slope near :math:`h/(\sigma\sqrt{2\pi})` at its edge.
+Beam illumination, parallax and pixel integration also enter the renderer's actual response.
+
+Write :math:`a=F g_j`, :math:`\theta(a)` for the ten rendered mass, mean and covariance
+components, :math:`t=w\tau` for the Gaussian-window statistic, and :math:`p` for the unit
+vector selecting its fifth component. The free intensive metric residual is
+:math:`b=(q/V-|a|^2+|g_j|^2)/l^2`. The nonlinear pair prediction is :math:`V(t+pwb)`.
+In coordinates relative to the rendered metric, its linearisation at :math:`b=0` is
+:math:`Vt+V t_\theta\theta_a\,dF g_j+p w V\,db`. In the stored integrated coordinates
+:math:`(V,D,E)`, including when the free metric differs from the rendered one, it is
+
+.. math::
+    :label: rf-response
+
+    g_{\rm read}=R_z(\omega-c)g=R_z(\omega-\delta-c)R_z(\delta)g,\qquad
+    B'(\mu)=h\sum_e\phi_\sigma(e-\mu),\\
+    dT_{ij}=(t+pwb)\,dV+V(t_\theta+p b\,w_\theta)\theta_a\,da
+               +p w\big[(dq-(q/V)dV)-2V a^T da\big]/l^2,\qquad
+    V\,da=(dD-(D/V)dV)g_j .
+
+**Proof:** ``tests/theory/test_refiner.py::test_response``, ``tests/theory/test_refiner.py::test_response_code``
+and ``tests/theory/test_refiner.py::test_response_pair_code``.
+
+**Code:** :func:`anri.refine.solve._render_lit`, :func:`anri.refine.map._pairs`.
+
+The three tangents of :math:`\theta` with respect to :math:`a` give all nine deformation
+columns, since :math:`\partial a_i/\partial F_{mn}=\delta_{im}(g_j)_n`.
+Choose each raw integration patch at the trial mean and hold its integer origins fixed in
+the derivative. For complete counts, when the proposed mean step is within one local standard deviation, retain
+the accepted patch for the final iterations. Its value at the switch is identical. This
+keeps a sharp peak inside the integration patch during large moves and removes changes of
+quadrature domain during the final convergence check. For censored counts the direction
+conditions on the current deficit. Recompute the deficit at each trial with both raw
+renders centred on the trial mean. The measurement windows stay fixed.
+Re-render the proposed integrated moments, halve the step until the squared whitened residual
+decreases, and report a failed search if the trial fraction reaches the square root of
+machine precision without descent. Positive
+step scaling preserves the stationary equation. Levenberg damping of the mean increment uses
+the current diagonal normal in the nine mean coordinates, applied to
+:math:`dD-(D/V)dV`. Include the same term when factoring the current PCG blocks.
+Its quadratic penalty has zero gradient at zero increment. Reduce it
+when the rendered decrease agrees with the predicted decrease and increase it after a poor
+prediction. Confirm convergence with an undamped proposal. The stopping test uses the full proposed
+noise-scaled step and the relative decrease in objective. A zero response contributes zero
+Fisher information in its direction. Damping adds no information to the reported covariance.
+
 The cost per iteration is set by :math:`F` and the reflections per voxel. Sub-populations per bin
 (:eq:`rf-bin-moments`) multiply :math:`F` by the bins each voxel lights. The iterations are set by the beam's
 sampling, not by the grid's size, once preconditioned.

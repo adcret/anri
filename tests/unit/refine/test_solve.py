@@ -2,6 +2,7 @@
 
 import json
 from shutil import copyfile
+from unittest.mock import patch
 
 import h5py
 import jax
@@ -26,7 +27,7 @@ def configure_cpu():
     from jax._src import xla_bridge
 
     if not xla_bridge.backends_are_initialized():
-        utils.setup(4)
+        utils.setup(2)
 
 
 @pytest.mark.parametrize("singular", ["full", "duplicate", "mixed"])
@@ -160,7 +161,18 @@ def complete_bed(tmp_path_factory):
     path = tmp_path_factory.mktemp("solve") / "bed.h5"
     # Release the two-population closure's executables before simulating the disk.
     jax.clear_caches()
-    bed = small_map(path, n=7, omega_range=(-90, 90), cut=0, pixels_in_spot=1)
+    # Keep one diameter of the n=7 microstructure and its original grain references.
+    # Regenerating a smaller disk can put every population at its grain's mean.
+    def diameter(*args, **kwargs):
+        bed = _map_inputs(*args, **kwargs)
+        keep = bed["pos"][:, 1] == 0
+        for key in ("pos", "reference_ubi", "true_rotation", "true_strain", "grain", "cell"):
+            bed[key] = bed[key][keep]
+        bed["entries"] = {key: v[keep] for key, v in bed["entries"].items()}
+        return bed
+
+    with patch("tests.unit.refine.bed._map_inputs", diameter):
+        bed = small_map(path, n=7, omega_range=(-90, 90), cut=0, pixels_in_spot=1)
     # The simulation's executables are no longer needed during the three fit validations.
     jax.clear_caches()
     return bed
@@ -192,6 +204,8 @@ def test_complete_counts(complete_bed, complete_fit, width, tolerance):
           f"{fit['changes'][-1]:.5g} ({fit['changes_sd'][-1]:.5g} sd)")
     assert fit["converged"], fit["status"]
     assert fit["changes_sd"][-1] <= 0.1
+    assert np.all(np.diff(fit["chi2"]) <= 0)
+    np.testing.assert_allclose(fit["chi2"][-1], np.sum(np.asarray(fit["residual"])**2))
     if tolerance is not None:
         assert fit["changes"][-1] <= tolerance
     err = _errors(fit["polar_rotation"], fit["effective_strain"], *truth)
@@ -200,7 +214,7 @@ def test_complete_counts(complete_bed, complete_fit, width, tolerance):
 
 
 def test_paired_recording_fit(complete_bed, complete_fit, tmp_path, monkeypatch, record_property):
-    """Same Poisson exposures through complete and grouped sparse files on the n=7 disk."""
+    """Same Poisson exposures through complete and grouped sparse files on the small disk."""
     full = complete_bed
     # Apply the bed's segmentation to the very same integer photons, one scan row at a time.
     path = copyfile(full["path"], tmp_path / "cut.h5")
@@ -239,7 +253,7 @@ def test_paired_recording_fit(complete_bed, complete_fit, tmp_path, monkeypatch,
         assert fit["converged"] and not np.any(fit["flagged"]), (label, fit["status"])
         assert fit["deficit"].shape == fit["residual"].shape == (len(fit["wrow"]), 5)
         if threshold:
-            assert len(models) == len(fit["timings"]["deficit"]) == len(fit["pcg"]) > 1
+            assert len(models) == len(fit["timings"]["deficit"]) == 1 + np.isfinite(fit["trials"][:, 2]).sum()
             np.testing.assert_array_equal(models[0][1], np.ones(len(start["ubi"])))
             assert np.any(models[1][0] != models[0][0]) and np.any(models[1][1] != models[0][1])
             assert np.any(fit["deficit_fraction"] > 0)

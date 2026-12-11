@@ -3788,3 +3788,137 @@ def test_recentre_nodes_code():
         np.array([*D1, *[E[i, j] for i, j in [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)]]], float),
         **tol(scale, n=32),
     )
+
+
+def test_response():
+    """Frame-centre reading, Gaussian edge flux, and the differential in physical moment coordinates."""
+    om, centre, turn, mu, edge = sp.symbols("omega c delta mu edge", real=True)
+    sigma, pitch = sp.symbols("sigma h", positive=True)
+    g = vec("g")
+    assert (rz(om - turn - centre) * rz(turn) * g - rz(om - centre) * g).applyfunc(sp.trigsimp) == sp.zeros(3, 1)
+    # Integrate the normal density over each of the two bins touching an arbitrary edge.
+    # In the infinite sum all interior edges occur once with each sign; Gaussian end terms vanish.
+    cdf = (1 + sp.erf((edge - mu) / (sp.sqrt(2) * sigma))) / 2
+    flux = (edge - pitch / 2) * cdf.diff(mu) - (edge + pitch / 2) * cdf.diff(mu)
+    phi = sp.exp(-(edge - mu)**2 / (2 * sigma**2)) / (sp.sqrt(2 * sp.pi) * sigma)
+    assert sp.simplify(flux - pitch * phi) == 0
+    # Restrict to an arbitrary line through moment space. One projected D component with
+    # arbitrary variation suffices by linearity; the derivative of |a|² sums over its components.
+    s, v, dv, d, dd, q, dq, g0, l, p = sp.symbols("s V dV D dD q dq g l p", nonzero=True)
+    volume = v + s * dv
+    a = g0 + (d + s * dd) / volume
+    coordinate = sp.Symbol("alpha")
+    theta_fn = sp.Function("theta")
+    theta = theta_fn(a)
+    t, w = (sp.Function(name)(theta) for name in ("t", "w"))
+    b = ((q + s * dq) / volume + g0**2 - a**2) / l**2
+    exact = volume * (t + p * w * b)
+    vda = dd - d / v * dv
+    slope = theta_fn(coordinate).diff(coordinate).subs(coordinate, a)
+    model = (t + p * w * b) * dv + (t.diff(theta) + p * b * w.diff(theta)) * slope * vda
+    model += p * w * (dq - q / v * dv - 2 * a * vda) / l**2
+    assert sp.simplify((exact.diff(s) - model).subs(s, 0)) == 0
+
+
+def test_response_code():
+    """Differentiate the actual UBI at fixed integration origins, in an oblique direction."""
+    import jax.numpy as jnp
+
+    from anri.fwd.render import _phase_jax
+    from anri.maths.utils import float64
+    from anri.refine import catalogue, solve
+    from anri.refine import map as refmap
+    from tests.unit.refine.test_catalogue import _scan
+
+    with float64():
+        bed = _scan()
+        # One on-axis source. Put its Bragg angle beside a frame edge to exercise the steep response.
+        ent = {key: np.asarray(value)[:1] for key, value in bed["entries"].items()}
+        ent["pos"] = np.zeros((1, 3))
+        ent["sig_rot"] = np.array([5e-5])
+        hkls, f2 = bed["hkls"][1:2], bed["f2"][1:2]
+        ent, h, f = _phase_jax(ent, hkls, f2)
+        src = catalogue.sources(ent["ubi"], hkls)
+        geo = {**bed["geom"], "sig_omega": 0.0, "sig_ky": 5e-5, "sig_kz": 5e-5, "sig_wavelength": 2e-5}
+        om = catalogue._predict(*(src[k][:1] for k in ("pop", "refl", "branch")), ent, h, geo)[0]
+        pitch = 0.05
+        omega = float(om[0]) + (np.arange(17)[None, :] - 8.4) * pitch
+        plan = solve._render_plan({"row": [0], "src": np.array([0])}, omega, omega * 0, 1)
+        args = h, f, geo, (15, 5, 5), bed["det_shape"], ent["ubi"]
+        mass, mean, cov, response = solve._render_lit(plan, src, ent, *args, derivative=True)
+        assert mass[0] > 0
+        # Central differences at two spacings estimate the leading O(step²) truncation
+        # term. The reciprocal-length perturbation is far smaller than the angular width.
+        turn = np.array([[0.2, -0.5, 0.3], [0.7, -0.1, 0.1], [0.3, 0.1, 0.4]])
+        analytic = np.asarray(response[0]) @ (turn @ src["g0"][0])
+
+        def render(step):
+            trial = {**ent, "ubi": ent["ubi"] @ jnp.asarray(np.linalg.inv(np.eye(3) + step * turn))}
+            m, c, cov = map(np.asarray, solve._render_lit(plan, src, trial, *args))
+            return np.r_[m[0], c[0], cov[0][refmap._PACK]]
+
+        step = 1e-7
+        fine, coarse = [(render(d) - render(-d)) / (2 * d) for d in (step, 2 * step)]
+        # A covariance is a sum of signed products of centred read vectors. Its rounding
+        # scale is bounded by the geometric mean of the variances. Subtracting the
+        # centroid to obtain each factor also incurs rounding on the scale of |g|.
+        sd = np.sqrt(np.diag(cov[0]))
+        gnorm = np.linalg.norm(src["g0"][0])
+        cross = np.outer(sd, sd) + gnorm * (sd[:, None] + sd[None, :])
+        scale = np.r_[mass[0], np.abs(mean[0]) + gnorm, cross[refmap._PACK]]
+        bound = np.abs(fine - coarse) + 128 * np.finfo(float).eps * scale / step
+        np.testing.assert_array_less(np.abs(fine - analytic), bound)
+
+        # A broad on-axis reflection with a flat beam and well-sampled frames recovers
+        # the unit angular slope. Include the detector centroid's finite pixel error.
+        geo = {**geo, "sig_omega": 0.06, "width_beam": 10.}
+        _, broad_mean, _, broad = solve._render_lit(plan, src, ent, h, f, geo, (15, 5, 5), bed["det_shape"],
+                                                    ent["ubi"], derivative=True)
+        unit = np.cross([0, 0, 1], src["g0"][0])
+        slope = np.asarray(broad[0, 1:4]) @ unit
+        # Half a detector pixel along both axes bounds the spatial discretisation
+        # of the central ray. The angular discretisation is at most half a frame.
+        ray_error = sum(np.linalg.norm(geo[key]) for key in ("s_step_lab", "f_step_lab")) / (
+            2 * np.linalg.norm(geo["x_distance_shift"]) * geo["wavelength"])
+        assert np.linalg.norm(slope - unit) < ray_error + np.linalg.norm(broad_mean) * np.radians(pitch) / 2
+
+
+def test_response_pair_code():
+    """Differentiate the nonlinear window in integrated coordinates with a free metric residual."""
+    from anri.maths.utils import float64
+    from anri.refine import map as refmap
+    from anri.refine import rays
+
+    g = np.array([0.75, -0.5, 0.6])
+    c = np.array([0.72, -0.47, 0.58])
+    W = np.diag([0.01, 0.014, 0.02])
+    z = np.linspace(-0.02, 0.03, 16)
+    z[0] = 1.3
+    direction = np.cos(np.arange(16))
+    theta0 = np.r_[1.2, c, [0.002, 0.003, 0.004, 0., 0., 0.]]
+    deriv = np.linspace(-0.05, 0.2, 30).reshape(10, 3)
+    unpack = [[0, 5, 4], [5, 1, 3], [4, 3, 2]]
+
+    def state(step):
+        x = z + step * direction
+        d = x[1:10].reshape(3, 3) / x[0]
+        anchor = np.r_[d.ravel(), (d + d.T + d.T @ d)[refmap._PACK]]
+        theta = theta0 + deriv @ (d @ g)
+        pair = rays.window_design(g, c, W, theta[0], theta[1:4], theta[4:][unpack], anchor)
+        return np.asarray(pair) @ x, anchor, theta
+
+    value, a, theta = state(0)
+    op = {"centre": c[None], "wcov": W[None], "g0": g[None], "pop": [0], "src": [0], "nbr": [[0]],
+          "mass": theta[:1], "mean": theta[None, 1:4], "cov": theta[4:][unpack][None], "response": deriv[None],
+          "metric_offset": z[None, 10:] / z[0] - a[None, 9:]}
+    with float64():
+        design = np.asarray(refmap.forward(direction[None], a[None], op, 1))[0]
+        at_anchor = np.asarray(refmap.forward(z[None], a[None], op, 1))[0]
+        primal = {k: v for k, v in op.items() if k not in ("response", "metric_offset")}
+        rendered = refmap._rendered_value(z[None], a[None], refmap._arrays(primal), 1)[0]
+    np.testing.assert_allclose(at_anchor, value, **tol(np.max(np.abs(value)), n=32))
+    np.testing.assert_allclose(rendered, value, **tol(np.max(np.abs(value)), n=32))
+    h = np.cbrt(np.finfo(float).eps)
+    fine, coarse = [(state(d)[0] - state(-d)[0]) / (2 * d) for d in (h, 2 * h)]
+    bound = np.abs(fine - coarse) + 32 * np.finfo(float).eps * np.maximum(np.abs(value), np.linalg.norm(g)) / h
+    np.testing.assert_array_less(np.abs(design - fine), bound)

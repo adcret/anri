@@ -12,11 +12,16 @@ from jax.typing import ArrayLike
 from anri.maths.utils import float64
 from anri.refine.rays import _design, _window_design
 
+_PACK = ((0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1))
+
 
 def _arrays(system: dict) -> dict:
     """Take only the operator inputs from the system, keeping indices integral."""
     data = {key: jnp.asarray(system[key], jnp.float64) for key in ("g0", "centre", "wcov", "mass", "mean", "cov")}
     data.update({key: jnp.asarray(system[key], jnp.int32) for key in ("pop", "src", "nbr")})
+    for key in ("response", "metric_offset"):
+        if key in system:
+            data[key] = jnp.asarray(system[key], jnp.float64)
     return data
 
 
@@ -35,7 +40,26 @@ def _window_chunk(system: dict, batch: jax.Array, chunk: int) -> tuple:
     return window, neighbours.T
 
 
-def _pairs(system: dict, anchor: jax.Array, window: jax.Array, entries: jax.Array) -> tuple:
+def _response_pair(g: jax.Array, c: jax.Array, window: jax.Array, mass: jax.Array, mean: jax.Array,
+                   cov: jax.Array, anchor: jax.Array, offset: jax.Array, response: jax.Array) -> tuple:  # fmt: skip
+    """Five features differentiated in the three coordinates of the deformed source vector."""
+    def statistic(da: jax.Array) -> tuple:
+        dm = response @ da
+        symmetric = dm[4:][jnp.array([[0, 5, 4], [5, 1, 3], [4, 3, 2]])]
+        base = _window_design(g, c, window, mass + dm[0], mean + dm[1:4], cov + symmetric, jnp.zeros_like(anchor))
+        target = base[:, 0].at[4].add(base[4, 10:] @ offset)
+        return target, base
+
+    jac, design = jax.jacfwd(statistic, has_aux=True)(jnp.zeros_like(g))
+    d = anchor[:9].reshape(3, 3) @ g
+    w = design[0, 0]
+    jac = jac.at[4].add(-2 * w * (g + d) / (c @ c))
+    column = design[:, 0] - jac @ d
+    column = column.at[4].add(-design[4, 10:] @ anchor[9:])
+    return column, jac, w
+
+
+def _pair_terms(system: dict, anchor: jax.Array, window: jax.Array, entries: jax.Array) -> tuple:
     """Evaluate one neighbour slot across a chunk of windows using the reference Gaussian block."""
     j = jnp.maximum(entries, 0)
     s = system["src"][j]
@@ -46,8 +70,27 @@ def _pairs(system: dict, anchor: jax.Array, window: jax.Array, entries: jax.Arra
     # Empty light has no moments. Give absent pairs a regular solve even for unspecified mean/covariance.
     mean = jnp.where(active[:, None], system["mean"][j], c)
     cov = jnp.where(active[:, None, None], system["cov"][j], 0)
-    J = jax.vmap(_window_design)(system["g0"][s], c, W, jnp.where(active, mass, 0), mean, cov, anchor[k])
-    return k, J
+    g = system["g0"][s]
+    args = g, c, W, jnp.where(active, mass, 0), mean, cov, anchor[k]
+    if "response" in system:
+        response = jnp.where(active[:, None, None], system["response"][j], 0)
+        column, jac, w = jax.vmap(_response_pair)(*args, system["metric_offset"][k], response)
+        return k, g, column, jac, w
+    design = jax.vmap(_window_design)(*args)
+    return k, g, design[:, :, 0], None, design[:, 0, 0]
+
+
+def _expand(g: jax.Array, c: jax.Array, column: jax.Array, jac: jax.Array | None, w: jax.Array) -> jax.Array:
+    design = _design(g, w, c).at[..., 0].set(column)
+    if jac is not None:
+        first = (jac[..., None] * g[..., None, None, :]).reshape(*g.shape[:-1], 5, 9)
+        design = design.at[..., 1:10].set(first)
+    return design
+
+
+def _pairs(system: dict, anchor: jax.Array, window: jax.Array, entries: jax.Array) -> tuple:
+    k, g, column, jac, w = _pair_terms(system, anchor, window, entries)
+    return k, _expand(g, system["centre"][window], column, jac, w)
 
 
 @partial(jax.jit, static_argnames="chunk")
@@ -62,12 +105,13 @@ def _forward(x: jax.Array, anchor: jax.Array, system: dict, chunk: int) -> jax.A
 
         def contribute(total: jax.Array, entries: jax.Array) -> jax.Array:
             k, J = _pairs(system, anchor, window, entries)
-            # Only the volume column, one repeated three-vector and one packed quadratic form are nonzero.
-            z = x[k]
-            first = jnp.einsum("bij,bj->bi", z[:, 1:10].reshape(-1, 3, 3), J[:, 1, 1:4])
-            second = jnp.sum(z[:, 10:] * J[:, 4, 10:], axis=1)
-            delta = jnp.concatenate((jnp.zeros_like(z[:, :1]), first, second[:, None]), axis=1)
-            return total + (z[:, :1] * J[:, :, 0] + delta)
+            if "response" not in system:
+                z = x[k]
+                first = jnp.einsum("bij,bj->bi", z[:, 1:10].reshape(-1, 3, 3), J[:, 1, 1:4])
+                second = jnp.sum(z[:, 10:] * J[:, 4, 10:], axis=1)
+                delta = jnp.column_stack((jnp.zeros_like(second), first, second))
+                return total + (z[:, :1] * J[:, :, 0] + delta)
+            return total + (J @ x[k, :, None])[..., 0]
 
         def add(total: jax.Array, entries: jax.Array) -> tuple:
             return jax.lax.cond((entries >= 0).any(), contribute, lambda t, _: t, total, entries), None
@@ -86,10 +130,22 @@ def forward(x: ArrayLike, anchor: ArrayLike, system: dict, chunk: int = 4096) ->
     its light's corrected ``mass``, ``mean`` and ``cov`` per unit population volume. Each distinct
     window supplies a nonzero ``centre`` and positive definite ``wcov``. Its ``nbr`` row lists entries of its own
     translation row and branch inside the reach, padded with -1. Zero mass contributes no light.
+    For the rendered Jacobian, ``response[j]`` is the [10, 3] derivative of mass, mean and packed
+    covariance with respect to the deformed source vector. Multiplication by the indexed vector
+    supplies the nine deformation columns. ``metric_offset[k]`` is the six-component difference
+    between fitted and rendered intensive metrics at the linearisation (:eq:`rf-response`).
     At most ``chunk`` windows evaluate one neighbour slot at a time.
     """
     with float64():
         return _forward(jnp.asarray(x, jnp.float64), jnp.asarray(anchor, jnp.float64), _arrays(system), chunk)
+
+
+@partial(jax.jit, static_argnames="chunk")
+def _rendered_value(x: jax.Array, anchor: jax.Array, system: dict, chunk: int) -> jax.Array:
+    """Evaluate the rendered constant and the independent metric residual at this state."""
+    residual = x[:, 10:] - x[:, :1] * anchor[:, 9:]
+    value = jnp.column_stack((x[:, 0], jnp.zeros_like(x[:, 1:10]), residual))
+    return _forward(value, jnp.zeros_like(anchor), system, chunk)
 
 
 @partial(jax.jit, static_argnames=("n_populations", "chunk"))
@@ -150,8 +206,8 @@ def normal_blocks(
         return _accumulate(None, jnp.asarray(anchor, jnp.float64), _arrays(system), n_populations, m, chunk)
 
 
-def _pair_indices(nbr: np.ndarray, cache_bytes: int, chunk: int) -> tuple | None:
-    """Budget six float64 coefficients per live pair and two inverse-length powers per window."""
+def _pair_indices(nbr: np.ndarray, cache_bytes: int, chunk: int, coefficients: int = 6) -> tuple | None:
+    """Budget pair coefficients and two inverse-length powers per window."""
     left = cache_bytes - 16 * len(nbr)
     if left <= 0 or not nbr.size:
         return None
@@ -160,7 +216,7 @@ def _pair_indices(nbr: np.ndarray, cache_bytes: int, chunk: int) -> tuple | None
     counts = []
     for lo in range(0, len(nbr), stride):
         counts.append(np.count_nonzero(nbr[lo : lo + stride] >= 0, axis=1))
-        left -= 48 * int(counts[-1].sum())
+        left -= 8 * coefficients * int(counts[-1].sum())
         if left < 0:
             return None
     counts = np.concatenate(counts)
@@ -169,7 +225,7 @@ def _pair_indices(nbr: np.ndarray, cache_bytes: int, chunk: int) -> tuple | None
         return None
     batch = min(chunk, live)
     pad = -live % batch
-    if 48 * pad > left or live + pad > np.iinfo(np.int32).max:
+    if 8 * coefficients * pad > left or live + pad > np.iinfo(np.int32).max:
         return None
     windows = np.pad(np.repeat(np.arange(len(nbr), dtype=np.int32), counts), (0, pad))
     entries = np.full(live + pad, -1, np.int32)
@@ -184,14 +240,16 @@ def _pair_indices(nbr: np.ndarray, cache_bytes: int, chunk: int) -> tuple | None
 
 @jax.jit
 def _pair_cache(system: dict, anchor: jax.Array, windows: jax.Array, entries: jax.Array) -> dict:
-    """Store the volume column (including w in its first entry) of :eq:`rf-window-block`.
+    """Cache pair coefficients of :eq:`rf-window-block` or :eq:`rf-response`.
 
     Subtracting the anchor here folds w*tau and its correction into five numbers. All other
-    columns factor into a source projection and a window normalisation (:eq:`rf-map-operator`).
+    unit-slope columns factor into a source projection and a window normalisation.
+    The rendered response also stores its five by three derivative and the separate weight.
     """
 
-    def column(pair: tuple) -> jax.Array:
-        return _pairs(system, anchor, *pair)[1][:, :, 0]
+    def terms(pair: tuple) -> tuple:
+        _, _, col, jac, w = _pair_terms(system, anchor, *pair)
+        return col, jac, w if jac is not None else None
 
     source = system["src"][jnp.maximum(entries.ravel(), 0)]
     g, pop = system["g0"], system["pop"]
@@ -203,8 +261,10 @@ def _pair_cache(system: dict, anchor: jax.Array, windows: jax.Array, entries: ja
     # Unit normalisation exposes the six coefficients of the packed quadratic form in rays._design.
     dyad = _design(g, jnp.ones(len(g)), jnp.array([1.0, 0.0, 0.0]))[:, 4, 10:]
     inv_l = 1 / jnp.linalg.norm(system["centre"], axis=1)
+    col, jac, w = jax.lax.map(terms, (windows, entries))
+    response = {} if jac is None else {"jac": jac.reshape(-1, 5, 3), "weight": w.ravel()}
     return {
-        "column": jax.lax.map(column, (windows, entries)).reshape(-1, 5),
+        **response, "column": col.reshape(-1, 5),
         "window": windows.ravel(),
         "source": source,
         "pop": pop,
@@ -224,7 +284,11 @@ def _cached_forward(x: jax.Array, cache: dict) -> jax.Array:
     u = jnp.einsum("sij,sj->si", z[:, 1:10].reshape(-1, 3, 3), cache["g"])
     q = jnp.sum(z[:, 10:] * cache["dyad"], axis=1)
     col = cache["column"]
-    w = col[:, 0]
+    w = cache.get("weight", col[:, 0])
+    if "jac" in cache:
+        first = (cache["jac"] @ u[source, :, None])[..., 0]
+        values = (col * z[source, :1] + first).at[:, 4].add(q[source] * w * cache["inv_l2"][window])
+        return jax.ops.segment_sum(values, window, len(cache["inv_l"]))
     delta = jnp.column_stack(
         (
             jnp.zeros_like(w),
@@ -240,8 +304,12 @@ def _cached_design(cache: dict, pair: jax.Array) -> tuple:
     idx = jnp.maximum(pair, 0)
     s = cache["source"][idx]
     col = jnp.where((pair >= 0)[..., None], cache["column"][idx], 0)
-    design = _design(cache["g"][s], col[..., 0], cache["centre"][cache["window"][idx]])
-    return cache["pop"][s], design.at[..., 0].set(col)
+    jac = None
+    weight = col[..., 0]
+    if "jac" in cache:
+        jac = jnp.where((pair >= 0)[..., None, None], cache["jac"][idx], 0)
+        weight = jnp.where(pair >= 0, cache["weight"][idx], 0)
+    return cache["pop"][s], _expand(cache["g"][s], cache["centre"][cache["window"][idx]], col, jac, weight)
 
 
 @partial(jax.jit, static_argnames=("n", "chunk"))

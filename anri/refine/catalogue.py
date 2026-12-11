@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -19,6 +20,17 @@ from anri.geom.detector import raytrace_to_det
 from anri.geom.gonio import find_dty_for_beam_xy, nearest_omega, origin_lab
 from anri.maths.utils import float64
 from anri.refine import moments
+
+
+def _geometry(geom: dict) -> dict:
+    """Put the geometry on device with float64 calibrations and integral indices."""
+    def cast(value: ArrayLike) -> jax.Array:
+        array = jnp.asarray(value)
+        if jnp.issubdtype(array.dtype, jnp.floating) and array.dtype != jnp.float64:
+            return array.astype(jnp.float64)
+        return array
+
+    return jax.tree_util.tree_map(cast, geom)
 
 
 def sources(reference_ubi: ArrayLike, hkls: ArrayLike) -> dict:
@@ -79,6 +91,15 @@ def _batches(indices: np.ndarray, size: int) -> Iterator[tuple[np.ndarray, np.nd
         yield live, np.pad(live, (0, size - len(live)), mode="edge") if len(live) < size else live
 
 
+@partial(jax.jit, static_argnames=("window", "det_shape"))
+def _render_read(pop: jax.Array, refl: jax.Array, branch: jax.Array, entries: dict, hkls: jax.Array,
+                 f2: jax.Array, geom: dict, row: dict, window: tuple, det_shape: tuple, omega: jax.Array,
+                 reference: jax.Array, origins: tuple | None = None) -> tuple:  # fmt: skip
+    """Render a batch and read its ten moments without returning its raw pixels to the host."""
+    fr, px, light, _ = render_peaks(pop, refl, branch, entries, hkls, f2, geom, row, window, det_shape, origins)
+    return moments.rendered_sources(fr, px, light, omega, det_shape[1], geom, reference)
+
+
 def _row_moments(candidates: np.ndarray, sources: dict, entries: dict, hkls: jax.Array, f2: jax.Array, geom: dict,
                  row: dict, omega: np.ndarray, det_shape: tuple, window: tuple, batch: int) -> Iterator[tuple]:  # fmt: skip
     """Screen candidate centres, then render and read fixed batches entirely on device."""
@@ -89,10 +110,8 @@ def _row_moments(candidates: np.ndarray, sources: dict, entries: dict, hkls: jax
         hits = _hits(pop[ix], refl[ix], branch[ix], entries, hkls, geom, row["dty_mid"], det_shape)
         detected = live[np.asarray(hits)[: len(live)]]
         for selected, padded in _batches(detected, batch):
-            fr, px, light, _ = render_peaks(
-                pop[padded], refl[padded], branch[padded], entries, hkls, f2, geom, row, window, det_shape
-            )
-            values = moments.rendered_sources(fr, px, light, motor, det_shape[1], geom, g0[padded])
+            values = _render_read(pop[padded], refl[padded], branch[padded], entries, hkls, f2, geom, row,
+                                  window, det_shape, motor, g0[padded])
             mass, mean, cov = jax.device_get(values)
             n = len(selected)
             yield selected, mass[:n], mean[:n], cov[:n]
@@ -192,13 +211,7 @@ def lit_entries(entries: dict, sources: dict, hkls: ArrayLike, f2: ArrayLike, om
             {**entries, "ubi": jnp.asarray(entries["ubi"], jnp.float64), "density": np.ones(len(pos))}, hkls, f2
         )
 
-        def cast(value: ArrayLike) -> jax.Array:
-            array = jnp.asarray(value)
-            if jnp.issubdtype(array.dtype, jnp.floating) and array.dtype != jnp.float64:
-                return array.astype(jnp.float64)
-            return array
-
-        geo = jax.tree_util.tree_map(cast, geom)
+        geo = _geometry(geom)
         across = abs(float(beam_basis(geo["k_in_lab"])[1] @ geo["frame"]["d"]))
         # Projection is cheap compared with rendering. Compile one bounded shape for each.
         project_batch = min(len(pop), 16384)
