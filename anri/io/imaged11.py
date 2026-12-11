@@ -15,6 +15,7 @@ from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
 
 import h5py
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
@@ -1435,7 +1436,8 @@ def neighbourhoods(frame: np.ndarray, pixel: np.ndarray, values: np.ndarray, det
                    reach: int = 2) -> np.ndarray:  # fmt: skip
     """Return each sparse cell's value and those of the cells around it in its frame, as [n, 2 reach + 1, 2 reach + 1].
 
-    Cells not given, and positions off the detector, are 0. ``[:, reach, reach]`` is the cell itself.
+    Cells not given, and positions off the detector, are 0. ``[:, reach, reach]`` is the cell itself. On the host:
+    :func:`sorted_neighbourhoods` on the cells sorted by (frame, pixel), padded to a power of 2 (few compiles).
 
     Parameters
     ----------
@@ -1447,21 +1449,66 @@ def neighbourhoods(frame: np.ndarray, pixel: np.ndarray, values: np.ndarray, det
         Chebyshev distance gathered (2: the 5 x 5 window on which a cell's recorded value depends for
         ``pixels_in_spot`` <= 3, rec-reach)
     """
+    from anri.maths.utils import float64
+
     ns, nf = det_shape
+    values = np.asarray(values)
+    n, w = values.size, 2 * reach + 1
+    if n == 0:
+        return np.zeros((0, w, w), np.float64)
     key = np.asarray(frame, np.int64) * (ns * nf) + np.asarray(pixel, np.int64)
     order = np.argsort(key, kind="stable")
-    ks, vs = key[order], np.asarray(values)[order]
-    r, c = np.divmod(np.asarray(pixel, np.int64), nf)
-    n, w = key.size, 2 * reach + 1
-    out = np.zeros((n, w, w), dtype=vs.dtype if n else np.float64)
-    for i, ds in enumerate(range(-reach, reach + 1)):
-        for j, df in enumerate(range(-reach, reach + 1)):
-            on = (r + ds >= 0) & (r + ds < ns) & (c + df >= 0) & (c + df < nf)
-            k = key + ds * nf + df
-            at = np.minimum(np.searchsorted(ks, k), max(n - 1, 0))
-            hit = on & (ks[at] == k) if n else on
-            out[:, i, j] = np.where(hit, vs[at], 0)
-    return out
+    size = 1 << (n - 1).bit_length()
+    ks = np.full(size, _pad_key(key), np.int64)
+    ks[:n] = key[order]
+    vs = np.zeros(size, values.dtype)
+    vs[:n] = values[order]
+    at = np.zeros(size, np.int64)
+    at[order] = np.arange(n)
+    with float64():
+        out = _sorted_neighbourhoods_jit(jnp.asarray(ks), jnp.asarray(vs), jnp.asarray(at), det_shape, reach)
+    return np.asarray(out)[:n]
+
+
+def _pad_key(key: np.ndarray) -> int:
+    """A key past every cell's and its neighbours' (the largest key plus two frames' worth is far enough)."""
+    return int(np.max(key)) + 2 ** 40 if key.size else 2 ** 40
+
+
+def sorted_neighbourhoods(key: jax.Array, values: jax.Array, at: jax.Array, det_shape: tuple[int, int],
+                          reach: int = 2) -> jax.Array:  # fmt: skip
+    """:func:`neighbourhoods` of the cells at positions ``at`` of sparse cells already sorted by key (on the device).
+
+    Parameters
+    ----------
+    key
+        [N] sorted cell keys, frame * n_slow * n_fast + pixel; padding at the end takes keys beyond every cell's
+        neighbours (int64 under x64 when frame * n_slow * n_fast can pass 2^31)
+    values
+        [N] the cells' values (padding: any)
+    at
+        [B] positions in key of the cells to gather around
+    det_shape, reach
+        As :func:`neighbourhoods` (static)
+
+    Returns
+    -------
+    jax.Array
+        [B, 2 reach + 1, 2 reach + 1]: 0 for cells not listed and positions off the detector
+    """
+    ns, nf = det_shape
+    k = key[at]
+    pix = k % (ns * nf)
+    r, c = pix // nf, pix % nf
+    d = jnp.arange(-reach, reach + 1)
+    rr, cc = r[:, None, None] + d[:, None], c[:, None, None] + d[None, :]
+    on = (rr >= 0) & (rr < ns) & (cc >= 0) & (cc < nf)
+    kk = k[:, None, None] + (d[:, None] * nf + d[None, :]).astype(key.dtype)
+    i = jnp.clip(jnp.searchsorted(key, kk), 0, key.shape[0] - 1)
+    return jnp.where(on & (key[i] == kk), values[i], 0)
+
+
+_sorted_neighbourhoods_jit = jax.jit(sorted_neighbourhoods, static_argnames=("det_shape", "reach"))
 
 
 def _p_at_least(j: int, lam: jnp.ndarray) -> jnp.ndarray:

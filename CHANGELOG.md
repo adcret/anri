@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The map refiner's censoring correction (`anri.refine.recording.deficit_statistics`) is about twice as fast: it renders 2^14 peaks at a time (its own `batch`; the solver no longer passes its entry chunk, which rendered 32 peaks per call), and gathers each pixel's 5 x 5 neighbourhood on the device (`anri.io.imaged11.sorted_neighbourhoods`, which `neighbourhoods` now wraps; the same values). One evaluation on an 81-voxel bed: 24.3 s to 13.0 s on an A100.
+
 - Map refinement's censoring model renders each row in chunks of
   `frames_per_render` frames (default 240), which bounds host memory without changing any sum. A 1,259-population
   phantom (17 rings, 3,600 frames, cut 4) passed 24 GB rendering whole rows.

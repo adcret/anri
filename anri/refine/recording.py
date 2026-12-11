@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from anri.fwd.render import make_row, render_phases, to_device
-from anri.io.imaged11 import neighbourhoods, recorded_moments
+from anri.io.imaged11 import recorded_moments, sorted_neighbourhoods
 from anri.maths.utils import float64
 from anri.refine import reading
 
@@ -31,29 +31,38 @@ def _read_losses(cells: jax.Array, light: jax.Array, geom: dict, grid: tuple, re
     return jnp.column_stack((lost[:, :5], full[:, 0]))
 
 
-def _blocks(frame: np.ndarray, pixel: np.ndarray, light: np.ndarray, cells: tuple,
-            shape: tuple, size: int) -> Iterator[tuple]:  # fmt: skip
-    """Yield padded raw neighbourhoods, pixel positions and frame readings of the same cells."""
+@partial(jax.jit, static_argnames=("shape", "size", "cut", "pixels_in_spot"))
+def _read_slice(key: jax.Array, light: jax.Array, cells: jax.Array, start: jax.Array, geom: dict, grid: tuple,
+                reach2: float, shape: tuple, size: int, cut: float, pixels_in_spot: int) -> jax.Array:  # fmt: skip
+    """:func:`_read_losses` of the cells start to start + size of a chunk sorted by key, gathered on the device."""
+    patches = sorted_neighbourhoods(key, light, start + jnp.arange(size), shape)
+    coords = jax.lax.dynamic_slice(cells, (jnp.zeros_like(start), start), (cells.shape[0], size))
+    return _read_losses(coords, patches, geom, grid, reach2, cut, pixels_in_spot)
+
+
+def _chunk_arrays(frame: np.ndarray, pixel: np.ndarray, light: np.ndarray, cells: tuple, shape: tuple,
+                  size: int) -> tuple:  # fmt: skip
+    """The chunk's keys (sorted), light and cells, padded to size x a power of 2 cells (few compiles), on the device.
+
+    Padding cells take keys past every cell's neighbours and no light, so they read nothing.
+    """
     key = frame.astype(np.int64) * (shape[0] * shape[1]) + pixel
-    # In a sorted row the largest key offset in a 5 x 5 stencil is two detector rows and two columns.
-    # neighbourhoods also checks the actual frame and the physical detector edges.
-    halo = 2 * shape[1] + 2
-    for start in range(0, len(light), size):
-        end = min(start + size, len(light))
-        lo, hi = np.searchsorted(key, [key[start] - halo, key[end - 1] + halo + 1])
-        patches = neighbourhoods(frame[lo:hi], pixel[lo:hi], light[lo:hi], shape)[start - lo : end - lo]
-        coords = np.stack([x[start:end] for x in cells])
-        pad = size - (end - start)
-        if pad:
-            patches = np.pad(patches, ((0, pad), (0, 0), (0, 0)))
-            coords = np.pad(coords, ((0, 0), (0, pad)), mode="edge")
-        yield coords, patches
+    order = np.argsort(key, kind="stable") if np.any(key[1:] < key[:-1]) else slice(None)
+    n = len(key)
+    total = size * (1 << (-(-n // size) - 1).bit_length())
+    k = np.full(total, int(key.max()) + 2**40, np.int64)  # past every cell's neighbours
+    k[:n] = key[order]
+    lam = np.zeros(total, light.dtype)
+    lam[:n] = light[order]
+    c = np.stack([x[order] for x in cells])
+    c = np.pad(c, ((0, 0), (0, total - n)), mode="edge")
+    return jax.device_put((k, lam, c))
 
 
 def deficit_statistics(
     entries: dict | list, hkls: np.ndarray | list, f2: np.ndarray | list, omega: np.ndarray, dty: np.ndarray,
     geom: dict, det_shape: tuple[int, int], window: tuple[int, int, int], system: dict, reach: float = 6, cut: float = 0,
-    pixels_in_spot: int = 1, *, batch: int = 256, block_size: int = 4096, min_value: float = 0.0,
+    pixels_in_spot: int = 1, *, batch: int = 2**14, block_size: int = 4096, min_value: float = 0.0,
     transmission: np.ndarray | None = None, monitor_scale: np.ndarray | None = None, mask: np.ndarray | None = None,
     max_frames: int | None = None, frames_per_render: int | None = 240,
 ) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
@@ -149,9 +158,11 @@ def deficit_statistics(
                     continue
                 scale = np.ones_like(lam) if monitor_scale is None else monitor_scale[r, sl][frame]
                 cells = (slow, fast, omega[r, sl][frame], scale)
-                for coords, patches in _blocks(frame, pixel, lam, cells, det_shape, size):
-                    reading._add_partial(stack, _read_losses(coords, patches, geo, grid, reach**2, cut, pixels_in_spot))
-                del frame, pixel, lam, slow, fast, cells
+                key, light, at = _chunk_arrays(frame, pixel, lam, cells, det_shape, size)
+                for start in range(0, len(lam), size):
+                    reading._add_partial(stack, _read_slice(key, light, at, jnp.int32(start), geo, grid, reach**2,
+                                                            tuple(det_shape), size, cut, pixels_in_spot))  # fmt: skip
+                del frame, pixel, lam, slow, fast, cells, key, light, at
             if not stack:
                 return
             sums = np.asarray(reading._total(stack))[: b - a]

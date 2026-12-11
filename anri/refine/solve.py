@@ -616,7 +616,7 @@ def _fit_catalogue(
                 tick = perf_counter()
                 deficit, missing = recording.deficit_statistics(
                     {**entries, "ubi": u, "density": z[:, 0]}, scan["hkls"], scan["f2"], omega, dty, geom,
-                    shape, window, system, reach, cut, pixels, batch=batch, block_size=block_size, **recording_options,
+                    shape, window, system, reach, cut, pixels, block_size=block_size, **recording_options,
                 )
                 timings["deficit"].append(perf_counter() - tick)
             # At the rendered mean the D correction vanishes. Evaluate the true constant
