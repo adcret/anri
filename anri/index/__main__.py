@@ -139,7 +139,7 @@ def main() -> None:
         func, skip = STAGES[name]
         kwargs, sources = params.resolve(func, given, params.stage_table(tables, name, func, args.params), skip)
         first = () if source is None else (source,)
-        return func(*first, out, **kwargs, **extra, command=command, origin={"sources": sources, "text": text},
+        return func(*first, out=out, **kwargs, **extra, command=command, origin={"sources": sources, "text": text},
                     log=log)  # fmt: skip
 
     if cmd in (*DATASET_STAGES, "run"):

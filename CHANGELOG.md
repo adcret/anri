@@ -94,6 +94,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `python -m anri.index histogram` (and the other dataset stages) passed the output path into the analysis-root
+  argument and failed with "got multiple values for argument 'analysisroot'".
+
 - The large compiled beam table could assign near-zero illumination to a centred voxel on an Apple silicon CPU.
   Vectorising the analytic chord over offset rows restores agreement with direct integration.
 
