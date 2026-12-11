@@ -595,6 +595,10 @@ def _fit_catalogue(
         accepted, rejected = 0, 0
         chi2, trials, damping_history = [], [], []
         render_seconds = 0.0
+        # Per outer step: seconds in evaluate (each ends on the host: exact) and from the inner solve's start to its
+        # result on the host (with the previous step's linearisation, still queued on the device: no sync added).
+        spent = [0.0]
+        timings.update(render=[], inner=[])
 
         def evaluate(z: jax.Array, mean_state: jax.Array, *, initial: bool = False, tangent: bool = True,
                      patch: jax.Array | None = None) -> tuple:
@@ -626,6 +630,7 @@ def _fit_catalogue(
             residual, chi = _misfit(w, prediction, data, deficit)
             objective = float(chi)
             render_seconds = perf_counter() - render_start
+            spent[0] += render_seconds
             return u, a, op, deficit, missing, residual, objective
 
         def linearise(op: dict, a: jax.Array) -> tuple:
@@ -648,6 +653,7 @@ def _fit_catalogue(
             damping_history.append(strength if exact else 0.)
             report(f"Outer {step} started at chi2 {objective:.9g}")
             begin = first_step if step == 1 else perf_counter()
+            render_mark = spent[0]
             corrected = data + loss
             damping = None
             if exact:
@@ -661,6 +667,7 @@ def _fit_catalogue(
             # rf-outer-stop adds the inner solve's remaining error to the step's gain: solve to epsilon / 2,
             # so that error costs at most a quarter of the outer test.
             inner = epsilon / 2 if exact else epsilon
+            inner_start = perf_counter()
             if cache is None:
                 rhs = _rhs(operator, anchor, metric, corrected, x, chunk)
                 proposal, info = _solve_frozen(operator, anchor, metric, rhs, x, pcg_inverse, inner, chunk, delay,
@@ -689,12 +696,14 @@ def _fit_catalogue(
                 dv = jnp.abs(proposal[:, 0] - x[:, 0])
                 change_sd = jnp.maximum(change_sd, (dv / jnp.where(dv == 0, 1, jnp.sqrt(inverse[:, 0, 0]))).max())
             change, change_sd, info, invalid_trial = jax.device_get((change, change_sd, info, invalid.any()))
+            timings["inner"].append(perf_counter() - inner_start)
             changes.append(float(change))
             changes_sd.append(float(change_sd))
             history.append({k: v.item() for k, v in info.items()})
             if not info["converged"]:
                 status = "PCG iteration limit" if info["iterations"] >= max_iter else "PCG breakdown"
                 timings["outer"].append(perf_counter() - begin)
+                timings["render"].append(spent[0] - render_mark)
                 report(f"Outer {step} stopped at {status} after {info['iterations']} linear iterations")
                 break
             if exact:
@@ -766,7 +775,9 @@ def _fit_catalogue(
             chi2.append(objective)
             elapsed = perf_counter() - begin
             timings["outer"].append(elapsed)
-            report(f"Outer {step} {elapsed:.3f} s, chi2 {objective:.9g}, fraction {alpha:g}, "
+            timings["render"].append(spent[0] - render_mark)
+            report(f"Outer {step} {elapsed:.3f} s (render {timings['render'][-1]:.3f} s, inner {timings['inner'][-1]:.3f} s), "
+                   f"chi2 {objective:.9g}, fraction {alpha:g}, "
                    f"full change {change_sd:.4g} sd, predicted gain {float(info['linear_gain']):.4g}, "
                    f"PCG {info['iterations']}, damping {strength if exact else 0:.3g}")
             if status in ("line search failed", "invalid renderer", "study time limit"):

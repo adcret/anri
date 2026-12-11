@@ -3972,7 +3972,12 @@ that term 2.52, :math:`|\vec{q}|^2` 0.39). At the 50th step the undamped gain wa
 :math:`\lambda < 10^{-5}`, were more than 0.1 of their own sd from the linearised optimum (at most 0.57), so the
 statement above that no mode was further than 0.075 sd holds for the older run only. A stop on each readout's change
 against its own sd would have stopped at step 11 with a smaller error against the truth (139 against 231
-microstrain): the weak modes left near the start, an early stop and so a filter.
+microstrain): the weak modes left near the start, an early stop and so a filter. Against the sandwich sd at the final
+state, the RMS error over sd is 0.97 (rotation) and 0.80 (strain) at the end of step 11, 1.10 and 0.96 at step 50:
+the error bars describe the step-50 errors, and overstate those of the early stop, which trades variance for a bias
+towards the start. Two runs of the same draw and options on the GPU start 2e-6 apart in chi2 (summation order) and
+end a few tenths apart after 50 steps, more than :math:`\varepsilon^2`: the weak modes carry rounding as they carry
+noise.
 
 **Measured:** ``tests/unit/refine/study_outer.py``. Not decided here: whether a fit stops on each reported
 number's change against its own error bar, whether the Hessian's blocks are added, and whether modes whose step
