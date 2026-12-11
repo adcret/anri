@@ -4231,3 +4231,19 @@ def test_local_null_code():
     # P = H^+ H rounds through two 16 x 16 products and an eigendecomposition: ulps times the condition on the range.
     np.testing.assert_allclose(out[0], expected, **tol(np.linalg.norm(dx) * eig[-1] / eig[1], n=64))
     np.testing.assert_array_equal(kept, dx)
+
+
+def test_cell_probes():
+    """rf-cell-probes: signed cell sums have the full covariance of the windows' statistics."""
+    # Three cells, two windows (one feature each for brevity; each feature is a separate row of a).
+    a = sp.Matrix(2, 3, lambda i, j: sp.Symbol(f"a{i}{j}", real=True))
+    n = sp.symbols("n0:3", positive=True)
+    sigma = sum((a[:, p] * a[:, p].T / n[p] for p in range(3)), sp.zeros(2))
+    total = sp.zeros(2)
+    patterns = list(itertools.product((-1, 1), repeat=3))
+    for z in patterns:
+        y = sum((z[p] * a[:, p] / sp.sqrt(n[p]) for p in range(3)), sp.zeros(2, 1))
+        total += y * y.T
+    assert is_zero(total / len(patterns) - sigma)
+    # The cross-window entry is the shared cells' sum, absent from each window's own block.
+    assert is_zero(sigma[0, 1] - sum(a[0, p] * a[1, p] / n[p] for p in range(3)))

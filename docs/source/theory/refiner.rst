@@ -2752,7 +2752,9 @@ with :math:`\matr{C}_W = \matr{W}^{1/2}\matr{\Sigma}\matr{W}^{1/2}` (:eq:`rf-sto
 independent unit-variance entries. The second holds because :math:`\matr{W}(\matr{\Sigma} + \matr{F})\matr{W} =
 \matr{W}`, so :math:`\matr{W} - \matr{W}\matr{\Sigma}\matr{W} = \matr{W}\matr{F}\matr{W}`, a congruence of
 :math:`\matr{F}`. So :math:`\matr{H}^+` errs large by the floor's share of the weights, never small, and the refiner
-reports :math:`\matr{C}` with :math:`\matr{\Sigma}` replaced by :math:`\widetilde{\matr{V}}`, from the same pass. The
+reports :math:`\matr{C}` with :math:`\matr{\Sigma}` replaced by the plug-in covariance from the same pass, including
+the photons windows share (:eq:`rf-cell-probes`); each window's own block :math:`\widetilde{\matr{V}}` alone is
+the fallback when statistics are supplied without their cells. The
 third gives :math:`\matr{C}`'s diagonal by sign probes (:eq:`rf-probe`): apply :math:`\matr{C}_W^{1/2}` to each probe
 before the whitened adjoint. Plug-in :math:`\widetilde{\matr{V}}` misses the variance of a window whose expected light
 is not zero but whose recording is: its error on :math:`\matr{C}` is of the order of one count per such window.
@@ -2763,6 +2765,37 @@ is not zero but whose recording is: its error on :math:`\matr{C}` is of the orde
 ``tests/theory/test_refiner.py::test_sandwich_floor_code``.
 
 **Code:** :func:`anri.refine.report.covariance` (its ``noise`` argument).
+
+**Photons shared between windows.** :math:`\matr{\Sigma}` is not block-diagonal by window: a cell within reach of two
+windows (of one row and branch) adds to both, and with an indexed start, whose neighbouring voxels' windows differ by
+a fraction of a window's sd and are not merged, most light is read by several windows. Each window's own block alone
+then counts those photons as independent. Without forming :math:`\matr{\Sigma}`, signed sums of the cells give samples
+with exactly its covariance: for a cell :math:`p` of raw count :math:`N_p` let :math:`\vec{a}_p` be its readings in
+every window (zero where out of reach), and :math:`z_{pq} = \pm 1` independent with mean zero. Then
+
+.. math::
+    :label: rf-cell-probes
+
+    \vec{Y}_q = \sum_p z_{pq}\,\vec{a}_p / \sqrt{N_p}, \qquad
+    \operatorname{E}[\vec{Y}_q\vec{Y}_q^T] = \sum_p \vec{a}_p\vec{a}_p^T / N_p = \widetilde{\matr{\Sigma}},
+
+the plug-in covariance of all windows together (:eq:`rf-floor`'s with the cross-window blocks), because
+:math:`\operatorname{E}[z_{pq}z_{p'q}] = \delta_{pp'}`. The reader forms :math:`P` such samples in its one pass, with
+signs fixed by each cell's identity, and the probe solves of :eq:`rf-probe` take :math:`\matr{W}^{1/2}\vec{Y}_q` in
+place of their own signs: :math:`\matr{H}^+\matr{G}^T\matr{W}^{1/2}\matr{W}^{1/2}\vec{Y}_q` has covariance
+:math:`\matr{C}` of :eq:`rf-sandwich-floor` with the full :math:`\widetilde{\matr{\Sigma}}`. Each variance's relative
+standard error is at most :math:`\sqrt{2/P}`, as in :eq:`rf-probe`. Small maps form the same estimate densely. On the
+81-voxel fine-frame bed from the indexer's start, after the catalogue rebuild (7,097 windows where the truth's start
+has 5,074), the per-window sandwich predicts 0.68 of the measured strain error (1.46 measured over predicted) and
+the full one 0.97 (1.03); from the truth's start both give 1.07.
+
+**Proof:** ``tests/theory/test_refiner.py::test_cell_probes`` (the expectation over all sign patterns of three cells
+in two windows, symbolic); ``tests/unit/refine/test_reading.py::test_cell_probes_sum_signed_single_cell_readings``
+(the reader's samples against the signed single-cell readings).
+
+**Code:** :func:`anri.refine.reading.map_statistics` (``probes``), :func:`anri.refine.reading.cell_signs`.
+
+**Measured:** ``tests/unit/refine/study_overlap.py``.
 
 On the 29-voxel bed (eight Poisson draws), :math:`\matr{H}^+` predicts 1.32 times the measured strain scatter and
 1.11 times the rotation scatter; :math:`\matr{C}` predicts 0.99 and 1.00 (0.93 to 1.14 by grain). On average 55 % of

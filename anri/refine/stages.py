@@ -112,12 +112,18 @@ def _uncertainty(
     safe = x.copy()
     safe[~physical] = 0
     safe[~physical, 0] = 1
-    if frozen.get("noise_whitener") is not None:
-        group.attrs["covariance"] = "sandwich under the recorded counts' variance (rf-sandwich-floor)"
+    samples = frozen.get("noise_samples")
+    whitened = None if samples is None else np.asarray(frozen["whitener"]) @ np.asarray(samples)
+    if samples is not None:
+        group.attrs["covariance"] = ("sandwich under the recorded counts' variance, photons shared between windows "
+                                     f"included, from {samples.shape[2]} cell-level samples (rf-cell-probes)")
+    elif frozen.get("noise_whitener") is not None:
+        group.attrs["covariance"] = "sandwich under the recorded counts' variance, by window (rf-sandwich-floor)"
     if use_dense:
         noise = frozen.get("noise_whitener")
         noise = None if noise is None else np.asarray(noise).swapaxes(1, 2) @ np.asarray(noise)
-        cov = report.covariance(frozen["operator"], frozen["anchor"], frozen["metric"], noise)
+        cov = report.covariance(frozen["operator"], frozen["anchor"], frozen["metric"], noise,
+                                frozen.get("noise_samples"))
         _write_arrays(group, {k: cov[k] for k in ("matrix", "null")})
         group.attrs["rank"] = cov["rank"]
         sd = report.region_means({"x": safe}, np.arange(len(x)), cov)["mean_sd"]
@@ -137,7 +143,7 @@ def _uncertainty(
         try:
             variance = report.contrast_variance(contrast, normal, pre)
             group.attrs["test_contrast_variance"] = float(variance[0])
-            sample = report.probe_diagonal({"x": safe}, normal, pre, wt, w.shape[:2], probes=probes)
+            sample = report.probe_diagonal({"x": safe}, normal, pre, wt, w.shape[:2], probes=probes, samples=whitened)
             sd = np.sqrt(sample["variance"])
             volumes = report.volume_report(x, sample)
             group.attrs["solves_passed"] = True
@@ -149,6 +155,8 @@ def _uncertainty(
         _write_arrays(group, {"whitener": w, "inverse": frozen["inverse"]})
         if frozen.get("noise_whitener") is not None:
             _write_arrays(group, {"noise_whitener": frozen["noise_whitener"]})
+        if whitened is not None:
+            _write_arrays(group, {"noise_samples": whitened})
         if frozen["cache"] is None:
             _write_arrays(group, {"anchor": frozen["anchor"]})
             _write_arrays(group.create_group("operator"), frozen["operator"])
@@ -336,6 +344,7 @@ def refine(
         max_iter=max_iter,
         cache_bytes=cache_bytes,
         response=response,
+        probes=probes,
         log=log,
         return_linearisation=True,
     )

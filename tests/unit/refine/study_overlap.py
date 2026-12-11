@@ -116,7 +116,14 @@ def run(work, label):
     if not backup.exists():
         shutil.copy(original, backup)
     _, truth, truth_y = study_index.scan_results(work)
-    for name, matrix in (("weighted", hinv), ("diagonal", hinv @ diag @ hinv), ("full", hinv @ full @ hinv)):
+    # The library's estimate: 256 cell-level noise samples from the reader, through report.covariance.
+    system = {"wrow": wrow, "wbranch": wbranch, "centre": operator["centre"], "wcov": operator["wcov"]}
+    with float64():
+        start = study_index.initial(work, label)
+        _, _, noise = reading.map_statistics(start["chunks"], start["geom"], system, n_rows, reach, 4096, probes=256)
+        probed = report.covariance(operator, anchor, metric, samples=noise)["matrix"]
+    for name, matrix in (("weighted", hinv), ("diagonal", hinv @ diag @ hinv), ("full", hinv @ full @ hinv),
+                         ("cell probes", probed)):
         np.savez(original, matrix=matrix, null=cov["null"], rank=cov["rank"])
         _, y, sd = study_index.measurements(work, label, truth, truth_y)
         valid = np.isfinite(y).all(axis=1) & np.isfinite(sd).all(axis=1)

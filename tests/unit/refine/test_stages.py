@@ -253,10 +253,10 @@ def test_rebuild_reads_each_measurement(files, tmp_path, monkeypatch):
     centres = []
     reference = solve.catalogue.sources(indexed["ubi"], indexed["scan"]["hkls"])
 
-    def observe(chunks, geom, system, *args):
+    def observe(chunks, geom, system, *args, **kwargs):
         centres.append(np.copy(system["centre"]))
         np.testing.assert_array_equal(reference["g0"], system["g0"])
-        return original(chunks, geom, system, *args)
+        return original(chunks, geom, system, *args, **kwargs)
 
     monkeypatch.setattr(solve.reading, "map_statistics", observe)
     args = (None, None, indexed, indexed["scan"], indexed["geom"])

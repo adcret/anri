@@ -208,7 +208,10 @@ uncertainty and window residuals belong to the last fitted measurement. Its
 
 The coupled noise calculation uses the accepted undamped linearisation. The reported SDs are the
 sandwich under the recorded counts' variance (:eq:`rf-sandwich-floor`), not the inverse normal of the
-working weights, whose one-count floor is not noise; ``uncertainty`` records which it used.
+working weights, whose one-count floor is not noise. Photons read by several overlapping windows enter
+through ``--probes`` cell-level noise samples (:eq:`rf-cell-probes`), in the dense report too, so each SD
+has a relative standard error of about sqrt(2/probes); raise ``--probes`` for a closer estimate.
+``uncertainty`` records which covariance it used.
 Both use the independent-window approximation. Dense reports store the moment covariance, its rank and null
 directions. Matrix-free reports store the operator, whitener and preconditioner needed for subsequent
 contrasts. Their precision estimates are conditional on numerical invertibility. A failed

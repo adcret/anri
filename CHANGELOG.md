@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Map refinement's error bars include photons shared between overlapping windows (`rf-cell-probes`): the reader draws
+  `--probes` cell-level noise samples in its one pass, whose covariance is that of all windows together, and both the
+  dense and the probe reports use them. From an indexed start, whose neighbouring voxels' windows overlap, the
+  per-window sandwich predicted 0.68 of the measured strain error; the full one predicts 0.97.
+
 - Map refinement's Levenberg damping also acts on each population's volume and metric coordinates (`rf-damping`), and
   each population's step stays in the range of its own normal block (`rf-local-null`). From the indexer's output on
   the 81-voxel fine-frame bed, with two false populations 45 degrees away in neighbouring voxels, the fit now converges

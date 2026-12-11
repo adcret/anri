@@ -74,7 +74,8 @@ def _whitened_svd(operator: dict, anchor: jax.Array, nbr: np.ndarray, metric: np
     return singular, vt.T, tolerance
 
 
-def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike, noise: ArrayLike | None = None) -> dict:
+def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike, noise: ArrayLike | None = None,
+               samples: ArrayLike | None = None) -> dict:
     """Return the dense coupled covariance, numerical rank and orthonormal null vectors (columns).
 
     ``system``, ``anchor`` and the per-window precision ``metric`` are the final frozen
@@ -82,8 +83,9 @@ def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike, noise: ArrayL
     cross products. Without ``noise``, ``matrix`` is the inverse normal under the fit's
     working noise model, including its count floor. With the per-window ``noise`` = W V W
     (V the counting covariance), ``matrix`` is the sandwich of :eq:`rf-sandwich-floor` and
-    ``weighted`` keeps the inverse normal. Both use the independent-window approximation
-    and exclude systematic errors.
+    ``weighted`` keeps the inverse normal. With data-space noise ``samples`` [windows, 5, P]
+    (:eq:`rf-cell-probes`) the middle term is their sample covariance, which includes photons
+    shared between windows; ``noise`` then is ignored. All exclude systematic errors.
 
     Rank is measured after diagonal equilibration, at dimension times machine epsilon
     times the largest scaled eigenvalue (``normal_rank``). When the Gram loses rank,
@@ -105,6 +107,12 @@ def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike, noise: ArrayL
         if noise is not None and np.shape(noise) != metric.shape:
             raise ValueError("supply one noise matrix per window")
         normal = sparse.csc_matrix((16 * n, 16 * n))
+        if samples is not None:
+            samples = np.asarray(samples, np.float64)
+            if samples.shape[:2] != metric.shape[:2]:
+                raise ValueError("supply noise samples for every window")
+            noise = None
+            sampled = np.zeros((16 * n, samples.shape[2]))
         meat = None if noise is None else sparse.csc_matrix((16 * n, 16 * n))
         for lo, a in _responses(operator, anchor, nbr):
             weight = sparse.block_diag(metric[lo : lo + a.shape[0] // 5], format="csr")
@@ -112,6 +120,9 @@ def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike, noise: ArrayL
             if meat is not None:
                 inner = sparse.block_diag(np.asarray(noise, np.float64)[lo : lo + a.shape[0] // 5], format="csr")
                 meat += (a.T @ (inner @ a)).tocsc()
+            if samples is not None:
+                rows = a.shape[0] // 5
+                sampled += a.T @ (metric[lo : lo + rows] @ samples[lo : lo + rows]).reshape(5 * rows, -1)
     gram = normal.toarray()
     del normal
     scale = np.sqrt(np.where(gram.diagonal() > 0, gram.diagonal(), 1))
@@ -136,7 +147,12 @@ def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike, noise: ArrayL
         factors -= null @ (null.T @ factors)
     weighted = factors @ factors.T
     result = {"matrix": weighted}
-    if meat is not None:
+    if samples is not None:
+        # rf-cell-probes: the middle term from samples with the statistics' full covariance.
+        side = factors.T @ sampled
+        middle = side @ side.T / samples.shape[2]
+        result.update(matrix=factors @ middle @ factors.T, weighted=weighted, probes=samples.shape[2])
+    elif meat is not None:
         # rf-sandwich-floor: H^+ (A^T W V W A) H^+ with H^+ = F F^T.
         middle = factors.T @ (meat @ factors)
         result.update(matrix=factors @ ((middle + middle.T) * 0.5) @ factors.T, weighted=weighted)
@@ -433,6 +449,7 @@ def contrast_variance(
 def _probe(
     x: jax.Array, normal: Callable, precondition: Callable, adjoint: Callable, data_shape: tuple, key: jax.Array,
     probes: int, null: jax.Array | None, rtol: float, max_iter: int, groups: tuple | None = None,
+    samples: jax.Array | None = None,
 ) -> tuple:  # fmt: skip
     shape = (len(x), 10) if groups is None else (len(groups[1]), 9, 9)
     if groups is not None:
@@ -441,7 +458,10 @@ def _probe(
 
     def accumulate(i: int, state: tuple) -> tuple:
         total, good = state
-        signs = jax.random.rademacher(jax.random.fold_in(key, i), data_shape, dtype=x.dtype)
+        if samples is None:
+            signs = jax.random.rademacher(jax.random.fold_in(key, i), data_shape, dtype=x.dtype)
+        else:  # whitened noise samples with the statistics' full covariance (rf-cell-probes)
+            signs = jax.lax.dynamic_index_in_dim(samples, i, axis=samples.ndim - 1, keepdims=False)
         v, ok = _inverse_action(adjoint(signs), normal, precondition, null, rtol, max_iter)
         # Jv for every physical readout, without storing P copies of a 9-by-16 Jacobian.
         _, dy = jax.jvp(_readouts, (x,), (v,))
@@ -461,8 +481,12 @@ def _probe(
 def probe_diagonal(
     fit: dict, apply_normal: Callable, precondition: Callable, whitened_transpose: Callable, data_shape: tuple, *,
     probes: int = 32, seed: int = 0, null: ArrayLike | None = None, rtol: float = 1e-8, max_iter: int = 2000,
+    samples: ArrayLike | None = None,
 ) -> dict:  # fmt: skip
     """Estimate volume and all nine physical variances per population with one solve per sign probe.
+
+    With ``samples`` [*data_shape, P], whitened noise samples of the statistics (:eq:`rf-cell-probes`), each solve
+    takes one sample in place of a sign probe, and the variances are those of the full sandwich.
 
     With B = WA, supply the adjoint of B acting on ``data_shape`` whitened readings
     and the normal B.T B. Each independent Rademacher draw z gives dy = J H⁺ B.T z.
@@ -473,6 +497,9 @@ def probe_diagonal(
     supply the complete null basis for a singular normal. Nonestimable variances are infinite.
     A zero-volume template retains its amplitude variance and has undefined physical readouts.
     """
+    if samples is not None:
+        samples = jnp.asarray(samples, jnp.float64)
+        probes = int(samples.shape[-1])
     if not isinstance(probes, (int, np.integer)) or probes < 1:
         raise ValueError("probes must be a positive integer")
     with float64():
@@ -495,6 +522,7 @@ def probe_diagonal(
             basis,
             rtol,
             max_iter,
+            samples=samples,
         )
         _check_solve(good)
         volume_variance, variance = np.array(value[:, 0]), np.array(value[:, 1:])
@@ -595,6 +623,7 @@ def block_means(
     covariance_or_solver: dict | ArrayLike | tuple, *, voxel_size: ArrayLike = 1.0,
     null: ArrayLike | None = None, rtol: float = 1e-8, max_iter: int = 2000,
     voxel_probes: int = 0, whitened_transpose: Callable | None = None, data_shape: tuple | None = None, seed: int = 0,
+    samples: ArrayLike | None = None,
 ) -> dict:  # fmt: skip
     """Return region-restricted square block means and their full linearised 9 × 9 covariances.
 
@@ -709,6 +738,7 @@ def block_means(
                     rtol,
                     max_iter,
                     (membership, np.where(total > 0, total, 1), mean, x[:, :1]),
+                    samples=None if samples is None else jnp.asarray(samples, jnp.float64),
                 )
                 _check_solve(good)
                 covs = np.array(values)

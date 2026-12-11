@@ -385,7 +385,7 @@ def refine_map(
     min_mass: float = 1e-7, etacut: float = 0.2, batch: int = 32, chunk: int = 256,
     block_size: int = 4096, delay: int = 10, max_iter: int = 2000, chunks: Iterable | Callable[[], Iterable] | None = None,
     log: Callable | None = None, cache_bytes: int = 256 << 20, response: str = "rendered",
-    return_linearisation: bool = False, rebuild_after: int = 0,
+    return_linearisation: bool = False, rebuild_after: int = 0, probes: int = 0,
 ) -> dict:  # fmt: skip
     """Refine one renderer node per indexed population against complete or recording-corrected statistics.
 
@@ -416,7 +416,9 @@ def refine_map(
     Zero selects the streaming operator with population-block preconditioning.
     With return_linearisation, the additional linearisation field holds the final operator,
     anchor, undamped metric, whitener, population-block inverse and optional pair cache, and
-    the noise whitener U with U^T U = W V W for the sandwich covariance (:eq:`rf-sandwich-floor`).
+    the noise whitener U with U^T U = W V W for the sandwich covariance (:eq:`rf-sandwich-floor`). With positive
+    ``probes`` and sparse cells, ``noise_samples`` holds that many data-space samples with the statistics' full
+    covariance, shared photons included (:eq:`rf-cell-probes`); otherwise it is None.
     With positive rebuild_after, pass a callable chunks() opening the original sparse cells.
     Check the catalogue after this many outer steps and at convergence. Re-read changed
     measurements, retaining integrated moments in the indexed reference. Max_outer covers
@@ -462,7 +464,7 @@ def refine_map(
                                 batch=batch, chunk=chunk, block_size=block_size, delay=delay, max_iter=max_iter,
                                 max_outer=limit, initial_x=initial_x, initial_mean=initial_mean,
                                 initial_metric=initial_metric, cache_bytes=cache_bytes,
-                                response=response, return_linearisation=return_linearisation)
+                                response=response, return_linearisation=return_linearisation, probes=probes)
         if not rebuild_after:
             break
         record = {k: fit[k] for k in ("changes_sd", "chi2", "trials", "damping", "accepted", "rejected")}
@@ -498,7 +500,7 @@ def _fit_catalogue(
     batch: int, chunk: int, block_size: int, delay: int, max_iter: int, max_outer: int,
     initial_mean: ArrayLike | None = None, cache_bytes: int = 256 << 20, response: str = "rendered",
     deadline: float | None = None, return_linearisation: bool = False, initial_x: ArrayLike | None = None,
-    initial_metric: ArrayLike | None = None,
+    initial_metric: ArrayLike | None = None, probes: int = 0,
 ) -> tuple:  # fmt: skip
     """Fit fixed windows. Also return the last linearisation for small-system uncertainty studies."""
     refs = entries["ubi"]
@@ -525,8 +527,11 @@ def _fit_catalogue(
                f"{system['nbr'].shape[1]} neighbour slots")
 
         begin = perf_counter()
+        samples = None
         if chunks is not None:
-            stats, var = reading.map_statistics(chunks, geom, system, len(omega), reach, block_size)
+            read = reading.map_statistics(chunks, geom, system, len(omega), reach, block_size, probes=probes)
+            stats, var = read[:2]
+            samples = read[2] if probes else None
         if stats is None or var is None or np.shape(stats) != (length, 5) or np.shape(var) != (length, 5, 5):
             raise ValueError("stats and var must match the fixed catalogue's windows")
         data = jnp.asarray(stats, jnp.float64)
@@ -792,6 +797,7 @@ def _fit_catalogue(
         if return_linearisation:
             fit["linearisation"] = {"operator": operator, "anchor": anchor, "metric": metric, "whitener": w,
                                     "noise_whitener": _noise_whitener(w, jnp.asarray(var, jnp.float64)),
+                                    "noise_samples": samples,
                                     "inverse": inverse, "cache": cache}
         return fit, (operator, anchor, metric)
 

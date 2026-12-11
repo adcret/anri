@@ -50,7 +50,8 @@ def _operators(frozen: dict, chunk: int) -> tuple:
         transpose = bind(partial(_adjoint, n=n), forward)
     wt = bind(_weighted_transpose, transpose, w)
     # Probes for the sandwich covariance (rf-sandwich-floor) draw the counting noise, not the working weights.
-    noise = frozen.get("noise_whitener")
+    # With cell-level samples (rf-cell-probes) the probes take them through the plain adjoint; else the per-window noise.
+    noise = None if frozen.get("noise_samples") is not None else frozen.get("noise_whitener")
     probe = wt if noise is None else bind(_weighted_transpose, transpose, noise)
     return bind(_normal, forward, wt, w), bind(_product, inverse), probe
 
@@ -112,7 +113,7 @@ def resolution_map(
         else:
             if not source.attrs["solves_passed"]:
                 raise ValueError("the matrix-free covariance failed its inverse-solve check")
-            frozen = {k: source[k][:] for k in ("whitener", "inverse", "noise_whitener") if k in source}
+            frozen = {k: source[k][:] for k in ("whitener", "inverse", "noise_whitener", "noise_samples") if k in source}
             if "cache" in source:
                 frozen["cache"] = {k: arr[:] for k, arr in source["cache"].items()}
             else:
@@ -124,6 +125,7 @@ def resolution_map(
                 "voxel_probes": int(source.attrs["probes"]),
                 "whitened_transpose": wt,
                 "data_shape": frozen["whitener"].shape[:2],
+                "samples": frozen.get("noise_samples"),
             }
         # The lattice-membership rounding bound uses the precision of the original coordinates.
         pos = h["pos"][:].astype(h["pos"].attrs["indexed_dtype"], copy=False)

@@ -205,3 +205,33 @@ def test_pixel_from_each_renderer_branch():
         chunk = tuple(x[branch : branch + 1] for x in (s, f, om, np.zeros(2, int), np.ones(2)))
         stats, _ = reading.map_statistics([chunk], geom, system, 1, 3, 2)
         assert np.count_nonzero(stats[:, 0]) == 1 and stats[branch, 0] > 0
+
+
+def test_cell_probes_sum_signed_single_cell_readings():
+    # rf-cell-probes: the noise samples are sum_p z_pq a_p / sqrt(N_p), with a_p a cell's own reading in every window
+    # it reaches. Two overlapping windows share these cells.
+    geom = _geom()
+    s = np.array([256.0, 257.0, 256.0, 258.0, 255.0])
+    f = np.array([268.0, 268.0, 269.0, 267.0, 268.0])
+    om = np.array([0.0, 0.05, 0.1, 0.0, 0.05])
+    count = np.array([9.0, 3.0, 5.0, 1.0, 0.0])
+    g, _ = moments.cell_readings(s, f, om, count, geom)
+    centre = np.vstack((np.asarray(g[0]), np.asarray(g[0]) + [0.0, 0.002, 0.0]))
+    system = {"wrow": [0, 0], "wbranch": [reading.branch_of(np.asarray(g[0])[None], geom)[0]] * 2, "centre": centre,
+              "wcov": [np.eye(3) * 1e-4] * 2}
+    system["wbranch"] = np.asarray([int(b) for b in system["wbranch"]])
+    row = np.zeros(5, int)
+    with float64():
+        stats, _, noise = reading.map_statistics([(s, f, om, row, count)], geom, system, 1, 6.0, 8, probes=7, seed=3)
+        signs = np.asarray(reading.cell_signs(s, f, om, 0, 7, 3))
+        single = [reading.map_statistics([(s[i:i + 1], f[i:i + 1], om[i:i + 1], row[:1], count[i:i + 1])], geom, system,
+                                         1, 6.0, 8)[0] for i in range(5)]
+    assert np.all(np.abs(signs) == 1) and signs.shape == (5, 7)
+    expected = sum(np.asarray(single[i])[:, :, None] * signs[i] / np.sqrt(count[i]) for i in range(4))
+    assert np.all(stats[:, 0] > 0)
+    np.testing.assert_allclose(noise, expected, rtol=1e-12, atol=1e-12 * np.abs(expected).max())
+    # The same cells in another chunking draw the same signs.
+    with float64():
+        again = reading.map_statistics([(s[:2], f[:2], om[:2], row[:2], count[:2]), (s[2:], f[2:], om[2:], row[2:], count[2:])],
+                                       geom, system, 1, 6.0, 3, probes=7, seed=3)[2]
+    np.testing.assert_allclose(again, noise, rtol=1e-12, atol=1e-12 * np.abs(noise).max())

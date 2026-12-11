@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from functools import reduce
+from functools import partial, reduce
 from itertools import groupby
 from operator import add, itemgetter
 
@@ -118,12 +118,39 @@ def _segment(ids: jax.Array, terms: jax.Array, n: int, pairwise: bool) -> jax.Ar
     return jax.ops.segment_sum(terms, ids, n)
 
 
+def cell_signs(slow: ArrayLike, fast: ArrayLike, omega: ArrayLike, row: int, probes: int, seed: int = 0) -> jax.Array:
+    """Return [cells, probes] independent signs, +1 or -1, fixed by each cell's (row, slow, fast, omega) and the seed.
+
+    A SplitMix64 hash of the cell's identity and the probe index: the same cell gets the same signs in any chunking.
+    """
+    with float64():
+        stream = np.uint64((int(row) * 1_000_003 + int(seed)) & 0xFFFFFFFFFFFF)
+        return _signs(*(jnp.asarray(a, jnp.float64) for a in (slow, fast, omega)), jnp.uint64(stream), probes)
+
+
+@partial(jax.jit, static_argnames="probes")
+def _signs(slow: jax.Array, fast: jax.Array, omega: jax.Array, stream: jax.Array, probes: int) -> jax.Array:
+    bits = jax.lax.bitcast_convert_type(omega, jnp.uint64)
+    cell = (slow.astype(jnp.uint64) << jnp.uint64(32)) ^ fast.astype(jnp.uint64)
+    x = _mix(_mix(cell ^ _mix(bits)) ^ stream)
+    q = jnp.arange(probes, dtype=jnp.uint64) * jnp.uint64(0x9E3779B97F4A7C15)
+    h = _mix(x[:, None] ^ q[None, :])
+    return 1.0 - 2.0 * (h >> jnp.uint64(63)).astype(jnp.float64)
+
+
+def _mix(x: jax.Array) -> jax.Array:
+    x = (x ^ (x >> jnp.uint64(30))) * jnp.uint64(0xBF58476D1CE4E5B9)
+    x = (x ^ (x >> jnp.uint64(27))) * jnp.uint64(0x94D049BB133111EB)
+    return x ^ (x >> jnp.uint64(31))
+
+
 @jax.jit
 def _read_block(
     block: jax.Array,
     geom: dict,
     grid: tuple,
     reach2: jax.Array,
+    signs: jax.Array | None = None,
 ) -> jax.Array:
     slow, fast, omega, value, count = block
     origin, edge, keys, table, centre, whitener = grid
@@ -138,7 +165,12 @@ def _read_block(
     windows = jax.vmap(_terms, (None, None, None, 0, 0, None))
     cells = jax.vmap(windows, (0, 0, 0, 0, 0, None))
     terms = cells(g, v, count, centre[safe], whitener[safe], reach2)
-    return _segment(ids.ravel(), terms.reshape(-1, 20), centre.shape[0], slow.size > 10_000)
+    if signs is not None:
+        # rf-cell-probes: each cell's photons a / N, scaled by sqrt(N) and a sign per probe, into every window it reaches.
+        scale = jax.lax.rsqrt(jnp.where(count > 0, count, 1.0))[:, None, None, None]
+        sample = terms[..., :5, None] * scale * signs[:, None, None, :]
+        terms = jnp.concatenate((terms, sample.reshape(*terms.shape[:2], -1)), axis=-1)
+    return _segment(ids.ravel(), terms.reshape(-1, terms.shape[-1]), centre.shape[0], slow.size > 10_000)
 
 
 def _row_chunks(chunks: Iterable[tuple], n_rows: int) -> Iterator[tuple]:
@@ -207,8 +239,9 @@ def _total(stack: list) -> jax.Array:
 
 
 def map_statistics(
-    chunks: Iterable[tuple], geom: dict, system: dict, n_rows: int, reach: float = 6, block_size: int = 65536
-) -> tuple[np.ndarray, np.ndarray]:
+    chunks: Iterable[tuple], geom: dict, system: dict, n_rows: int, reach: float = 6, block_size: int = 65536,
+    probes: int = 0, seed: int = 0,
+) -> tuple:
     """Read each distinct window's five statistics and within-window plug-in Poisson covariance.
 
     Supply the fixed window arrays ``wrow`` (sorted), ``wbranch``, ``centre`` and ``wcov``
@@ -229,6 +262,10 @@ def map_statistics(
 
     Cell blocks are padded. Dense hash buckets use smaller fixed blocks to bound the number of
     candidate pairs in flight. Row sums stay on device until their single final transfer.
+
+    With ``probes`` > 0 a third output [windows, 5, probes] holds noise samples whose covariance is the full
+    covariance of the statistics, between windows that share cells too (:eq:`rf-cell-probes`); the signs are
+    :func:`cell_signs` of each cell with ``seed``.
     """
     if n_rows < 1 or block_size < 1 or not np.isfinite(reach) or reach < 0:
         raise ValueError("n_rows and block_size must be positive and reach finite and nonnegative")
@@ -259,18 +296,24 @@ def map_statistics(
             grid = jax.device_put(_row_grid(centres[a:b], covs[a:b], branch[a:b], reach))
             size = min(block_size, max(1, 65536 // grid[3].shape[1]))
             stack: list = []
+            if probes:
+                size = max(1, min(size, (1 << 22) // (grid[3].shape[1] * (20 + 5 * probes))))
             for block in _cell_blocks(parts, size):
-                _add_partial(stack, _read_block(block, reading, grid, np.float64(reach**2)))
+                signs = cell_signs(block[0], block[1], block[2], r, probes, seed) if probes else None
+                _add_partial(stack, _read_block(block, reading, grid, np.float64(reach**2), signs))
             # A row contiguous in the file retains only its final sum. A revisited row
             # keeps a second binary tree over visits, irrespective of how chunks were split.
             _add_partial(stacks.setdefault(r, []), _total(stack))
 
         stats = np.zeros((len(rows), 5))
         var = np.zeros((len(rows), 5, 5))
+        noise = np.zeros((len(rows), 5, probes))
         i, j = _UPPER
         for r, stack in stacks.items():
             a, b = bounds[r : r + 2]
             total = np.asarray(_total(stack))[: b - a]
             stats[a:b] = total[:, :5]
-            var[a:b, i, j] = var[a:b, j, i] = total[:, 5:]
-    return stats, var
+            var[a:b, i, j] = var[a:b, j, i] = total[:, 5:20]
+            if probes:
+                noise[a:b] = total[:, 20:].reshape(-1, 5, probes)
+    return (stats, var, noise) if probes else (stats, var)
