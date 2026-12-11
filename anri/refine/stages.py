@@ -112,8 +112,12 @@ def _uncertainty(
     safe = x.copy()
     safe[~physical] = 0
     safe[~physical, 0] = 1
+    if frozen.get("noise_whitener") is not None:
+        group.attrs["covariance"] = "sandwich under the recorded counts' variance (rf-sandwich-floor)"
     if use_dense:
-        cov = report.covariance(frozen["operator"], frozen["anchor"], frozen["metric"])
+        noise = frozen.get("noise_whitener")
+        noise = None if noise is None else np.asarray(noise).swapaxes(1, 2) @ np.asarray(noise)
+        cov = report.covariance(frozen["operator"], frozen["anchor"], frozen["metric"], noise)
         _write_arrays(group, {k: cov[k] for k in ("matrix", "null")})
         group.attrs["rank"] = cov["rank"]
         sd = report.region_means({"x": safe}, np.arange(len(x)), cov)["mean_sd"]
@@ -143,6 +147,8 @@ def _uncertainty(
             group.attrs["solves_passed"] = False
             log(f"Unresolved coupled uncertainty: {err}")
         _write_arrays(group, {"whitener": w, "inverse": frozen["inverse"]})
+        if frozen.get("noise_whitener") is not None:
+            _write_arrays(group, {"noise_whitener": frozen["noise_whitener"]})
         if frozen["cache"] is None:
             _write_arrays(group, {"anchor": frozen["anchor"]})
             _write_arrays(group.create_group("operator"), frozen["operator"])

@@ -89,7 +89,7 @@ def main(out, scales, bound):
         # first draw's final linearisation. No noise enters these weights, so H^+ is this estimator's covariance.
         stats_e, var_e = reading.map_statistics(iter(cells), bed["geom"], system, len(bed["omega"]), 6, 4096)
         fit, frozen = study_bed.fit(bed, system, iter(draws[0]), 6)
-        operator, anchor, metric = frozen
+        operator, anchor, _ = frozen
         w = _whiten_scaled(jnp.asarray(var_e), jnp.asarray(stats_e), operator["centre"], operator["wcov"], 0.0)[0]
         h_opt = study_bed.coupled_normal((operator, anchor, w.swapaxes(1, 2) @ w))
         stats, var = stats_var[0]
@@ -117,7 +117,7 @@ def main(out, scales, bound):
             fit, frozen = study_bed.fit(bed, system, iter(draws[seed]), 6)
             if not fit["converged"]:
                 raise RuntimeError(f"scale {scale} seed {seed}: {fit['status']}")
-            operator, anchor, metric = frozen
+            operator, anchor, _ = frozen
             w = np.asarray(solve._whiten(jnp.asarray(var), jnp.asarray(stats), operator["centre"], operator["wcov"])[0])
             meat = w.swapaxes(1, 2) @ (w @ var @ w.swapaxes(1, 2)) @ w  # W V W per window
             h = study_bed.coupled_normal(frozen)
@@ -136,7 +136,7 @@ def main(out, scales, bound):
         scatter = errors.std(axis=0, ddof=1)
         table = {}
         for label, ix in study_bed.groups(bed):
-            def pool(a, cols):
+            def pool(a, cols, ix=ix):
                 return float(np.sqrt(np.mean(a[..., ix, :][..., cols] ** 2)))
 
             row = {}

@@ -2718,6 +2718,61 @@ eigenvalue below :math:`10^{-12}` of the box's largest, after each feature is sc
 **Definition:** the weights in use; their omission of the cells' covariances, and the light they are evaluated at
 (:eq:`rf-box-cov`).
 
+**The weights the code uses, and their floor.** The code does not yet evaluate :math:`\matr{\Sigma}_{kk}` at the
+start's light. It uses the recorded values: :math:`\widetilde{\matr{V}}_k = \sum_p F_{(k,\cdot),p}F_{(k,\cdot),p}^T\,r_p`
+for raw counts :math:`r_p` (the plug-in Poisson covariance, unbiased for the diagonal-:math:`\matr{C}` form above
+because :math:`\operatorname{E}r_p = \operatorname{Var}r_p`). A window with few counts has a singular or zero
+:math:`\widetilde{\matr{V}}_k`, so the weights add a floor: one count at one window sd from the centre,
+
+.. math::
+    :label: rf-floor
+
+    \matr{W}_k = (\widetilde{\matr{V}}_k + \matr{F}_k)^+, \qquad
+    \matr{F}_k = c_0^2\operatorname{diag}(1,\ \tau_k^2,\ \tau_k^2,\ \tau_k^2,\ 4\tau_k^4), \qquad
+    \tau_k = \sigma_k/|\vec{c}_k|,
+
+with :math:`\sigma_k` the window's sd, :math:`c_0` the median over windows with counts of
+:math:`\widetilde{V}_{k,00}/T_k[1]` (the recorded value of one count; 1 if no window has counts), and the
+pseudoinverse taken after each feature is scaled by its own sd, at the rank cut above.
+
+**Definition:** the working weights. **Code:** :func:`anri.refine.solve.whiteners`.
+
+The floor is not noise, so :math:`\matr{H}^+` (:math:`\matr{H} = \matr{G}^T\matr{W}\matr{G}`) is not the estimate's
+covariance. Under the counting covariance :math:`\matr{\Sigma}` the estimate's covariance is the sandwich, and with
+:math:`\matr{W} = (\matr{\Sigma} + \matr{F})^{-1}`, :math:`\matr{F} \succeq 0`,
+
+.. math::
+    :label: rf-sandwich-floor
+
+    \matr{C} = \matr{H}^+\matr{G}^T\matr{W}\matr{\Sigma}\matr{W}\matr{G}\matr{H}^+, \qquad
+    \matr{H}^+ - \matr{C} = \matr{H}^+\matr{G}^T\matr{W}\matr{F}\matr{W}\matr{G}\matr{H}^+ \succeq 0, \qquad
+    \vec{v} = \matr{H}^+\matr{G}^T\matr{W}^{1/2}\matr{C}_W^{1/2}\vec{z} \Rightarrow \operatorname{E}\vec{v}\vec{v}^T = \matr{C},
+
+with :math:`\matr{C}_W = \matr{W}^{1/2}\matr{\Sigma}\matr{W}^{1/2}` (:eq:`rf-stop-col`) and :math:`\vec{z}` of
+independent unit-variance entries. The second holds because :math:`\matr{W}(\matr{\Sigma} + \matr{F})\matr{W} =
+\matr{W}`, so :math:`\matr{W} - \matr{W}\matr{\Sigma}\matr{W} = \matr{W}\matr{F}\matr{W}`, a congruence of
+:math:`\matr{F}`. So :math:`\matr{H}^+` errs large by the floor's share of the weights, never small, and the refiner
+reports :math:`\matr{C}` with :math:`\matr{\Sigma}` replaced by :math:`\widetilde{\matr{V}}`, from the same pass. The
+third gives :math:`\matr{C}`'s diagonal by sign probes (:eq:`rf-probe`): apply :math:`\matr{C}_W^{1/2}` to each probe
+before the whitened adjoint. Plug-in :math:`\widetilde{\matr{V}}` misses the variance of a window whose expected light
+is not zero but whose recording is: its error on :math:`\matr{C}` is of the order of one count per such window.
+
+**Proof:** ``tests/theory/test_refiner.py::test_sandwich_floor`` (the identity
+:math:`\matr{W} - \matr{W}\matr{\Sigma}\matr{W} - \matr{W}\matr{F}\matr{W} = 0` for symbolic 2 × 2 symmetric
+:math:`\matr{\Sigma}`, :math:`\matr{F}`; the difference as a congruence; the probe's expectation),
+``tests/theory/test_refiner.py::test_sandwich_floor_code``.
+
+**Code:** :func:`anri.refine.report.covariance` (its ``noise`` argument).
+
+On the 29-voxel bed (eight Poisson draws), :math:`\matr{H}^+` predicts 1.32 times the measured strain scatter and
+1.11 times the rotation scatter; :math:`\matr{C}` predicts 0.99 and 1.00 (0.93 to 1.14 by grain). On average 55 % of
+the working variance is floor. Weights from the expected light (:eq:`rf-box-cov`'s specification) would lower the
+strain sd by 18 % on that bed (2.5 times in its brightest, single-cell grain): the floor also costs efficiency.
+Dropping the floor from the plug-in weights does not work: windows of one or two counts get weights that follow
+their own noise, and the line search fails.
+
+**Measured:** ``tests/unit/refine/study_floor.py`` (``--bound`` for the expected-light weights).
+
 **A box's features.** For :math:`\vec{g} = \vec{c} + \vec{x}` the windows' third feature splits as :math:`(|\vec{g}|^2 -
 |\vec{c}|^2)/|\vec{c}|^2 = 2\hat{\vec{c}}\cdot\vec{x}/|\vec{c}| + |\vec{x}|^2/|\vec{c}|^2`. So the basis :math:`f \in
 \{1,\ \vec{x}/|\vec{c}|,\ |\vec{x}|^2/|\vec{c}|^2\}` (:math:`T_0`, :math:`\vec{T}_1`, :math:`Q`) spans the same
@@ -3507,8 +3562,7 @@ coordinates apply this scale divided by the current :math:`V^2` to
 on its intensive step. Include the same term when factoring the current PCG blocks.
 Its quadratic penalty has zero gradient at zero increment. Reduce it
 when the rendered decrease agrees with the predicted decrease and increase it after a poor
-prediction. Confirm convergence with an undamped proposal. The stopping test uses the full proposed
-noise-scaled step and the relative decrease in objective. A zero response contributes zero
+prediction. A zero response contributes zero
 Fisher information in its direction. Damping adds no information to the reported covariance.
 
 A trial in integrated coordinates can divide a mean increment computed at unit volume
@@ -3583,6 +3637,43 @@ covariance of two linear readings, and rotating the indexed reciprocal basis);
 
 **Code:** :func:`anri.refine.solve._rebuild_bases` (the two UBIs).
 The choice and stopping of a catalogue are an algorithm, checked on stage files.
+
+**When the outer iteration has converged.** At the current state let :math:`\matr{J}` be the rendered response,
+:math:`\matr{H} = \matr{J}^T\matr{W}\matr{J}`, :math:`\vec{b} = \matr{J}^T\matr{W}(\vec{T} - \vec{f})` and
+:math:`\vec{\delta} = \matr{H}^+\vec{b}` the undamped Gauss-Newton step. The linearised objective
+:math:`q(\vec{d}) = \chi^2 - 2\vec{b}^T\vec{d} + \vec{d}^T\matr{H}\vec{d}` then gives, as :eq:`rf-stop` does for the
+inner solve,
+
+.. math::
+    :label: rf-outer-stop
+
+    q(\vec{0}) - q(\vec{\delta}) = \vec{b}^T\vec{\delta} = \|\vec{\delta}\|_{\matr{H}}^2, \qquad
+    |\vec{c}^T\vec{\delta}| \le \|\vec{\delta}\|_{\matr{H}}\,\operatorname{sd}_W(\vec{c}^T\hat{\vec{Y}})
+    \quad (\vec{c} = \matr{H}\vec{w}),
+
+so the outer iteration stops when the undamped step's predicted gain, :math:`\|\vec{\delta}\|_{\matr{H}}^2` plus
+the inner solve's own estimate of its remaining :math:`\|\vec{e}\|_{\matr{H}}^2`, is at most :math:`\varepsilon^2`:
+every determined combination is then within :math:`\varepsilon` of its sd of the linearised optimum, in the units of
+the noise, whatever the size of the map. A test on each population's change in its own local sd (the diagonal block
+of :math:`\matr{H}^+` of that population alone, as the code used before) is the wrong measure both ways. Two
+populations of equal information with correlation :math:`\rho` in :math:`\matr{H}` have local sd 1 and marginal sd
+:math:`(1 - \rho^2)^{-1/2}`. A contrast step :math:`t(1, -1)` has :math:`\|\vec{\delta}\|_{\matr{H}}^2 = 2t^2(1 -
+\rho)`: the local test refuses it until :math:`t \le \varepsilon`, a factor :math:`(2(1 - \rho))^{-1/2}` stricter than
+needed, which is the slow tail of weak contrasts in a large grain. A coherent step :math:`t(1, \dots, 1)` on
+:math:`n` populations with common correlation :math:`\rho` has :math:`\|\vec{\delta}\|_{\matr{H}}^2 = n t^2(1 + (n -
+1)\rho)`: the local test accepts :math:`t = \varepsilon` with the grain mean still :math:`\varepsilon(n(1 + (n -
+1)\rho))^{1/2}` sds away. A relative test on :math:`\chi^2` has no fixed meaning in noise units: :math:`10^{-6}` of a
+:math:`\chi^2` of :math:`10^9` is a thousand. The rendered objective is not smooth below the size of one integration
+cell's light (:eq:`rf-response`'s patch), so the trial at a converged step may be rejected; a step whose undamped
+predicted gain passes the test is converged whether or not its trial lowers :math:`\chi^2`. A damped step whose own
+predicted gain passes it triggers the undamped confirmation. The inner solve runs to :math:`\varepsilon/2`
+(:eq:`rf-stop`), so its own remaining error costs at most a quarter of the test.
+
+**Proof:** ``tests/theory/test_refiner.py::test_outer_stop`` (the predicted gain at :math:`\vec{\delta}` and the
+Cauchy-Schwarz bound, symbolic; the two-population and :math:`n`-population cases, symbolic in :math:`\rho`, :math:`t`
+and :math:`n = 2, 3, 4`).
+
+**Code:** :func:`anri.refine.solve.refine_map` (its stopping test).
 
 The cost per iteration is set by :math:`F` and the reflections per voxel. Sub-populations per bin
 (:eq:`rf-bin-moments`) multiply :math:`F` by the bins each voxel lights. The iterations are set by the beam's

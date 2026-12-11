@@ -74,13 +74,16 @@ def _whitened_svd(operator: dict, anchor: jax.Array, nbr: np.ndarray, metric: np
     return singular, vt.T, tolerance
 
 
-def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike) -> dict:
-    """Return the dense coupled inverse normal, numerical rank and orthonormal null vectors (columns).
+def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike, noise: ArrayLike | None = None) -> dict:
+    """Return the dense coupled covariance, numerical rank and orthonormal null vectors (columns).
 
     ``system``, ``anchor`` and the per-window precision ``metric`` are the final frozen
     linearisation. Sum sources reaching the same window and population *before* taking
-    cross products. The result uses the fit's working noise model, including its count
-    floor and independent-window approximation. It excludes systematic errors.
+    cross products. Without ``noise``, ``matrix`` is the inverse normal under the fit's
+    working noise model, including its count floor. With the per-window ``noise`` = W V W
+    (V the counting covariance), ``matrix`` is the sandwich of :eq:`rf-sandwich-floor` and
+    ``weighted`` keeps the inverse normal. Both use the independent-window approximation
+    and exclude systematic errors.
 
     Rank is measured after diagonal equilibration, at dimension times machine epsilon
     times the largest scaled eigenvalue (``normal_rank``). When the Gram loses rank,
@@ -99,10 +102,16 @@ def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike) -> dict:
         n = len(anchor)
         if n == 0 or anchor.shape != (n, 15) or metric.shape != (len(nbr), 5, 5):
             raise ValueError("supply a nonempty population anchor and one precision per window")
+        if noise is not None and np.shape(noise) != metric.shape:
+            raise ValueError("supply one noise matrix per window")
         normal = sparse.csc_matrix((16 * n, 16 * n))
+        meat = None if noise is None else sparse.csc_matrix((16 * n, 16 * n))
         for lo, a in _responses(operator, anchor, nbr):
             weight = sparse.block_diag(metric[lo : lo + a.shape[0] // 5], format="csr")
             normal += (a.T @ (weight @ a)).tocsc()
+            if meat is not None:
+                inner = sparse.block_diag(np.asarray(noise, np.float64)[lo : lo + a.shape[0] // 5], format="csr")
+                meat += (a.T @ (inner @ a)).tocsc()
     gram = normal.toarray()
     del normal
     scale = np.sqrt(np.where(gram.diagonal() > 0, gram.diagonal(), 1))
@@ -125,8 +134,14 @@ def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike) -> dict:
     if null.shape[1]:
         null = linalg.qr(null, mode="economic")[0]
         factors -= null @ (null.T @ factors)
+    weighted = factors @ factors.T
+    result = {"matrix": weighted}
+    if meat is not None:
+        # rf-sandwich-floor: H^+ (A^T W V W A) H^+ with H^+ = F F^T.
+        middle = factors.T @ (meat @ factors)
+        result.update(matrix=factors @ ((middle + middle.T) * 0.5) @ factors.T, weighted=weighted)
     return {
-        "matrix": factors @ factors.T,
+        **result,
         "rank": int(keep.sum()),
         "null": null,
         "scaled_tolerance": tolerance,

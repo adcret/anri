@@ -34,7 +34,10 @@ def _normal(forward: Callable, wt: Callable, w: jax.Array, x: jax.Array) -> jax.
 
 
 def _operators(frozen: dict, chunk: int) -> tuple:
-    """Bind the final undamped normal, population preconditioner and whitened adjoint."""
+    """Bind the final undamped normal, population preconditioner and the adjoint that the probes use.
+
+    With a noise whitener in ``frozen`` the probes' adjoint applies it, so probe variances are the sandwich.
+    """
     bind = jax.tree_util.Partial
     w, inverse = frozen["whitener"], frozen["inverse"]
     n = len(inverse)
@@ -46,7 +49,10 @@ def _operators(frozen: dict, chunk: int) -> tuple:
         forward = bind(refmap._cached_forward, cache=frozen["cache"])
         transpose = bind(partial(_adjoint, n=n), forward)
     wt = bind(_weighted_transpose, transpose, w)
-    return bind(_normal, forward, wt, w), bind(_product, inverse), wt
+    # Probes for the sandwich covariance (rf-sandwich-floor) draw the counting noise, not the working weights.
+    noise = frozen.get("noise_whitener")
+    probe = wt if noise is None else bind(_weighted_transpose, transpose, noise)
+    return bind(_normal, forward, wt, w), bind(_product, inverse), probe
 
 
 def _grid(h: h5py.File, values: np.ndarray, fill: bool | float) -> np.ndarray:
@@ -106,7 +112,7 @@ def resolution_map(
         else:
             if not source.attrs["solves_passed"]:
                 raise ValueError("the matrix-free covariance failed its inverse-solve check")
-            frozen = {k: source[k][:] for k in ("whitener", "inverse")}
+            frozen = {k: source[k][:] for k in ("whitener", "inverse", "noise_whitener") if k in source}
             if "cache" in source:
                 frozen["cache"] = {k: arr[:] for k, arr in source["cache"].items()}
             else:

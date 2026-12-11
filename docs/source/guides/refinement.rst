@@ -154,7 +154,8 @@ device buffers, the sparse reader, per-window weights and grouped preconditioner
        Calibrate the multiplier on the histogram's squared structure factors for absolute volumes.
    * - ``--response rendered``, ``--epsilon 0.1``, ``--tolerance none``
      - The rendered tangent follows the forward response. ``unit`` selects the unit-slope comparison.
-       Epsilon controls the delayed inner energy estimate and the outer step in local SDs.
+       The fit stops when the undamped step's predicted gain in chi2 is below epsilon squared
+       (:eq:`rf-outer-stop`); the inner solve runs to epsilon/2. ``unit`` keeps the old test in local SDs.
        Tolerance adds an absolute cap on the change of a mean-deformation component.
        Inspect the objective, full-step changes and line-search history.
    * - ``--max-outer 50``, ``--delay 10``, ``--max-iter 2000``
@@ -205,8 +206,10 @@ passes. Inspect objectives within each ``history/passes`` group. The final estim
 uncertainty and window residuals belong to the last fitted measurement. Its
 ``windows/centre`` vectors are in inverse angstroms in the sample frame.
 
-The coupled noise calculation uses the accepted undamped linearisation and the fit's working
-independent-window covariance. Dense reports store the moment covariance, its rank and null
+The coupled noise calculation uses the accepted undamped linearisation. The reported SDs are the
+sandwich under the recorded counts' variance (:eq:`rf-sandwich-floor`), not the inverse normal of the
+working weights, whose one-count floor is not noise; ``uncertainty`` records which it used.
+Both use the independent-window approximation. Dense reports store the moment covariance, its rank and null
 directions. Matrix-free reports store the operator, whitener and preconditioner needed for subsequent
 contrasts. Their precision estimates are conditional on numerical invertibility. A failed
 inverse-solve check is recorded and yields infinite SDs. Shared photons across windows, calibration

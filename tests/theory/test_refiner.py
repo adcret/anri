@@ -4072,3 +4072,119 @@ def test_response_pair_code():
     fine, coarse = [(state(d)[0] - state(-d)[0]) / (2 * d) for d in (h, 2 * h)]
     bound = np.abs(fine - coarse) + 32 * np.finfo(float).eps * np.maximum(np.abs(value), np.linalg.norm(g)) / h
     np.testing.assert_array_less(np.abs(design - fine), bound)
+
+
+def test_sandwich_floor():
+    """rf-sandwich-floor: the weights' floor makes the inverse normal exceed the estimate's covariance."""
+    s11, s12, s22, f11, f12, f22 = sp.symbols("s11 s12 s22 f11 f12 f22", real=True)
+    sigma = sp.Matrix([[s11, s12], [s12, s22]])
+    floor = sp.Matrix([[f11, f12], [f12, f22]])
+    w = (sigma + floor).inv()
+    # W (Sigma + F) W = W, so W - W Sigma W = W F W: a congruence of F, positive semidefinite with F.
+    assert is_zero(w - w * sigma * w - w * floor * w)
+    # With a design G and H = G^T W G, H^+ - C = H^+ G^T W F W G H^+ (one unknown, symbolic).
+    g = sp.Matrix(sp.symbols("g1 g2", real=True))
+    h = (g.T * w * g)[0, 0]
+    c = (g.T * w * sigma * w * g)[0, 0] / h**2
+    assert is_zero(1 / h - c - (g.T * w * floor * w * g)[0, 0] / h**2)
+    # A factor with U^T U = W V W: U = (w V w^T)^(1/2) w for any W = w^T w (exact rationals).
+    wf = sp.Matrix([[2, 1], [0, 3]])
+    v = sp.Matrix([[5, 2], [2, 3]])
+    cw = wf * v * wf.T
+    root = sp.sqrt(cw.det())  # 2 x 2 square root: (C + sqrt(det C) I) / sqrt(tr C + 2 sqrt(det C))
+    r = (cw + root * sp.eye(2)) / sp.sqrt(cw.trace() + 2 * root)
+    assert is_zero(r * r - cw)
+    u = r * wf
+    assert is_zero(u.T * u - (wf.T * wf) * v * (wf.T * wf))
+    # Independent signs: E[z z^T] = I, so a probe G^T U^T z has covariance G^T W V W G.
+    patterns = [sp.Matrix(z) for z in itertools.product((-1, 1), repeat=2)]
+    assert is_zero(sum((z * z.T for z in patterns), sp.zeros(2)) / len(patterns) - sp.eye(2))
+
+
+def test_sandwich_floor_code():
+    """report.covariance's sandwich against H^+ (A^T N A) H^+ from an independently assembled dense design."""
+    import jax
+    from scipy import linalg
+
+    from anri.maths.utils import float64
+    from anri.refine import rays, report, solve
+
+    rng = np.random.default_rng(31)
+    g = np.repeat(rng.normal(size=(12, 3)), 2, axis=0)
+    ids = np.arange(len(g), dtype=np.int32)
+    system = {
+        "pop": ids % 2, "g0": g, "src": ids, "centre": g, "mean": g + 0.02 * rng.normal(size=g.shape),
+        "wcov": np.tile(np.eye(3), (len(g), 1, 1)), "cov": np.tile(0.1 * np.eye(3), (len(g), 1, 1)),
+        "mass": rng.uniform(0.5, 1.5, len(g)),
+        "nbr": np.column_stack((ids, np.where(ids % 3, -1, ids ^ 1))).astype(np.int32),
+    }
+    anchor = rng.normal(0, 0.05, (2, 15))
+    var = rng.normal(size=(len(g), 5, 5))
+    var = var.swapaxes(1, 2) @ var
+    floor = np.diag([1.0, 0.1, 0.1, 0.1, 0.01])
+    w = np.linalg.cholesky(np.linalg.inv(var + floor)).swapaxes(1, 2)
+    with float64():
+        u = np.asarray(solve._noise_whitener(w, var))
+        i, slot = np.nonzero(system["nbr"] >= 0)
+        j = system["nbr"][i, slot]
+        k = system["pop"][j]
+        args = (g[j], g[i], system["wcov"][i], system["mass"][j], system["mean"][j], system["cov"][j], anchor[k])
+        blocks = np.asarray(jax.jit(jax.vmap(rays.window_design))(*args))
+    a = np.zeros((len(g), 2, 5, 16))
+    np.add.at(a, (i, k), blocks)
+    a = a.transpose(0, 2, 1, 3).reshape(-1, 32)
+    metric = w.swapaxes(1, 2) @ w
+    noise = metric @ var @ metric  # W V W, directly
+    np.testing.assert_allclose(u.swapaxes(1, 2) @ u, noise, **tol(np.abs(noise).max() * np.linalg.cond(var + floor).max()))
+    hinv = np.linalg.inv(a.T @ linalg.block_diag(*metric) @ a)
+    expected = hinv @ (a.T @ linalg.block_diag(*noise) @ a) @ hinv
+    r = report.covariance(system, anchor, metric, u.swapaxes(1, 2) @ u)
+    assert r["rank"] == 32
+    cond = np.linalg.cond(hinv)
+    np.testing.assert_allclose(r["weighted"], hinv, rtol=0, atol=np.finfo(float).eps * len(g) * cond * np.abs(hinv).max())
+    np.testing.assert_allclose(r["matrix"], expected, rtol=0,
+                               atol=np.finfo(float).eps * len(g) * cond**2 * np.abs(expected).max())
+    # The floor's share is never negative: H^+ - C is positive semidefinite.
+    assert np.linalg.eigvalsh(r["weighted"] - r["matrix"]).min() > -np.finfo(float).eps * len(g) * cond * np.abs(hinv).max()
+
+
+def test_outer_stop():
+    """rf-outer-stop: the undamped step's predicted gain bounds every determined combination's remaining change."""
+    # Gain and bound for a symbolic 2 x 2 normal (positive definite: a, d > 0, ad > b^2).
+    a, b, d, r1, r2, w1, w2 = sp.symbols("a b d r1 r2 w1 w2", real=True)
+    h = sp.Matrix([[a, b], [b, d]])
+    rhs = sp.Matrix([r1, r2])
+    delta = h.inv() * rhs
+    chi = sp.Symbol("chi", real=True)
+
+    def q(v):
+        return chi - 2 * (rhs.T * v)[0] + (v.T * h * v)[0]
+
+    energy = (delta.T * h * delta)[0]
+    assert is_zero(q(sp.zeros(2, 1)) - q(delta) - (rhs.T * delta)[0])
+    assert is_zero((rhs.T * delta)[0] - energy)
+    # c = H w: c^T delta = w^T H delta; sd_W(c^T Y)^2 = w^T H w; Cauchy-Schwarz in H's inner product
+    # by Lagrange's identity on the Cholesky factor L (H = L L^T).
+    w = sp.Matrix([w1, w2])
+    lower = h.cholesky(hermitian=False)
+    x, y = lower.T * w, lower.T * delta
+    lagrange = (x.T * x)[0] * (y.T * y)[0] - (x.T * y)[0] ** 2 - (x[0] * y[1] - x[1] * y[0]) ** 2
+    assert is_zero(lagrange)
+    assert is_zero((x.T * y)[0] - (w.T * h * delta)[0])
+    # Two populations of unit information and correlation rho: local sd 1, marginal sd (1 - rho^2)^(-1/2).
+    rho, t, eps = sp.symbols("rho t epsilon", positive=True)
+    h2 = sp.Matrix([[1, rho], [rho, 1]])
+    assert is_zero(h2.inv()[0, 0] - 1 / (1 - rho**2))
+    contrast = t * sp.Matrix([1, -1])
+    assert is_zero((contrast.T * h2 * contrast)[0] - 2 * t**2 * (1 - rho))
+    # The energy test allows t up to eps / sqrt(2 (1 - rho)); the local test only up to eps.
+    assert is_zero((2 * (1 - rho) * (eps / sp.sqrt(2 * (1 - rho))) ** 2) - eps**2)
+    # n populations with common correlation rho: a coherent step t(1, ..., 1).
+    for n in (2, 3, 4):
+        hn = sp.Matrix(n, n, lambda i, j: 1 if i == j else rho)
+        ones = sp.ones(n, 1)
+        assert is_zero((ones.T * hn * ones)[0] - n * (1 + (n - 1) * rho))
+        # The mean's sd: w = ones / n gives c = H w; c^T delta / sd_W = t sqrt(n (1 + (n - 1) rho)) at delta = t ones.
+        mean_w = ones / n
+        ratio2 = ((mean_w.T * hn * (t * ones))[0]) ** 2 / (mean_w.T * hn * mean_w)[0]
+        assert is_zero(ratio2 - t**2 * n * (1 + (n - 1) * rho))

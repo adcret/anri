@@ -55,6 +55,14 @@ def whiteners(var: ArrayLike, stats: ArrayLike, centre: ArrayLike, wcov: ArrayLi
         return _whiten(*(jnp.asarray(a, jnp.float64) for a in (var, stats, centre, wcov)))[0]
 
 
+@jax.jit
+def _noise_whitener(w: jax.Array, var: jax.Array) -> jax.Array:
+    """Per-window U = (w V w^T)^(1/2) w, so that U^T U = W V W (:eq:`rf-sandwich-floor`)."""
+    c = w @ var @ w.swapaxes(1, 2)
+    lam, u = jnp.linalg.eigh((c + c.swapaxes(1, 2)) * 0.5)
+    return (u * jnp.sqrt(jnp.maximum(lam, 0))[:, None, :]) @ u.swapaxes(1, 2) @ w
+
+
 def pcg(
     apply_normal: Callable, rhs: ArrayLike, precondition: Callable, x0: ArrayLike, epsilon: float = 0.1,
     delay: int = 10, max_iter: int = 2000,
@@ -174,8 +182,7 @@ def _solve_frozen(
         return gram if damping is None else free * (gram + _damp(v, damping))
 
     dx, info = pcg(normal, free * rhs, lambda r: free * _mv(inverse, r), jnp.zeros_like(x), epsilon, delay, max_iter)
-    if damping is None:
-        return x + dx, info
+    # The undamped quadratic model's decrease at dx; for an undamped solve it is |dx|_H^2 (rf-outer-stop).
     predicted = refmap.forward(dx, anchor, system, chunk)
     return x + dx, {**info, "linear_gain": 2 * jnp.vdot(rhs, dx) - jnp.vdot(predicted, _mv(metric, predicted))}
 
@@ -378,12 +385,12 @@ def refine_map(
     volumes and UBIs predict the missing light, added to the readings before weighting. Optional
     min_value, max_frames, mask, transmission and monitor_scale follow recording.deficit_statistics.
 
-    Each change in a component of the mean reciprocal deformation must be within epsilon times its
-    local standard deviation under the weights, estimated from the current population's own normal block.
-    A supplied tolerance also caps its absolute change. The rendered response (:eq:`rf-response`)
-    additionally checks the full proposed volume change in local standard deviations. It
-    uses forward-mode derivatives at fixed integration origins, Levenberg damping and backtracking. The relative objective decrease
-    must also fall below 1e-6. With censored counts the direction conditions on the current deficit,
+    The default rendered response (:eq:`rf-response`) uses forward-mode derivatives at fixed integration
+    origins, Levenberg damping and backtracking. It stops when the undamped Gauss-Newton step's predicted
+    gain in chi2, plus the inner solve's estimate of its own remaining error, is at most epsilon squared
+    (:eq:`rf-outer-stop`). The unit response instead requires each change in a component of the mean
+    reciprocal deformation to be within epsilon times its local standard deviation under the weights.
+    A supplied tolerance also caps its absolute change. With censored counts the direction conditions on the current deficit,
     and trial objectives include the new deficit. Select response="unit" for the previous undamped
     unit-slope comparison. The physical readouts use the local
     block rank, which cannot diagnose dependencies between populations. The returned local_mean_sd
@@ -394,7 +401,8 @@ def refine_map(
     Cholesky factors. Index arrays, source projections and kernel workspace are additional.
     Zero selects the streaming operator with population-block preconditioning.
     With return_linearisation, the additional linearisation field holds the final operator,
-    anchor, undamped metric, whitener, population-block inverse and optional pair cache.
+    anchor, undamped metric, whitener, population-block inverse and optional pair cache, and
+    the noise whitener U with U^T U = W V W for the sandwich covariance (:eq:`rf-sandwich-floor`).
     With positive rebuild_after, pass a callable chunks() opening the original sparse cells.
     Check the catalogue after this many outer steps and at convergence. Re-read changed
     measurements, retaining integrated moments in the indexed reference. Max_outer covers
@@ -620,16 +628,19 @@ def _fit_catalogue(
                 mean_scale = jnp.maximum(mean_scale, v2 * jnp.diagonal(normal, axis1=1, axis2=2)[:, 1:10])
                 damping = (anchor[:, :9], jnp.where(v2 > 0, strength * mean_scale / jnp.where(v2 > 0, v2, 1), 0))
             pcg_inverse = _damped_inverse(normal, damping) if damping is not None and domains is None else inverse
+            # rf-outer-stop adds the inner solve's remaining error to the step's gain: solve to epsilon / 2,
+            # so that error costs at most a quarter of the outer test.
+            inner = epsilon / 2 if exact else epsilon
             if cache is None:
                 rhs = _rhs(operator, anchor, metric, corrected, x, chunk)
-                proposal, info = _solve_frozen(operator, anchor, metric, rhs, x, pcg_inverse, epsilon, chunk, delay,
+                proposal, info = _solve_frozen(operator, anchor, metric, rhs, x, pcg_inverse, inner, chunk, delay,
                                                max_iter, damping)
             else:
                 if (step == 1 or exact) and domains is not None:
                     ids, row, col = triangle
                     lower, scale = _domain_factor(cache, metric, members, slots, tiles, damping)
                     factors = (row, col, _inverse_blocks(lower, scale, ids))
-                proposal, info = _solve_cached(cache, metric, corrected, x, pcg_inverse, factors, epsilon, delay,
+                proposal, info = _solve_cached(cache, metric, corrected, x, pcg_inverse, factors, inner, delay,
                                                max_iter, damping)
             direction = proposal - x
             if exact:
@@ -652,7 +663,13 @@ def _fit_catalogue(
                 timings["outer"].append(perf_counter() - begin)
                 report(f"Outer {step} stopped at {status} after {info['iterations']} linear iterations")
                 break
-            small = change_sd <= epsilon and (tolerance is None or change <= tolerance) and (not exact or not invalid_trial)
+            if exact:
+                # rf-outer-stop: the undamped quadratic gain plus the inner solve's remaining error, in noise units.
+                gain = float(info["linear_gain"]) + float(info["estimate_squared"])
+                small = gain <= epsilon**2 and (tolerance is None or change <= tolerance) and not invalid_trial
+            else:
+                small = change_sd <= epsilon and (tolerance is None or change <= tolerance)
+            final = exact and small and strength == 0
             old = objective
             alpha = 1.0
             check_patch = exact and not censored and support_ubi is None
@@ -696,8 +713,9 @@ def _fit_catalogue(
                     support_ubi = ubi
                     report(f"Outer {step} rejected fraction {alpha:g}, chi2 {value:.9g}; retrying in the accepted patch")
                     continue
-                # The full proposed step, not an arbitrarily short line-search step, must pass.
-                if small and abs(value - old) <= 64 * np.finfo(float).eps * max(1, old):
+                # The full proposed step, not an arbitrarily short line-search step, must pass. An undamped step
+                # whose predicted gain passes is converged even if the patch's roughness rejects its trial.
+                if final or (small and abs(value - old) <= 64 * np.finfo(float).eps * max(1, old)):
                     break
                 if not exact or alpha <= np.sqrt(np.finfo(float).eps):
                     status = "line search failed" if exact else "invalid renderer"
@@ -708,12 +726,13 @@ def _fit_catalogue(
             elapsed = perf_counter() - begin
             timings["outer"].append(elapsed)
             report(f"Outer {step} {elapsed:.3f} s, chi2 {objective:.9g}, fraction {alpha:g}, "
-                   f"full change {change_sd:.4g} sd, PCG {info['iterations']}, damping {strength if exact else 0:.3g}")
+                   f"full change {change_sd:.4g} sd, predicted gain {float(info['linear_gain']):.4g}, "
+                   f"PCG {info['iterations']}, damping {strength if exact else 0:.3g}")
             if status in ("line search failed", "invalid renderer", "study time limit"):
                 break
             # The returned operator and covariance use the accepted physical coordinates.
             cache, normal, inverse, nulls, eigenvalues, weakest, mean_sd = linearise(operator, anchor)
-            if small and (not exact or old - objective <= 1e-6 * old):
+            if small:
                 if not exact or strength == 0:
                     status = "converged"
                     break
@@ -752,6 +771,7 @@ def _fit_catalogue(
         }
         if return_linearisation:
             fit["linearisation"] = {"operator": operator, "anchor": anchor, "metric": metric, "whitener": w,
+                                    "noise_whitener": _noise_whitener(w, jnp.asarray(var, jnp.float64)),
                                     "inverse": inverse, "cache": cache}
         return fit, (operator, anchor, metric)
 
@@ -904,7 +924,5 @@ def _solve_cached(
     dx, info = pcg(
         normal, free * rhs, precondition, jnp.zeros_like(x), epsilon, delay, max_iter
     )
-    if damping is None:
-        return x + dx, info
     predicted = forward(dx)
     return x + dx, {**info, "linear_gain": 2 * jnp.vdot(rhs, dx) - jnp.vdot(predicted, _mv(metric, predicted))}
