@@ -136,7 +136,7 @@ def index(work, rings=10):
 # equally for the two fits. Retain the independent PCG and outer stopping tests.
 OPTIONS: dict = {"rel_width": 0.015, "reach": 4.0, "etacut": 0.35, "merge": 1.0, "batch": 32, "min_mass": 1e-6}
 RENDER_WINDOW = (5, 9, 9)
-FINE_CASES = ("truth", "indexed", "true-spread", "double-spread", "cut")
+FINE_CASES = ("truth", "indexed", "true-spread", "double-spread", "cut", "main", "main-true-spread")
 
 
 def fine_scan(work):
@@ -180,6 +180,19 @@ def initial(work, label):
             start["sig_rot"] = np.full(len(start["ubi"]), spread[0])
     elif label == "double-spread":
         start["sig_rot"] *= 2
+    elif label in ("main", "main-true-spread"):
+        # Controls for the slow indexed start: the indexer's largest population per voxel only,
+        # optionally with the phantom's own spread at that voxel.
+        n = len(start["ubi"])
+        order = np.lexsort((-start["fraction"], start["voxel"]))
+        keep = np.sort(order[np.r_[True, np.diff(start["voxel"][order]) != 0]])
+        for key, value in list(start.items()):
+            if isinstance(value, np.ndarray) and value.shape[:1] == (n,):
+                start[key] = value[keep]
+        if label == "main-true-spread":
+            with np.load(work / "truth.npz") as t:
+                where = {tuple(p): s for p, s in zip(t["pos"], t["sig_rot"])}
+            start["sig_rot"] = np.asarray([where[tuple(p)] for p in start["pos"]])
     return start
 
 
