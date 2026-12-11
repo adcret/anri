@@ -3961,8 +3961,20 @@ So what does not converge is the test, not the estimate. The weak modes multiply
 voxels; each needs a move of tens of local sds for a tenth of its own, the model's remainder over such a move
 (:eq:`rf-outer-split`'s second and third terms, bounded per direction by :eq:`rf-outer-curvature`'s amplification)
 rejects the full step, the one step fraction and the one strength then shorten every other mode's step, and
-:eq:`rf-outer-stop` asks the summed gain of all modes, however many, to pass :math:`\varepsilon^2`. Not yet in the
-code: none of the terms of :eq:`rf-outer-split` is logged. Not decided here: whether a fit stops on each reported
+:eq:`rf-outer-stop` asks the summed gain of all modes, however many, to pass :math:`\varepsilon^2`. The terms of
+:eq:`rf-outer-split` are logged per trial by a study hook (``trace`` of the solver).
+
+With the current solver (damping on volume and metric, :eq:`rf-damping`; inner solve to :math:`\varepsilon/2`) on
+the same bed, one draw, 50 outer steps: the four terms equal the change in :math:`\chi^2` to :math:`4 \times
+10^{-9}` on all 75 trials; 21 of 52 full steps were rejected, and in 18 of the 19 with held patches (:math:`J = 0`)
+the largest term raising :math:`\chi^2` was :math:`-2\vec{q}^T(\vec{\rho} - \matr{G}\vec{d})` (medians: gain 1.86,
+that term 2.52, :math:`|\vec{q}|^2` 0.39). At the 50th step the undamped gain was still 1.59 and 23 modes, all with
+:math:`\lambda < 10^{-5}`, were more than 0.1 of their own sd from the linearised optimum (at most 0.57), so the
+statement above that no mode was further than 0.075 sd holds for the older run only. A stop on each readout's change
+against its own sd would have stopped at step 11 with a smaller error against the truth (139 against 231
+microstrain): the weak modes left near the start, an early stop and so a filter.
+
+**Measured:** ``tests/unit/refine/study_outer.py``. Not decided here: whether a fit stops on each reported
 number's change against its own error bar, whether the Hessian's blocks are added, and whether modes whose step
 leaves the linear range are reported as unresolved. The last two change what is reported and are the maintainer's
 to choose.
