@@ -23,38 +23,43 @@ from anri.simulate.stages import simulate_sparse
 from tests.gonio import nscope_pars
 
 
-def _map_inputs(seed, n, fluence, omega_range, ostep, *, rings=5, dty_step=1.0):
-    """Build the truth, the independently indexed start, and the inputs for simulate_sparse."""
-    step = 1.0  # micrometres
+def _map_inputs(seed, n, fluence, omega_range, ostep, *, rings=5, dty_step=1.0, step=1.0, material="Fe_fcc",
+                phantom_options=None, scan=None):
+    """Build the truth, the independently indexed start, and the inputs for simulate_sparse.
+
+    ``step`` is the voxel pitch in micrometres, ``material`` an fcc CIF in tests/data/cif, ``phantom_options``
+    overrides :func:`anri.phantom.polycrystal`'s options, and ``scan`` overrides the synthetic instrument with
+    ImageD11 parameters (``wavelength`` in angstrom, ``distance`` in micrometres, ``y_center``, ``z_center`` and tilts)
+    and a ``det_shape``.
+    """
     radius = (n - 1) * step / 2
-    ph = phantom.polycrystal(
-        n,
-        step,
-        radius,
-        n_grains=5,
-        cell_size=3 * step,
-        cell_spread_deg=0.03,
-        cell_walk_deg=0.02,
-        cell_sig_deg=0.02,
-        twin_grains=0,
-        strain_rms=3e-4,
-        seed=seed,
-    )
+    options = {
+        "n_grains": 5,
+        "cell_size": 3 * step,
+        "cell_spread_deg": 0.03,
+        "cell_walk_deg": 0.02,
+        "cell_sig_deg": 0.02,
+        "twin_grains": 0,
+        "strain_rms": 3e-4,
+        **(phantom_options or {}),
+    }
+    ph = phantom.polycrystal(n, step, radius, seed=seed, **options)
+    n_grains = options["n_grains"]
     inside = ph["inside"]
     pos, grain, cell = ph["pos"][inside.ravel()], ph["grain"][inside], ph["cell"][inside]
     orientations = ph["U"][inside]
-    crystal = Crystal(str(Path(__file__).resolve().parents[2] / "data/cif/Fe_fcc.cif"))
+    crystal = Crystal(str(Path(__file__).resolve().parents[2] / f"data/cif/{material}.cif"))
     lattice = structure.lattice_parameters(crystal)
     B = structure.B_matrix(lattice)
     # phantom.tensormap's sample-frame direct strain multiplies each unstrained UBI on the right.
     ubi = np.asarray(U_B_to_UBI(orientations, B)) @ (np.eye(3) + ph["strain"][grain])
-    means = jax.vmap(mean_rotation, in_axes=(None, 0))(orientations, np.arange(5)[:, None] == grain)
+    means = jax.vmap(mean_rotation, in_axes=(None, 0))(orientations, np.arange(n_grains)[:, None] == grain)
     reference = np.asarray(U_B_to_UBI(means, B))[grain]
     left, stretch, right_t = np.linalg.svd(np.linalg.solve(ubi, reference))
     rotation = left @ right_t
     strain = (right_t.swapaxes(1, 2) * (1 / stretch - 1)[:, None, :]) @ right_t
 
-    wl = HC / 54.0
+    wl = HC / 54.0 if scan is None else scan["wavelength"]
     if not isinstance(rings, (int, np.integer)) or not 1 <= rings <= 20:
         raise ValueError("supply 1 to 20 fcc rings")
     if not np.isfinite(dty_step) or dty_step <= 0:
@@ -87,6 +92,10 @@ def _map_inputs(seed, n, fluence, omega_range, ostep, *, rings=5, dty_step=1.0):
         "o22": -1.0,
         "wavelength": wl,
     }
+    det_shape = (size, size)
+    if scan is not None:
+        pars.update({k: v for k, v in scan.items() if k != "det_shape"})
+        det_shape = tuple(scan["det_shape"])
     # Synthetic Gaussian optics: 80 µrad convergence and a 0.6 pixel detector PSF.
     # A 5-pixel window then extends at least 2 pixels beyond even a half-pixel centre.
     geom = geom_from_pars(
@@ -102,7 +111,8 @@ def _map_inputs(seed, n, fluence, omega_range, ostep, *, rings=5, dty_step=1.0):
     )
     edge = (np.ceil(radius / step) + 2) * step
     omega, dty = motor_grid(omega_range, ostep, (-edge, edge), dty_step)
-    entries = {"pos": pos, "ubi": ubi, "density": np.ones(len(pos)), "sig_rot": ph["sig_rot"][inside]}
+    sig_rot = ph["sig_rot"][inside] if "sig_rot" in ph else np.zeros(len(pos))  # no intrinsic spread asked for
+    entries = {"pos": pos, "ubi": ubi, "density": np.ones(len(pos)), "sig_rot": sig_rot}
     return {
         "entries": entries,
         "pos": pos,
@@ -115,7 +125,7 @@ def _map_inputs(seed, n, fluence, omega_range, ostep, *, rings=5, dty_step=1.0):
         "geom": geom,
         "hkls": hkls,
         "f2": f2,
-        "det_shape": (size, size),
+        "det_shape": det_shape,
         "omega": omega,
         "dty": dty,
         "ybinedges": np.r_[dty[:, 0] - dty_step / 2, dty[-1, 0] + dty_step / 2],
@@ -204,6 +214,9 @@ def small_map(
     window=None,
     rings=5,
     dty_step=1.0,
+    max_frames=None,
+    min_capture=0.99,
+    **inputs,
 ):
     """Write one ImageD11 sparse count file and return its motor grids, geometry, truth and indexed start.
 
@@ -219,10 +232,13 @@ def small_map(
     The simulator draws and thresholds every count. ImageD11's group rule uses sparse pixels.
     ``rings`` selects the lowest fcc powder lines in d*. Extra rings enlarge the detector
     at the same distance and pixel pitch. ``dty_step`` is in µm and scales the per-row
-    exposure, keeping the fluence per unit translation distance fixed.
+    exposure, keeping the fluence per unit translation distance fixed. Further keyword ``inputs`` go to
+    ``_map_inputs`` (voxel step, material, phantom options, scan geometry). ``max_frames`` lets broad peaks take
+    larger windows (window classes of :func:`anri.fwd.render.render_row`); ``min_capture`` is the smallest peak
+    capture accepted.
     """
     with float64():
-        bed = _map_inputs(seed, n, fluence, omega_range, ostep, rings=rings, dty_step=dty_step)
+        bed = _map_inputs(seed, n, fluence, omega_range, ostep, rings=rings, dty_step=dty_step, **inputs)
         if window is None:
             window = _render_window(bed, ostep)
         omega, dty = bed["omega"], bed["dty"]
@@ -248,6 +264,7 @@ def small_map(
             seed=seed,
             window=window,
             batch=32,
+            max_frames=max_frames,
         )
     stats = {key: values.reshape(rows, parts).sum(1) for key, values in sweeps.items() if key != "captured_min"}
     stats["captured_min"] = sweeps["captured_min"].reshape(rows, parts).min(1)
@@ -258,6 +275,6 @@ def small_map(
             stats["n_pixels"][i] = pixels
             photons += count
     capture = np.min(stats["captured_min"])
-    if not capture > 0.99:
+    if not capture > min_capture:
         raise ValueError(f"Minimum in-scan peak capture {capture:.5f}. Widen the render window.")
     return {**bed, "path": str(path), "window": window, "stats": stats, "photons": photons}
