@@ -290,6 +290,39 @@ cells :func:`anri.io.imaged11.neighbourhoods` gathers.
 Exact for any :math:`m` once :math:`P_1 \dots P_{m-1}` are summed (:eq:`rec-animal`); :eq:`rec-p12` makes it closed
 for :math:`m \le 3`.
 
+**A subtracted background.** The segmentation of the 2026 ID11 scans (ImageD11's ``lima_segmenter`` with a
+background stack, as in the beamtime's ``SCRIPTS``) subtracts from each raw frame a per-frame background image
+:math:`\hat{b}` before the cut, keeps a pixel when :math:`(n_p - \hat{b}_p) > c` on unmasked pixels, records
+:math:`n_p - \hat{b}_p`, and applies the group rule to the kept pixels. The background image is a masked
+:math:`3 \times 3 \times 3` median (frame, slow, fast) of the raw counts of another scan at the same frame, one with
+almost no sample in the beam, stored as whole counts. The scatter it estimates is from plastic in the beam. The
+detector counts photons with no read noise, so a pixel's count is Poisson with mean :math:`\mu_p = \lambda_p +
+\beta_p`, :math:`\beta_p` the scatter's expected count; and :math:`\hat{b}_p`, from another scan, is independent of it.
+Given :math:`\hat{b}`, with :math:`m_p = \hat{b}_p + \lfloor c \rfloor + 1` the first count kept,
+
+.. math::
+    :label: rec-background
+
+    a_p = P(n_p \ge m_p), \qquad
+    e_p = \operatorname{E}[(n_p - \hat{b}_p)\,\mathbb{1}(n_p \ge m_p)] = \mu_p\,P(n_p \ge m_p - 1) - \hat{b}_p\,a_p,
+
+    \operatorname{E}[(n_p - \hat{b}_p)^2\,\mathbb{1}(n_p \ge m_p)] =
+    \mu_p^2\,P(n_p \ge m_p - 2) + (1 - 2\hat{b}_p)\,\mu_p\,P(n_p \ge m_p - 1) + \hat{b}_p^2\,a_p,
+
+and :eq:`rec-expected`, :eq:`rec-p12` and :eq:`rec-reach` hold as written with these :math:`a_p` and :math:`e_p`:
+the group rule sees only which pixels are kept. So the recording model needs, besides the light, each cell's
+:math:`\hat{b}_p` (for the cut and the offset) and :math:`\beta_p` (in the Poisson mean). A plug-in variance of a
+recorded value is :math:`n_p = r_p + \hat{b}_p`, not :math:`r_p`. Taking :math:`\beta = \hat{b}` assumes that the
+median of 27 neighbouring counts is the scatter's mean, and that the scatter with the sample in the beam is the
+scatter without it; neither is derived or measured here. With :math:`\hat{b} = \beta = 0` the equations are
+:eq:`rec-expected`'s.
+
+**Proof:** ``tests/theory/test_recording.py::test_background`` (the two truncated moments from the Poisson sums,
+symbolic in :math:`\mu` for :math:`\hat{b} = 0 \dots 4` and :math:`c = 0 \dots 4`; their reduction to
+:eq:`rec-expected` at :math:`\hat{b} = 0`).
+
+**Code:** not yet (:func:`anri.io.imaged11.recorded_moments` takes no background).
+
 **Compact spots.** A spot whose light is mostly in one or two pixels forms a group of fewer than :math:`m` pixels
 unless its neighbours are bright enough to be kept, so the group rule removes it however bright that pixel is. The
 expected share of a Gaussian spot's light recorded at :math:`c = 1`, without the group rule (:math:`m = 1`) and with

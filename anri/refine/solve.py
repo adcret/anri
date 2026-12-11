@@ -500,9 +500,14 @@ def _fit_catalogue(
     batch: int, chunk: int, block_size: int, delay: int, max_iter: int, max_outer: int,
     initial_mean: ArrayLike | None = None, cache_bytes: int = 256 << 20, response: str = "rendered",
     deadline: float | None = None, return_linearisation: bool = False, initial_x: ArrayLike | None = None,
-    initial_metric: ArrayLike | None = None, probes: int = 0,
+    initial_metric: ArrayLike | None = None, probes: int = 0, trace: Callable | None = None,
 ) -> tuple:  # fmt: skip
-    """Fit fixed windows. Also return the last linearisation for small-system uncertainty studies."""
+    """Fit fixed windows. Also return the last linearisation for small-system uncertainty studies.
+
+    ``trace``, for studies, is called once per evaluated trial with a dict of the terms of :eq:`rf-outer-split`
+    (each a float), the strength, the step fraction, whether the patches are held, and the raw and projected
+    steps' norms in whitened units. It costs one more render per trial whose patches moved.
+    """
     refs = entries["ubi"]
     n = len(refs)
     omega, dty = (np.asarray(scan[k], np.float64) for k in ("omega", "dty"))
@@ -591,13 +596,16 @@ def _fit_catalogue(
         chi2, trials, damping_history = [], [], []
         render_seconds = 0.0
 
-        def evaluate(z: jax.Array, mean_state: jax.Array, *, initial: bool = False, tangent: bool = True) -> tuple:
+        def evaluate(z: jax.Array, mean_state: jax.Array, *, initial: bool = False, tangent: bool = True,
+                     patch: jax.Array | None = None) -> tuple:
             nonlocal render_seconds
             render_start = perf_counter()
             u, a = block._nodes(mean_state, identity, refs, group, share, n)
             op = dict(operator)
             if exact or not initial or initial_mean is not None or initial_x is not None:
                 support = u if (exact or polish) and support_ubi is None else support_ubi
+                if patch is not None:
+                    support = patch
                 values = _render_lit(plan, sources, {**ent, "ubi": u}, h, f, geo, window, shape, support, exact and tangent)
                 op.update(zip(("mass", "mean", "cov"), values[:3]))
                 if exact and tangent:
@@ -666,7 +674,8 @@ def _fit_catalogue(
                                                max_iter, damping)
             # rf-local-null: a population's locally undetermined directions are undetermined for the whole map,
             # carry no gain, and are moved only by the preconditioner. Keep each step in its own block's range.
-            direction = _determined(proposal - x, inverse, normal, nulls)
+            raw_direction = proposal - x
+            direction = _determined(raw_direction, inverse, normal, nulls)
             proposal = x + direction
             if exact:
                 template_metric = operator["metric_offset"] + anchor[:, 9:]
@@ -719,6 +728,13 @@ def _fit_catalogue(
                     if exact and not tangent and candidate[-1] < old:
                         candidate = evaluate(trial, next_state)
                     value = candidate[-1]
+                    if trace is not None and np.isfinite(value):
+                        def linear(d: jax.Array, a: jax.Array = anchor, op: dict = operator, c: dict | None = cache) -> jax.Array:
+                            return _mv(w, refmap.forward(d, a, op, chunk) if c is None else refmap._cached_forward(d, c))
+
+                        trace(_split_terms(trial, trial - x, raw_direction, direction, candidate, residual, objective, ubi,
+                                           step, alpha, strength if exact else 0.0, support_ubi is not None, linear,
+                                           lambda z, m, patch: evaluate(z, m, tangent=False, patch=patch), next_state))
                 trials.append((step, alpha, value))
                 if np.isfinite(value) and (not exact or value < old):
                     x, state = trial, next_state
@@ -800,6 +816,27 @@ def _fit_catalogue(
                                     "noise_samples": samples,
                                     "inverse": inverse, "cache": cache}
         return fit, (operator, anchor, metric)
+
+
+def _split_terms(trial: jax.Array, d: jax.Array, raw: jax.Array, projected: jax.Array, candidate: tuple, residual: jax.Array,
+                 objective: float, patch: jax.Array, step: int, alpha: float, strength: float, held: bool,
+                 linear: Callable, render: Callable, mean_state: jax.Array) -> dict:
+    """Return the four terms of :eq:`rf-outer-split` for one trial, from whitened residual vectors (a study's trace)."""
+    rho = -residual  # W^(1/2) (T - f) at x on the linearisation's patches P
+    gd = linear(d)
+    bracket = float(2 * jnp.vdot(rho, gd) - jnp.vdot(gd, gd))
+    on_p = candidate if held else render(trial, mean_state, patch)  # the trial on P
+    rho_trial = -on_p[5]
+    q = (rho - rho_trial) - gd
+    remainder = float(-2 * jnp.vdot(q, rho - gd))
+    square = float(jnp.vdot(q, q))
+    jump = float(candidate[-1] - on_p[-1])
+    return {"step": step, "fraction": alpha, "strength": strength, "patches_held": held,
+            "change": float(candidate[-1] - objective), "linear_gain": bracket, "remainder": remainder,
+            "remainder_squared": square, "patch_jump": jump,
+            "identity_error": float(candidate[-1] - objective + bracket - remainder - square - jump),
+            "raw_step_G": float(jnp.linalg.norm(linear(raw))), "projected_step_G": float(jnp.linalg.norm(linear(projected))),
+            "tried_step_G": float(jnp.linalg.norm(gd)), "x": np.asarray(trial), "objective": float(candidate[-1])}
 
 
 def _domain_plan(system: dict, indices: tuple, n: int, cap: int, coefficients: int = 6) -> tuple | None:

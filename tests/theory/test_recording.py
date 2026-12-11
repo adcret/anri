@@ -429,3 +429,36 @@ def test_shared_pixel_cut():
     assert rounds_to(sp.Float(str(f2(x2)), 30), "2.156")
     for n in range(30):
         assert all(a <= b for a, b in zip(_halve(n), _halve(n + 1)))  # each output, not only their sum
+
+
+def test_background():
+    """rec-background: truncated moments of a Poisson count less a subtracted background, kept above b + c."""
+    import sympy as sp
+
+    mu = sp.Symbol("mu", positive=True)
+
+    def tail(j):  # P(n >= j)
+        if j <= 0:
+            return sp.Integer(1)
+        return 1 - sum(sp.exp(-mu) * mu**k / sp.factorial(k) for k in range(j))
+
+    def moment(power, b, m):  # E[(n - b)^power 1(n >= m)] = full moment minus the finite lower part
+        full = sp.summation((sp.Symbol("k") - b) ** power * sp.exp(-mu) * mu ** sp.Symbol("k")
+                            / sp.factorial(sp.Symbol("k")), (sp.Symbol("k"), 0, sp.oo))
+        lower = sum((k - b) ** power * sp.exp(-mu) * mu**k / sp.factorial(k) for k in range(m))
+        return sp.simplify(full) - lower
+
+    for b in range(5):
+        for c in range(5):
+            m = b + c + 1
+            a = tail(m)
+            e = mu * tail(m - 1) - b * a
+            second = mu**2 * tail(m - 2) + (1 - 2 * b) * mu * tail(m - 1) + b**2 * a
+            assert sp.simplify(moment(0, b, m) - a) == 0
+            assert sp.simplify(moment(1, b, m) - e) == 0
+            assert sp.simplify(moment(2, b, m) - second) == 0
+    # At b = 0 these are rec-expected's: a = P(n > c) and e = E[n 1(n > c)], summed directly.
+    for c in range(5):
+        direct_e = sp.simplify(moment(1, 0, c + 1))
+        assert sp.simplify(direct_e - mu * tail(c)) == 0
+        assert sp.simplify(tail(c + 1) - (1 - sum(sp.exp(-mu) * mu**k / sp.factorial(k) for k in range(c + 1)))) == 0
