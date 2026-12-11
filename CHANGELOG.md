@@ -46,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Map refinement's Levenberg strength follows Nielsen's update, and the censoring model renders each row in chunks of
+- Map refinement's censoring model renders each row in chunks of
   `frames_per_render` frames (default 240), which bounds host memory without changing any sum. A 1,259-population
   phantom (17 rings, 3,600 frames, cut 4) passed 24 GB rendering whole rows.
 

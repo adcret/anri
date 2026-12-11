@@ -633,7 +633,7 @@ def _fit_catalogue(
         chi2.append(objective)
         state_invalid = jnp.zeros(n, bool)
         cache, normal, inverse, nulls, eigenvalues, weakest, mean_sd = linearise(operator, anchor)
-        strength, growth = 0.01, 2.0
+        strength = 0.01
         mean_scale = jnp.zeros((n, 9), x.dtype)
         previous_strength = strength
         for step in range(1, max_outer + 1):
@@ -764,15 +764,11 @@ def _fit_catalogue(
                 previous_strength = strength
                 strength = 0
             elif exact:
-                # rf-damping: Nielsen's update. A full step lowers the strength smoothly with its gain ratio; a
-                # shortened or poor one raises it by a factor that doubles while failures continue.
                 ratio = (old - objective) / max(float(info["linear_gain"]), np.finfo(float).tiny)
-                if alpha == 1 and ratio > 0:
-                    strength *= max(1 / 3, 1 - (2 * ratio - 1) ** 3)
-                    growth = 2.0
-                else:
-                    strength = strength * growth if strength else previous_strength
-                    growth *= 2
+                if alpha < 1 or ratio < 0.25:
+                    strength = strength * 4 if strength else previous_strength
+                elif ratio > 0.75:
+                    strength *= 0.25
             if not censored and support_ubi is None and ((exact and change_sd <= 1) or (polish and change_sd <= epsilon)):
                 support_ubi = ubi
                 report("Fixing the accepted raw integration cells for the final iterations")
