@@ -35,15 +35,6 @@ def _chunks(length: int, chunk: int) -> jax.Array:
     return jnp.arange((length + chunk - 1) // chunk, dtype=jnp.int32)
 
 
-def _window_chunk(system: dict, batch: jax.Array, chunk: int) -> tuple:
-    """Pad the final chunk with absent neighbours and valid window geometry."""
-    length = system["nbr"].shape[0]
-    index = batch * chunk + jnp.arange(chunk, dtype=jnp.int32)
-    window = jnp.minimum(index, length - 1)
-    neighbours = jnp.where(index[:, None] < length, system["nbr"][window], -1)
-    return window, neighbours.T
-
-
 def _response_pair(g: jax.Array, c: jax.Array, window: jax.Array, mass: jax.Array, mean: jax.Array,
                    cov: jax.Array, anchor: jax.Array, offset: jax.Array, response: jax.Array,
                    boundary: jax.Array | bool = False) -> tuple:  # fmt: skip
@@ -103,7 +94,7 @@ def _pairs(system: dict, anchor: jax.Array, window: jax.Array, entries: jax.Arra
 def _stream(
     system: dict, anchor: jax.Array, chunk: int, *, x: jax.Array | None = None,
     r: jax.Array | None = None, metric: jax.Array | None = None, whitener: jax.Array | None = None,
-    n_populations: int | None = None,
+    n_populations: int | None = None, gram: bool = False,
 ) -> jax.Array:
     """Apply A, A.T, A.T M A, or accumulate the separate local blocks, in bounded pair tiles.
 
@@ -119,6 +110,8 @@ def _stream(
     blocks = x is None and r is None
     n = len(anchor) if n_populations is None else n_populations
     shape = (length, 5) if forward else (n, 16, 16) if blocks else (n, 16)
+    if gram:
+        shape = (16 * n, 16 * n)
     result = jnp.zeros(shape, anchor.dtype)
     if not length or not nbr.size:
         return result
@@ -153,6 +146,8 @@ def _stream(
             w = window[local]
             entries = jnp.where(pos < count, flat[jnp.minimum(start + pos, flat.size - 1)], -1)
             k, design = _pairs(system, anchor, w, entries)
+            if gram:
+                return acc, y.at[local, k].add(design)
             if x is not None:
                 values = (design @ x[k, :, None])[..., 0]
                 y = y.at[local].add(jnp.where(i < tiles, values, 0))
@@ -174,8 +169,14 @@ def _stream(
                 values = (jt @ r[w, :, None])[..., 0]
             return acc.at[k].add(values), y
 
+        shape = (chunk, n, 5, 16) if gram else (chunk, 5)
         total, y = jax.lax.fori_loop(jnp.zeros_like(tiles), 2 * tiles - 1 if normal else tiles, tile,
-                                     (total, jnp.zeros((chunk, 5), anchor.dtype)))
+                                     (total, jnp.zeros(shape, anchor.dtype)))
+        if gram:
+            assert metric is not None
+            a = y.transpose(0, 2, 1, 3).reshape(chunk, 5, n * 16)
+            flat = a.reshape(-1, n * 16)
+            total = total + flat.T @ (metric[window] @ a).reshape(flat.shape)
         if forward:
             total = total.at[rows].set(y, mode="drop")
         return total, None
@@ -249,35 +250,33 @@ def normal_blocks(
         return _accumulate(None, jnp.asarray(anchor, jnp.float64), _arrays(system), n_populations, m, chunk)
 
 
-def _pair_indices(nbr: np.ndarray, cache_bytes: int, chunk: int, coefficients: int = 6) -> tuple | None:
+def _pair_indices(nbr: np.ndarray, cache_bytes: int, chunk: int, coefficients: int = 6,
+                  ptr: np.ndarray | None = None) -> tuple | None:
     """Budget pair coefficients and two inverse-length powers per window."""
-    left = cache_bytes - 16 * len(nbr)
+    n = len(nbr) if ptr is None else len(ptr) - 1
+    left = cache_bytes - 16 * n
     if left <= 0 or not nbr.size:
         return None
-    # Count before allocating the indices. Bound the scratch mask even on the streaming path.
-    stride = max(1, 2**18 // nbr.shape[1])
-    counts = []
-    for lo in range(0, len(nbr), stride):
-        counts.append(np.count_nonzero(nbr[lo : lo + stride] >= 0, axis=1))
-        left -= 8 * coefficients * int(counts[-1].sum())
-        if left < 0:
+    if ptr is None:
+        stride = max(1, 2**18 // nbr.shape[1])
+        counts = np.concatenate([np.count_nonzero(nbr[lo : lo + stride] >= 0, axis=1)
+                                 for lo in range(0, n, stride)])
+        live = int(counts.sum())
+    else:
+        live = nbr.size
+        if live * 8 * coefficients > left:
             return None
-    counts = np.concatenate(counts)
-    live = int(counts.sum())
+        counts = np.diff(ptr)
+    left -= 8 * coefficients * live
     if not live:
         return None
     batch = min(chunk, live)
     pad = -live % batch
     if 8 * coefficients * pad > left or live + pad > np.iinfo(np.int32).max:
         return None
-    windows = np.pad(np.repeat(np.arange(len(nbr), dtype=np.int32), counts), (0, pad))
+    windows = np.pad(np.repeat(np.arange(n, dtype=np.int32), counts), (0, pad))
     entries = np.full(live + pad, -1, np.int32)
-    offset = 0
-    for lo in range(0, len(nbr), stride):
-        rows = nbr[lo : lo + stride]
-        active = rows[rows >= 0]
-        entries[offset : offset + len(active)] = active
-        offset += len(active)
+    entries[:live] = nbr[nbr >= 0] if ptr is None else nbr
     return windows.reshape(-1, batch), entries.reshape(-1, batch)
 
 

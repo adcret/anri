@@ -67,23 +67,29 @@ def _scan():
 def scan():
     with float64():
         options = _scan()
-        spy = patch.object(catalogue, "_render_read", wraps=catalogue._render_read)
+        spy = patch.object(catalogue, "_render_batches", wraps=catalogue._render_batches)
         with TestCase().assertLogs("jax", level="WARNING") as logs, jax.log_compiles(), spy as render:
             system = catalogue.assemble(**options)
-        compiled = sum("Compiling" in msg and "_render_read" in msg for msg in logs.output)
+        compiled = sum("Compiling" in msg and "_render_batches" in msg for msg in logs.output)
     return options, system, compiled, render.call_args_list
 
 
-def test_fixed_render_shape(scan):
+def test_fixed_render_shape(scan, record_property):
     args, system, compiled, calls = scan
     assert compiled == 1
     assert np.unique(system["row"]).size == 3
-    assert len({call.args[7]["dty_mid"] for call in calls}) == 3
-    assert {call.args[0].shape for call in calls} == {(args["batch"],)}
-    assert any(len(np.unique(np.stack(call.args[:3]), axis=1).T) < args["batch"] for call in calls)
+    rows = np.concatenate([call.args[0] for call in calls])
+    ids = np.concatenate([call.args[1] for call in calls])
+    assert len(np.unique(rows)) == 3
+    assert ids.shape[1] == args["batch"]
+    assert np.any(np.diff(ids, axis=1) == 0)  # repeated end padding
     # A distant fourth row and out-of-acceptance reflections never enter the expensive renderer.
-    assert len(calls) * args["batch"] < len(args["omega"]) * len(system["pop"])
-    assert set(np.concatenate([call.args[1] for call in calls])) == {0, 1}
+    assert ids.size < len(args["omega"]) * len(system["pop"])
+    assert set(system["refl"][ids].ravel()) == {0, 1}
+    with float64():
+        hlo = catalogue._render_batches.lower(*calls[0].args).compile().as_text()
+    record_property("catalogue_hlo_bytes", len(hlo))
+    assert len(hlo) < 6_000_000
 
 
 @pytest.fixture(scope="module")

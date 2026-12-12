@@ -14,7 +14,7 @@ from jax.scipy.linalg import polar
 from jax.typing import ArrayLike
 from scipy import sparse
 
-from anri.fwd.render import _phase_jax, make_row, window_origins
+from anri.fwd.render import _phase_jax, _row_arrays, window_origins
 from anri.maths.utils import float64
 from anri.refine import block, catalogue, rays, reading, recording
 from anri.refine import map as refmap
@@ -144,23 +144,7 @@ def _preconditioner(normal: jax.Array, x: jax.Array | None = None) -> tuple:
 @partial(jax.jit, static_argnames="chunk")
 def _small_gram(system: dict, anchor: jax.Array, metric: jax.Array, chunk: int) -> jax.Array:
     """Accumulate the exact small normal matrix, keeping just one chunk of window responses."""
-    n = len(anchor)
-    batches = refmap._chunks(len(metric), chunk)
-    index = jnp.arange(chunk)
-
-    def accumulate(gram: jax.Array, batch: jax.Array) -> tuple:
-        window, neighbours = refmap._window_chunk(system, batch, chunk)
-
-        def add(response: jax.Array, entries: jax.Array) -> tuple:
-            k, pair = refmap._pairs(system, anchor, window, entries)
-            return response.at[index, k].add(pair), None
-
-        response = jax.lax.scan(add, jnp.zeros((chunk, n, 5, 16), anchor.dtype), neighbours)[0]
-        a = response.transpose(0, 2, 1, 3).reshape(chunk, 5, n * 16)
-        flat = a.reshape(-1, n * 16)
-        return gram + flat.T @ (metric[window] @ a).reshape(flat.shape), None
-
-    return jax.lax.scan(accumulate, jnp.zeros((n * 16, n * 16), anchor.dtype), batches)[0]
+    return refmap._stream(system, anchor, chunk, metric=metric, gram=True)
 
 
 @partial(jax.jit, static_argnames=("chunk", "delay", "max_iter"))
@@ -222,16 +206,10 @@ def _rhs(system: dict, anchor: jax.Array, metric: jax.Array, stats: jax.Array,
 
 def _render_plan(system: dict, omega: np.ndarray, dty: np.ndarray, batch: int) -> tuple:
     """Partition sorted lit entries into single-row batches; remember how to undo final-batch padding."""
-    rows = [make_row(o, y) for o, y in zip(omega, dty)]
-    motors = jax.tree_util.tree_map(lambda *v: np.stack(v), *rows)
-    bounds = np.searchsorted(system["row"], np.arange(len(rows) + 1))
-    row_ids, sources, take = [], [], []
-    for row, (lo, hi) in enumerate(zip(bounds[:-1], bounds[1:])):
-        for live, padded in catalogue._batches(system["src"][lo:hi], batch):
-            take.append(len(sources) * batch + np.arange(len(live), dtype=np.int32))
-            sources.append(padded)
-            row_ids.append(row)
-    return jax.device_put((motors, omega, np.asarray(row_ids, np.int32), np.stack(sources), np.concatenate(take)))
+    motors = _row_arrays(omega, dty)
+    row = np.asarray(system["row"], np.int32)
+    row_ids, sources, take = catalogue._pack_rows(row, system["src"], batch)
+    return jax.device_put((motors, omega, row_ids, sources, take))
 
 
 @partial(jax.jit, static_argnames=("window", "det_shape", "derivative"))
@@ -270,8 +248,18 @@ def _render_lit(plan: tuple, source: dict, entries: dict, hkls: jax.Array, f2: j
             return *values, tangent
         return catalogue._render_read(*ids, entries, *args, omega[r], source["g0"][s], origins)
 
-    outputs = jax.lax.map(render, (row_ids, ids))
-    return tuple(a.reshape((-1,) + a.shape[2:])[take] for a in outputs)
+    # Scatter directly into the final arrays. Mapping then gathering can
+    # briefly require two copies of all 30 derivatives per lit entry.
+    shapes = ((), (3,), (3, 3)) + (((10, 3),) if derivative else ())
+    empty = tuple(jnp.zeros((len(take), *shape), hkls.dtype) for shape in shapes)
+    dest = jnp.full(ids.size, len(take), jnp.int32).at[take].set(jnp.arange(len(take), dtype=jnp.int32))
+
+    def store(out: tuple, args: tuple) -> tuple:
+        r, s, index = args
+        values = render((r, s))
+        return tuple(a.at[index].set(v, mode="drop") for a, v in zip(out, values)), None
+
+    return jax.lax.scan(store, empty, (row_ids, ids, dest.reshape(ids.shape)))[0]
 
 
 @partial(jax.jit, static_argnames=("chunk", "delay", "max_iter"))
@@ -354,7 +342,7 @@ def _same_measurement(old: dict, new: dict, epsilon: float) -> bool:
     for key in ("row", "src"):
         if not np.array_equal(old[key], new[key]):
             return False
-    if old["nbr"].shape != new["nbr"].shape:
+    if len(old["centre"]) != len(new["centre"]):
         return False
     _, first = np.unique(old["win"], return_index=True)
     order = new["win"][first]
@@ -363,7 +351,8 @@ def _same_measurement(old: dict, new: dict, epsilon: float) -> bool:
     # catalogue.windows uses isotropic SD proportional to the centre length.
     for lo in range(0, len(order), 4096):
         sl = slice(lo, lo + 4096)
-        if not np.array_equal(old["nbr"][sl], new["nbr"][order[sl]]):
+        idx = np.arange(lo, min(lo + 4096, len(order)))
+        if not np.array_equal(catalogue._dense_rows(old, idx), catalogue._dense_rows(new, order[sl])):
             return False
         distance = np.linalg.norm(old["centre"][sl] - new["centre"][order[sl]], axis=1)
         if np.any(distance > epsilon * np.sqrt(old["wcov"][sl, 0, 0])):
@@ -521,8 +510,9 @@ def _fit_catalogue(
         ent, h, f = _phase_jax(entries, scan["hkls"], scan["f2"])
         geo = catalogue._geometry(geom)
         timings["catalogue"] = perf_counter() - begin
+        slots = catalogue._width(system)
         report(f"Catalogue {timings['catalogue']:.3f} s, {len(system['src'])} lit entries, {length} windows, "
-               f"{system['nbr'].shape[1]} neighbour slots")
+               f"{slots} neighbour slots")
 
         begin = perf_counter()
         samples = None
@@ -562,7 +552,7 @@ def _fit_catalogue(
         status = "outer iteration limit"
         first_step = perf_counter()
         coefficients = 21 if exact else 6
-        indices = refmap._pair_indices(system["nbr"], cache_bytes, chunk, coefficients)
+        indices = refmap._pair_indices(system["nbr"], cache_bytes, chunk, coefficients, system.get("ptr"))
         domains = None if indices is None else _domain_plan(system, indices, n, cache_bytes, coefficients)
         if domains is not None:
             members, triangle, slots, tiles = domains
@@ -855,7 +845,7 @@ def _domain_plan(system: dict, indices: tuple, n: int, cap: int, coefficients: i
     graph = sparse.csr_matrix((np.ones(len(win), bool), (pop, rep[win])), shape=(n, n))
     _, labels = sparse.csgraph.connected_components(graph, directed=False)
     sizes = np.bincount(labels)
-    width = min(128, int(sizes.max()))
+    width = min(128, int(np.max(sizes)))
     while width > 1 and np.sum((sizes + width - 1) // width) * (16 * width) * (16 * width + 1) * 8 > cap:
         width //= 2
     if width <= 1:
@@ -878,7 +868,7 @@ def _domain_plan(system: dict, indices: tuple, n: int, cap: int, coefficients: i
     unique, offsets, counts = np.unique(key[perm], return_index=True, return_counts=True)
     domain, row = np.divmod(unique, len(rep))
     # Tile the occupied (domain, window) rows. Each row points into the same flat permutation.
-    slots = int(counts.max())
+    slots = int(np.max(counts))
     # Bound a tile of expanded 5 x 16 pair responses, including an unusually crowded window.
     if slots * 5 * 16 * 8 > cap:
         return None

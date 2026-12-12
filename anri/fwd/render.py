@@ -916,34 +916,43 @@ def make_row(omega: np.ndarray, dty: np.ndarray, transmission: np.ndarray | None
         intensity: int-dty-rate): each reading is taken as the frame's centre, dty and omega moving uniformly in time;
         0 where dty is constant over the row
     """
+    arrays = _row_arrays(omega, dty, transmission)
+    return {k: jnp.asarray(v) if np.ndim(v) else float(v) for k, v in arrays.items()}
+
+
+def _row_arrays(omega: np.ndarray, dty: np.ndarray, transmission: np.ndarray | None = None) -> dict:
+    """Host motor tables for one or many equal-length scans, with frames on the last axis."""
     omega = np.asarray(omega, dtype=float)
     dty = np.asarray(dty, dtype=float)
     if transmission is None:
         transmission = np.ones_like(omega)
     order = np.argsort(omega, kind="stable")
-    om = omega[order]
-    mids = 0.5 * (om[1:] + om[:-1])
-    edges = np.concatenate([[om[0] - (mids[0] - om[0])], mids, [om[-1] + (om[-1] - mids[-1])]])
-    rate = np.zeros_like(om)
+    om = np.take_along_axis(omega, order, axis=-1)
+    y = np.take_along_axis(dty, order, axis=-1)
+    mids = 0.5 * (om[..., 1:] + om[..., :-1])
+    edges = np.concatenate((om[..., :1] - (mids[..., :1] - om[..., :1]), mids,
+                            om[..., -1:] + (om[..., -1:] - mids[..., -1:])), axis=-1)
     h = np.diff(om)
-    if om.size > 1 and np.all(h > 0):  # central differences of the readings (theory page: int-dty-rate)
-        dy = np.diff(dty[order])
-        rate[[0, -1]] = dy[[0, -1]] / h[[0, -1]]
-        hm, hp = h[:-1], h[1:]
-        rate[1:-1] = (hm**2 * dy[1:] + hp**2 * dy[:-1]) / (hp * hm * (hp + hm))
+    valid = np.all(h > 0, axis=-1, keepdims=True)
+    h = np.where(valid, h, 1)
+    dy = np.diff(y)
+    hm, hp = h[..., :-1], h[..., 1:]
+    middle = (hm**2 * dy[..., 1:] + hp**2 * dy[..., :-1]) / (hp * hm * (hp + hm))
+    rate = np.concatenate((dy[..., :1] / h[..., :1], middle, dy[..., -1:] / h[..., -1:]), axis=-1)
+    lo, hi = dty.min(axis=-1), dty.max(axis=-1)
     return {
-        "omega_sorted": jnp.asarray(om),
-        "omega_edges": jnp.asarray(edges),
-        "dty_sorted": jnp.asarray(dty[order]),
-        "dty_rate_sorted": jnp.asarray(rate),
-        "transmission_sorted": jnp.asarray(np.asarray(transmission, dtype=float)[order]),
-        "order": jnp.asarray(order.astype(np.int32)),
-        "omega_min": float(edges[0]),
-        "omega_max": float(edges[-1]),
-        "omega_mid": float(0.5 * (edges[0] + edges[-1])),
-        "dty_min": float(dty.min()),
-        "dty_max": float(dty.max()),
-        "dty_mid": float(0.5 * (dty.min() + dty.max())),
+        "omega_sorted": om,
+        "omega_edges": edges,
+        "dty_sorted": y,
+        "dty_rate_sorted": np.where(valid, rate, 0.0),
+        "transmission_sorted": np.take_along_axis(np.asarray(transmission, dtype=float), order, axis=-1),
+        "order": order.astype(np.int32),
+        "omega_min": edges[..., 0],
+        "omega_max": edges[..., -1],
+        "omega_mid": 0.5 * (edges[..., 0] + edges[..., -1]),
+        "dty_min": lo,
+        "dty_max": hi,
+        "dty_mid": 0.5 * (lo + hi),
     }
 
 
@@ -1321,15 +1330,31 @@ def _select_margin(window: tuple[int, int, int], row: dict, geom: dict, dtype: j
     How far outside the row a centroid may be and still contribute, (slow, fast, omega) in pixels and degrees, and
     how far a voxel's centre may be from the beam's centre line, across it horizontally and vertically.
     """
+    return jnp.asarray(_margins(window, row, geom), dtype=dtype)
+
+
+def _psf_components(geom: dict) -> list | None:
+    """Check mixture weights once before rendering any batches."""
+    psf_mix = geom.get("psf_mix")
+    if psf_mix is not None:
+        psf_mix = [(float(f), float(sd)) for f, sd in psf_mix]
+        if abs(sum(f for f, _ in psf_mix) - 1.0) > len(psf_mix) * np.finfo(float).eps:  # 1, to the sum's rounding
+            msg = f'geom "psf_mix" fractions must sum to 1, not {sum(f for f, _ in psf_mix)}'
+            raise ValueError(msg)
+    return psf_mix
+
+
+def _margins(window: tuple, row: dict, geom: dict) -> np.ndarray:
+    """Return selection margins on the last axis for one or more motor tables."""
     wo, ws, wf = window
-    ostep = float(np.max(np.diff(np.asarray(row["omega_edges"]))))
-    cos_alpha = float(beam_offsets(jnp.zeros(3), jnp.asarray(geom["k_in_lab"]))[3])  # the beam's tilt
+    ostep = np.max(np.diff(np.asarray(row["omega_edges"])), axis=-1)
+    cos_alpha = float(beam_offsets(jnp.zeros(3), jnp.asarray(geom["k_in_lab"]))[3])
     size = float(geom["voxel_size"])
-    dty_range = float(row["dty_max"]) - float(row["dty_min"])  # frames of a row may have different dty
-    dty_range += float(np.max(np.abs(np.asarray(row["dty_rate_sorted"])))) * ostep  # and it moves within a frame
+    dty_range = np.asarray(row["dty_max"]) - np.asarray(row["dty_min"])
+    dty_range += np.max(np.abs(np.asarray(row["dty_rate_sorted"])), axis=-1) * ostep
     across = float(geom["width_beam"]) / 2 + 4 * float(geom["sig_beam"]) + size + dty_range
     vertical = (float(geom["width_beam_v"]) / 2 + 4 * float(geom["sig_beam_v"])) / cos_alpha + size
-    return jnp.array([ws // 2 + 1, wf // 2 + 1, (wo // 2 + 1) * ostep, across, vertical], dtype=dtype)
+    return np.stack(np.broadcast_arrays(ws // 2 + 1, wf // 2 + 1, (wo // 2 + 1) * ostep, across, vertical), axis=-1)
 
 
 def _entry_ubi(entries: dict, e: ArrayLike) -> jax.Array:
@@ -2086,12 +2111,8 @@ def render_row(
         both are each spot's kernel's
     """
     mesh = anri.utils.mesh() if mesh is None else mesh
-    psf_mix = geom.get("psf_mix")
+    psf_mix = _psf_components(geom)
     if psf_mix is not None:
-        psf_mix = [(float(f), float(sd)) for f, sd in psf_mix]
-        if abs(sum(f for f, _ in psf_mix) - 1.0) > len(psf_mix) * np.finfo(float).eps:  # 1, to the sum's rounding
-            msg = f'geom "psf_mix" fractions must sum to 1, not {sum(f for f, _ in psf_mix)}'
-            raise ValueError(msg)
         geom = {k: v for k, v in geom.items() if k != "psf_mix"}
     entries, hkls_j, F2_j, geom, row_j = _as_jax(entries, hkls, F2, geom, row)
     dtype = entries["pos"].dtype

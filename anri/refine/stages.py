@@ -23,10 +23,12 @@ _PACK = ((0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1))
 
 def _sizes(system: dict, n: int, window: tuple, batch: int, chunk: int, response: str) -> dict:
     nbr = system["nbr"]
-    rows, slots = nbr.shape
+    rows, slots = len(system["centre"]), catalogue._width(system)
     live = 0
     stride = max(1, 2**18 // max(1, slots))
-    if isinstance(nbr, jax.Array):
+    if "ptr" in system:
+        live = nbr.size
+    elif isinstance(nbr, jax.Array):
         with float64():
             live = int(jnp.sum(nbr >= 0, dtype=jnp.int64))
     else:

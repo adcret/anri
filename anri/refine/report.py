@@ -24,8 +24,12 @@ _PACK = ((0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1))
 
 def _responses(operator: dict, anchor: jax.Array, nbr: np.ndarray) -> Iterator[tuple]:
     n = len(anchor)
-    for lo in range(0, len(nbr), 128):
-        rows = nbr[lo : lo + 128]
+    length = len(operator["centre"])
+    table = {"nbr": nbr}
+    if "ptr" in operator:
+        table["ptr"] = np.asarray(operator["ptr"])
+    for lo in range(0, length, 128):
+        rows = catalogue._dense_rows(table, np.arange(lo, min(lo + 128, length)))
         local, slot = np.nonzero(rows >= 0)
         if not len(slot):
             continue
@@ -70,7 +74,7 @@ def _whitened_svd(operator: dict, anchor: jax.Array, nbr: np.ndarray, metric: np
     r = linalg.qr(a[: max(dim, used)], mode="raw", check_finite=False)[1]
     del a
     _, singular, vt = linalg.svd(r, full_matrices=False, overwrite_a=True, check_finite=False)
-    tolerance = max(5 * len(nbr), dim) * np.finfo(float).eps * singular[0]
+    tolerance = max(5 * len(operator["centre"]), dim) * np.finfo(float).eps * singular[0]
     return singular, vt.T, tolerance
 
 
@@ -102,7 +106,7 @@ def covariance(system: dict, anchor: ArrayLike, metric: ArrayLike, noise: ArrayL
         metric = np.asarray(metric, np.float64)
         nbr = np.asarray(system["nbr"])
         n = len(anchor)
-        if n == 0 or anchor.shape != (n, 15) or metric.shape != (len(nbr), 5, 5):
+        if n == 0 or anchor.shape != (n, 15) or metric.shape != (len(system["centre"]), 5, 5):
             raise ValueError("supply a nonempty population anchor and one precision per window")
         if noise is not None and np.shape(noise) != metric.shape:
             raise ValueError("supply one noise matrix per window")
