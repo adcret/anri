@@ -2585,6 +2585,27 @@ def test_block_precond():
     assert all(abs(sp.im(v)) < sp.Float("1e-25") for v in lam)
 
 
+def test_uncertainty_columns():
+    """From two overlapping window designs, expand a stacked product and one independent PCG step."""
+    first, second, w, u, m = (sp.Matrix(2, 2, sp.symbols(f"{key}0:4")) for key in "gfuwm")
+    p, x, r = (sp.Matrix(2, 2, sp.symbols(f"{key}0:4")) for key in ("p", "x", "r"))
+    design = (w * first).col_join(u * second)
+    # Derive each normal action by differentiating the squared whitened readings.
+    d = sp.Matrix(sp.symbols("d0:2"))
+    y = design * d
+    gradient = sp.Matrix([sp.diff(y.dot(y) / 2, v) for v in d])
+    ap = first.T * (w.T * (w * (first * p))) + second.T * (u.T * (u * (second * p)))
+    alpha, beta = sp.diag(*sp.symbols("a0:2")), sp.diag(*sp.symbols("b0:2"))
+    new_r = r - ap * alpha
+    for q in range(2):
+        column = gradient.subs(dict(zip(d, p[:, q])))
+        residual = r[:, q] - alpha[q, q] * column
+        assert is_zero(ap[:, q] - column)
+        assert is_zero((x + p * alpha)[:, q] - x[:, q] - alpha[q, q] * p[:, q])
+        assert is_zero(new_r[:, q] - residual)
+        assert is_zero((m * new_r + p * beta)[:, q] - m * residual - beta[q, q] * p[:, q])
+
+
 def test_stop_scaling():
     """rf-stop. Common scaling leaves the step, direction and physical decrement unchanged."""
     r, z, p, ap, next_r, next_z = (sp.Matrix(sp.symbols(f"{v}0:3")) for v in ("r", "z", "p", "a", "u", "v"))

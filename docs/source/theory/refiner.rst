@@ -2807,6 +2807,43 @@ in two windows, symbolic); ``tests/unit/refine/test_reading.py::test_cell_probes
 
 **Code:** :func:`anri.refine.reading.map_statistics` (``probes``), :func:`anri.refine.reading.cell_signs`.
 
+**Independent uncertainty solves.** Write :math:`w_i` for the stored whitener, so
+:math:`W_i=w_i^T w_i`. The stage tests a seed-zero Gaussian contrast in moment
+coordinates (only amplitude varies on a boundary template), then uses the
+:math:`P` right-hand sides :math:`G^T w^T(w Y_q)` from :eq:`rf-cell-probes`.
+With no cell draws use the sign probes of :eq:`rf-sandwich-floor`, or the working
+whitener if no counting covariance is supplied. The normal is undamped.
+Since :math:`v^T H v=\sum_i\|w_i G_i v\|^2`, probes in the range of
+:math:`G^T w^T` cannot test for a joint null. Success of the independent
+contrast is a numerical check only.
+
+**Anri's rule:** for each right-hand side :math:`b`, put
+:math:`s=\sqrt{b^T M b}` when the quadratic form is positive and 1 otherwise,
+with :math:`M` the population preconditioner. Solve for :math:`b/s` from zero
+by :eq:`rf-stop`, with tolerance :math:`10^{-8}` and the sum of the **last six**
+energy decrements compared with the squared tolerance. An exactly zero residual
+needs no delay. Reject breakdown or reaching iteration 2000, including a stop
+there. Multiply the newest iterate by :math:`s` to obtain :math:`v` and also require
+:math:`\|b-Hv\|\le 10^{-8}\|b\|` from a fresh product. Report unresolved
+uncertainty if any check fails. Keep the contrast quadratic form separate
+from the average of squared probe readouts.
+
+Columns may advance together. For a matrix of directions :math:`X` and column
+selector :math:`e_q`, associativity gives
+:math:`(H X)e_q=\sum_i G_i^T w_i^T w_i (G_i(X e_q))`, and likewise
+:math:`(M X)e_q=M(Xe_q)`. Thus :eq:`rf-map-operator` can form each pair
+response once, retaining the complete window sum for each column. Starting
+with the same scalar state, these two products and column-local inner products
+give the same next state by induction in exact arithmetic. Freeze **all** of
+a column's state at its own exit, including its binary scale, history, count
+and success flag. A padded zero column exits immediately. No shared Krylov
+coefficients or aggregate stopping test are used. Reduction order can still
+change the rounded trajectory.
+
+**Proof:** ``tests/theory/test_refiner.py::test_uncertainty_columns`` (the window
+product and independent direction updates), with :eq:`rf-stop` for the decrement.
+The finite solver and estimated variances are checked by comparison with separate solves.
+
 **Measured:** ``tests/unit/refine/study_overlap.py``.
 
 On the 29-voxel bed (eight Poisson draws), :math:`\matr{H}^+` predicts 1.32 times the measured strain scatter and
