@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional `--bound-cut` fits recorded map statistics directly and reports the absolute cut bias bound for each window and the separate group bound.
+
 - Optional `--pair-bytes` for map refinement sets the device residency limit for neighbour indices
   and enables fused float64 normal products on supported NVIDIA GPUs when rendered responses stream.
 

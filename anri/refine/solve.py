@@ -430,9 +430,9 @@ def refine_map(
     min_mass: float = 1e-7, etacut: float = 0.2, batch: int = 1024, chunk: int = 256,
     block_size: int = 4096, delay: int = 10, max_iter: int = 2000, chunks: Iterable | Callable[[], Iterable] | None = None,
     log: Callable | None = None, cache_bytes: int = 256 << 20, pair_bytes: int = 0, response: str = "rendered",
-    return_linearisation: bool = False, rebuild_after: int = 0, probes: int = 0,
+    return_linearisation: bool = False, rebuild_after: int = 0, probes: int = 0, bound_cut: bool = False,
 ) -> dict:  # fmt: skip
-    """Refine one renderer node per indexed population against complete or recording-corrected statistics.
+    """Refine one renderer node per indexed population against fixed window statistics.
 
     Supply ``start`` renderer entries with the indexed reference UBIs in ``ubi``, positions, and optional
     intrinsic spread or optical depth. A fresh complete-count rendered fit initialises volume from
@@ -440,7 +440,10 @@ def refine_map(
     window and det_shape, as for :func:`anri.refine.catalogue.assemble`. Arrays stats and var must match
     that catalogue's window order. Alternatively pass both as None and supply a one-pass sparse cell
     iterable via chunks, including raw counts for monitor-normalised data as for reading.map_statistics.
-    For censored counts set scan's cut and pixels_in_spot. At every outer step the current
+    For censored counts set scan's cut and pixels_in_spot. With bound_cut, fit the recorded
+    statistics directly, using the same count initialisation and trials as for complete counts.
+    Return cut_bound in unwhitened feature units and the separate group_bound (:eq:`rf-box-cut`).
+    By default at every outer step the current
     volumes and UBIs predict the missing light, added to the readings before weighting. Optional
     min_value, max_frames, mask, transmission and monitor_scale follow recording.deficit_statistics.
 
@@ -449,7 +452,7 @@ def refine_map(
     gain in chi2, plus the inner solve's estimate of its own remaining error, is at most epsilon squared
     (:eq:`rf-outer-stop`). The unit response instead requires each change in a component of the mean
     reciprocal deformation to be within epsilon times its local standard deviation under the weights.
-    A supplied tolerance also caps its absolute change. With censored counts the direction conditions on the current deficit,
+    A supplied tolerance also caps its absolute change. In the default correction the direction conditions on the current deficit,
     and trial objectives include the new deficit. Select response="unit" for the previous undamped
     unit-slope comparison. The physical readouts use the local
     block rank, which cannot diagnose dependencies between populations. The returned local_mean_sd
@@ -512,7 +515,8 @@ def refine_map(
                                 batch=batch, chunk=chunk, block_size=block_size, delay=delay, max_iter=max_iter,
                                 max_outer=limit, initial_x=initial_x, initial_mean=initial_mean,
                                 initial_metric=initial_metric, cache_bytes=cache_bytes, pair_bytes=pair_bytes,
-                                response=response, return_linearisation=return_linearisation, probes=probes)[0]
+                                response=response, return_linearisation=return_linearisation, probes=probes,
+                                bound_cut=bound_cut)[0]
         if not rebuild_after:
             break
         record = {k: fit[k] for k in ("changes_sd", "chi2", "trials", "damping", "accepted", "rejected")}
@@ -538,6 +542,12 @@ def refine_map(
         initial_x = fit["x"]
         initial_mean, initial_metric = fit["render_mean"], fit["template_metric"]
         del fit, proposed
+    if bound_cut:
+        bound = recording.cut_bound(system, scan, geom, reach)
+        group_bound = np.inf if scan.get("pixels_in_spot", 1) > 1 else 0.0
+        fit.update(cut_bound=bound, group_bound=group_bound)
+        report(f"Maximum absolute cut bias bounds (count, three first moments, metric) {bound.max(axis=0)}, "
+               f"additional group bound {group_bound}")
     if passes:
         fit.update(passes=passes, accepted=sum(p["accepted"] for p in passes), rejected=sum(p["rejected"] for p in passes))
     return fit
@@ -550,6 +560,7 @@ def _fit_catalogue(
     initial_mean: ArrayLike | None = None, cache_bytes: int = 256 << 20, pair_bytes: int = 0, response: str = "rendered",
     deadline: float | None = None, return_linearisation: bool = False, initial_x: ArrayLike | None = None,
     initial_metric: ArrayLike | None = None, probes: int = 0, trace: Callable | None = None,
+    bound_cut: bool = False,
 ) -> tuple:  # fmt: skip
     """Fit fixed windows. Also return the last linearisation for small-system uncertainty studies.
 
@@ -611,7 +622,7 @@ def _fit_catalogue(
         cut, pixels = scan.get("cut", 0), scan.get("pixels_in_spot", 1)
         if not np.isfinite(cut) or cut < 0 or not isinstance(pixels, (int, np.integer)) or pixels > 3:
             raise ValueError("supply a finite nonnegative cut and an integer group size of at most 3")
-        censored = cut >= 1 or pixels > 1
+        censored = not bound_cut and (cut >= 1 or pixels > 1)
         polish = tolerance is not None and not censored
         recording_options = {k: scan[k] for k in ("min_value", "max_frames", "transmission", "monitor_scale", "mask")
                              if k in scan}

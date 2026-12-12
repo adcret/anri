@@ -210,7 +210,7 @@ def refine(
     populations: str, sparse: str, out: str | None = None, *, rel_width: float | None = None,
     reach: float = 6, merge: float = 0.25, tolerance: float | None = None, epsilon: float = 0.1,
     max_outer: int = 50, rebuild_after: int = 0, min_mass: float = 1e-7, etacut: float = 0.2, cut: float = 0,
-    pixels_in_spot: int = 1, response: str = "rendered", batch: int = 1024, chunk: int = 256,
+    pixels_in_spot: int = 1, bound_cut: bool = False, response: str = "rendered", batch: int = 1024, chunk: int = 256,
     block_size: int = 4096, sparse_chunk: int = 32768, cache_bytes: int = 256 << 20, pair_bytes: int = 0,
     delay: int = 10, max_iter: int = 2000,
     window: tuple = (3, 7, 7), intensity_scale: float = 1.0, dense_bytes: int = 256 << 20,
@@ -245,6 +245,9 @@ def refine(
         Minimum absolute sine of eta for a source.
     cut, pixels_in_spot
         Raw segmentation count threshold and minimum connected group size (up to three).
+    bound_cut
+        Fit recorded statistics directly and report per-window cut bias bounds.
+        The default adds a model estimate of missing light.
     response
         Rendered tangent ("rendered") or unit-slope comparison ("unit").
     batch, chunk, block_size
@@ -405,6 +408,7 @@ def refine(
         cache_bytes=cache_bytes,
         pair_bytes=pair_bytes,
         response=response,
+        bound_cut=bound_cut,
         probes=probes,
         log=log,
         return_linearisation=True,
@@ -463,10 +467,13 @@ def refine(
                 passes = history.create_group("passes")
                 for i, record in enumerate(fit["passes"]):
                     _write_arrays(passes.create_group(str(i)), record)
-            _write_arrays(
-                h.create_group("windows"), {k: fit[k] for k in ("wrow", "wbranch", "residual", "deficit_fraction")}
-            )
-            if rebuild_after:
+            windows = h.create_group("windows")
+            loss = "cut_bound" if bound_cut else "deficit_fraction"
+            _write_arrays(windows, {k: fit[k] for k in ("wrow", "wbranch", "residual", loss)})
+            if bound_cut:
+                windows["cut_bound"].attrs.update(components="count gx gy gz metric", units="unwhitened rf-round")
+                windows.attrs["group_bound"] = fit["group_bound"]
+            if rebuild_after or bound_cut:
                 h["windows/centre"] = frozen["operator"]["centre"]
                 h["windows/centre"].attrs["units"] = "1/angstrom"
             provenance.write_provenance(h, "refine", populations, options, resolved, command, sources, parameter_file)

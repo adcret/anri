@@ -331,3 +331,26 @@ def test_catalogue_uses_indexed_raw_mask(files, tmp_path):
     finally:
         with h5py.File(pop.parent / "hist.h5", "r+") as h:
             del h["provenance/resolved"].attrs["detector_mask"]
+
+
+def test_bound_cut(files, tmp_path, monkeypatch):
+    pop, sparse, options = files
+    options = dict(options, response="rendered")
+    control = stages.refine(pop, sparse, tmp_path / "zero.h5", **options)
+    monkeypatch.setattr(cli.utils, "setup", lambda n: None)
+    argfile = tmp_path / "bound.toml"
+    argfile.write_text(params.dumps_tables({"refine": options}), encoding="utf-8")
+    out = tmp_path / "bound.h5"
+    cli.main(["refine", str(pop), str(sparse), "--out", str(out), "--params", str(argfile),
+              "--cut", "1", "--pixels-in-spot", "3", "--bound-cut"])
+    with h5py.File(control) as a, h5py.File(out) as b:
+        for key in ("x", "history/chi2", "history/trials", "windows/residual"):
+            np.testing.assert_array_equal(a[key][:], b[key][:])
+        w = b["windows"]
+        assert "deficit_fraction" in a["windows"] and "cut_bound" not in a["windows"]
+        assert "deficit_fraction" not in w and w.attrs["group_bound"] == np.inf
+        assert w["cut_bound"].shape == w["residual"].shape
+        assert np.all(np.isfinite(w["cut_bound"][:]) & (w["cut_bound"][:] > 0))
+        assert not len(b["history/timings/deficit"])
+        assert b["provenance/options"].attrs["bound_cut"]
+        assert b["provenance/options"].attrs["cut"] == 1
