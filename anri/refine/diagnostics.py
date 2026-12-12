@@ -46,7 +46,11 @@ def _operators(frozen: dict, chunk: int) -> tuple:
     w, inverse = frozen["whitener"], frozen["inverse"]
     n = len(inverse)
     if frozen.get("cache") is None:
-        args = {"anchor": frozen["anchor"], "system": frozen["operator"]}
+        op = frozen["operator"]
+        if "ptr" in op and op["nbr"].nbytes > refmap._RESIDENT:
+            with float64():
+                op = refmap._arrays(op, chunk)
+        args = {"anchor": frozen["anchor"], "system": op}
         normal = bind(partial(_streamed_normal, chunk=chunk), w, **args)
         transpose = bind(partial(refmap.transpose, n_populations=n, chunk=chunk), **args)
     else:

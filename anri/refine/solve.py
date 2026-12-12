@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 from time import perf_counter
 from typing import cast
@@ -88,14 +88,33 @@ def whiteners(var: ArrayLike, stats: ArrayLike, centre: ArrayLike, wcov: ArrayLi
         return _whiten(*(jnp.asarray(a, jnp.float64) for a in (var, stats, centre, wcov)))[0]
 
 
+def _blocks(array: jax.Array | np.ndarray, size: int) -> Iterator[tuple]:
+    """Take fixed-size contiguous blocks, copying only the live end of the last one."""
+    size = min(size, len(array))
+    for lo in range(0, len(array), size):
+        stop = min(lo + size, len(array))
+        if isinstance(array, jax.Array):
+            block = jax.lax.dynamic_slice_in_dim(array, jnp.int64(lo), size)
+        else:
+            block = array[stop - size:stop]
+        yield slice(lo, stop), block
+
+
+def _noise_whitener(w: jax.Array, var: ArrayLike) -> jax.Array | np.ndarray:
+    """Bound the final covariance workspace while the full linearisation is live."""
+    if len(w) <= _SLAB:
+        return _noise_batch(w, jnp.asarray(var, jnp.float64))
+    values = reading._sample_buffer(w.shape)
+    data = var if isinstance(var, jax.Array) else np.asarray(var)
+    for (sl, weight), (_, covariance) in zip(_blocks(w, _SLAB), _blocks(data, _SLAB)):
+        result = _noise_batch(weight, jnp.asarray(covariance, jnp.float64))
+        values[sl] = np.asarray(result)[-(sl.stop - sl.start):]
+    return values
+
+
 @jax.jit
-def _noise_whitener(w: jax.Array, var: jax.Array) -> jax.Array:
+def _noise_batch(w: jax.Array, var: jax.Array) -> jax.Array:
     """Per-window U = (w V w^T)^(1/2) w, so that U^T U = W V W (:eq:`rf-sandwich-floor`)."""
-    if len(w) > _SLAB:
-        def one(i: jax.Array) -> tuple:
-            return (_noise_whitener(jax.lax.dynamic_slice_in_dim(w, i, _SLAB),
-                                    jax.lax.dynamic_slice_in_dim(var, i, _SLAB)),)
-        return _slabs(one, len(w))[0]
     c = w @ var @ w.swapaxes(1, 2)
     lam, u = jnp.linalg.eigh((c + c.swapaxes(1, 2)) * 0.5)
     return (u * jnp.sqrt(jnp.maximum(lam, 0))[:, None, :]) @ u.swapaxes(1, 2) @ w
@@ -550,7 +569,7 @@ def _fit_catalogue(
     exact = response == "rendered"
     with float64():
         plan = _render_plan(system, omega, dty, batch)
-        operator = refmap._arrays(system)
+        operator = refmap._arrays(system, chunk)
         sources = {**jax.device_put({k: system[k] for k in ("refl", "branch")}),
                    "g0": operator["g0"], "pop": operator["pop"]}
         ent, h, f = _phase_jax(entries, scan["hkls"], scan["f2"])
@@ -870,9 +889,14 @@ def _fit_catalogue(
             "fixed_render_support": support_ubi is not None, "support_ubi": support_ubi,
             "converged": status == "converged", "status": status,
         }
+        if "load" in operator:
+            # Finish the last local blocks before releasing the callback's owner.
+            normal.block_until_ready()
+            del operator["spans"], operator["load"]
+            operator["nbr"] = system["nbr"]
         if return_linearisation:
             fit["linearisation"] = {"operator": operator, "anchor": anchor, "metric": metric, "whitener": w,
-                                    "noise_whitener": _noise_whitener(w, jnp.asarray(var, jnp.float64)),
+                                    "noise_whitener": _noise_whitener(w, var),
                                     "noise_samples": samples,
                                     "inverse": inverse, "cache": cache}
         return fit, (operator, anchor, metric)

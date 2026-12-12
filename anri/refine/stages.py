@@ -16,6 +16,7 @@ import numpy as np
 from anri.io import imaged11, params, provenance
 from anri.maths.utils import float64
 from anri.refine import catalogue, diagnostics, report, solve
+from anri.refine import map as refmap
 
 _INPUTS = ("populations", "sparse")
 _PACK = ((0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1))
@@ -78,8 +79,14 @@ def _monitor(indexed: dict, counter: str) -> dict:
 
 def _write_arrays(group: h5py.Group, arrays: dict) -> None:
     for key, value in arrays.items():
-        a = np.asarray(value)
-        group.create_dataset(key, data=a, compression="lzf" if a.size > 1000 else None)
+        if isinstance(value, jax.Array) and value.nbytes > 64 << 20:
+            dataset = group.create_dataset(key, shape=value.shape, dtype=value.dtype, compression="lzf")
+            size = max(1, (64 << 20) // (value.nbytes // len(value)))
+            for sl, block in solve._blocks(value, size):
+                dataset[sl] = np.asarray(block)[-(sl.stop - sl.start):]
+        else:
+            a = np.asarray(value)
+            group.create_dataset(key, data=a, compression="lzf" if a.size > 1000 else None)
 
 
 def _entry_ids(keys: tuple, files: tuple, archive: np.lib.npyio.NpzFile, voxel: np.ndarray,
@@ -140,9 +147,8 @@ def _uncertainty(
             block = min(32768, len(w))
             whitened = group.create_dataset("noise_samples", shape=samples.shape, dtype=np.float64,
                                             compression="lzf", chunks=(block, 5, 1))
-            for start in range(0, len(w), block):
-                sl = slice(start, start + block)
-                whitened[sl] = np.asarray(w[sl]) @ samples[sl]
+            for sl, weight in solve._blocks(w, block):
+                whitened[sl] = np.asarray(weight)[-(sl.stop - sl.start):] @ samples[sl]
         # Data-space sign probes have no component along a joint null direction.
         # Test an independent, continuous moment-space contrast against the true
         # residual first. A successful solve is a numerical check, not a rank proof.
@@ -312,16 +318,24 @@ def refine(
         sizes = _sizes(system, n, window, batch, chunk, response)
         catalogue_bytes = sum(a.nbytes for a in system.values())
         cached = 0 < sizes["live_pairs"] and sizes["pair_cache_bytes"] <= cache_bytes
-        # Two live operators during a trial, per-window W and metric, local normal
-        # blocks/inverses, and the budget shared by the pair cache and grouped factors.
-        tangent = 30 * 8 * sizes["lit_entries"] if response == "rendered" else 0
+        # Exact trials drop the previous state. Allow room for data,
+        # prediction, correction, residuals, whitener and metric.
+        rendered = response == "rendered"
+        trial = (30 if rendered else 13) * 8 * sizes["lit_entries"]
+        resident = catalogue_bytes
+        if "ptr" in system and system["nbr"].nbytes > refmap._RESIDENT:
+            offsets = system["ptr"][::chunk]
+            maximum = int(np.diff(offsets, append=sizes["live_pairs"]).max())
+            resident += 4 * (refmap._PAGE + maximum) - system["nbr"].nbytes
         fit_bytes = (
-            2 * (catalogue_bytes + tangent)
-            + 2 * 25 * 8 * sizes["windows"]
+            resident + trial
+            + (2 * 25 + 6 * 5) * 8 * sizes["windows"]
             + 2 * 16**2 * 8 * n
             + sizes["render_batch_bytes"]
             + (cache_bytes if cached else 0)
         )
+        log(f"Cell samples {8 * 5 * probes * sizes['windows']} bytes before compression, "
+            "temporary file above 512 MiB")
         log(", ".join(f"{key}={value}" for key, value in sizes.items()))
         log(
             f"Catalogue {catalogue_bytes} bytes. Estimated fit arrays {fit_bytes} bytes "

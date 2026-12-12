@@ -231,10 +231,21 @@ def test_final_linearisation(files, monkeypatch):
         np.testing.assert_equal(old[k], new[k])
 
 
-def test_probe_report(files, tmp_path):
+@pytest.mark.parametrize("paged", [False, True])
+def test_probe_report(files, tmp_path, monkeypatch, paged):
     pop, sparse, options = files
+    if paged:
+        # Force the entire path, including the saved operator read back by diagnostics.
+        monkeypatch.setattr(solve.catalogue, "_DENSE_SLOTS", 0)
+        monkeypatch.setattr(solve.catalogue, "_NEIGHBOUR_BYTES", 8)
+        monkeypatch.setattr(solve.refmap, "_RESIDENT", 8)
+        monkeypatch.setattr(solve.reading, "_PROBE_BYTES", 8)
+        monkeypatch.setattr(report, "_PROBE_BYTES", 8)
+        options = dict(options, cache_bytes=0)
     path = stages.refine(pop, sparse, tmp_path / "probe.h5", **options, dense_bytes=0, probes=4)
     with h5py.File(path) as h:
+        if paged:
+            assert "ptr" in h["uncertainty/operator"]
         assert "matrix" not in h["uncertainty"]
         assert h["uncertainty"].attrs["solves_passed"]
         assert h["uncertainty"].attrs["test_contrast_variance"] > 0

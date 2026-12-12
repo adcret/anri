@@ -258,7 +258,7 @@ def test_damped_domain_preconditioner(example):
     np.testing.assert_allclose(product, (gram @ x[..., None])[..., 0], **tol(np.linalg.norm(gram) * np.linalg.norm(x), n=16))
 
 
-def test_streamed_normal_tiles(example, record_property):
+def test_streamed_normal_tiles(example, record_property, monkeypatch):
     # An empty chunk, then a window spanning several tiles. Only the complete
     # forward sum can enter the transpose, even across a tile boundary.
     system, anchor, x, _, metric = example
@@ -283,3 +283,13 @@ def test_streamed_normal_tiles(example, record_property):
         y = refmap.forward(x, anchor, system, 3)
         expected = refmap.transpose((metric @ y[..., None])[..., 0], anchor, system, len(x), 3)
         np.testing.assert_allclose(value, expected, **tol(np.max(np.abs(expected)), n=nbr.size))
+        monkeypatch.setattr(refmap, "_RESIDENT", 0)
+        monkeypatch.setattr(refmap, "_PAGE", 8)
+        paged = refmap._arrays(csr, 2)
+        assert len(paged["spans"]) > 1
+        result = normal(paged, anchor, x, metric)
+        np.testing.assert_allclose(result, expected, **tol(np.max(np.abs(expected)), n=nbr.size))
+        assert normal._cache_size() == 2
+        hlo = normal.lower(paged, anchor, x, metric).compile().as_text()
+        record_property("paged_hlo_bytes", len(hlo))
+        assert len(hlo) < 1_500_000

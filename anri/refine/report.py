@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from functools import partial
-from typing import Any
+from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -487,7 +487,7 @@ def _probe(
 
 def _probes(x: jax.Array, normal: Callable, precondition: Callable, adjoint: Callable, data_shape: tuple,
             key: jax.Array, probes: int, null: jax.Array | None, rtol: float, max_iter: int,
-            groups: tuple | None = None, samples: Any = None) -> jax.Array:
+            groups: tuple | None = None, samples: ArrayLike | None = None) -> jax.Array:
     """Keep only one data-space column on the device for large sample sets."""
     args = (x, normal, precondition, adjoint, data_shape, key)
     if samples is None or 8 * np.prod(data_shape) * probes <= _PROBE_BYTES:
@@ -499,7 +499,7 @@ def _probes(x: jax.Array, normal: Callable, precondition: Callable, adjoint: Cal
     # Preserve the order of the unscaled sum in _probe.
     total = jnp.zeros((len(x), 10) if groups is None else (len(groups[1]), 9, 9), x.dtype)
     for i in range(probes):
-        column = jnp.asarray(samples[..., i:i + 1], jnp.float64)
+        column = jnp.asarray(cast(np.ndarray, samples)[..., i:i + 1], jnp.float64)
         total, good = _probe(*args, 1, null, rtol, max_iter, groups, column, total)
         _check_solve(good)
     return total / probes

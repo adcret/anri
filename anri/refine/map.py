@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
+from weakref import ref
 
 import jax
 import jax.numpy as jnp
@@ -15,10 +16,50 @@ from anri.refine.rays import _design, _window_design
 _PACK = ((0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1))
 
 
-def _arrays(system: dict) -> dict:
+_PAGE = 2**23  # 32 MiB of int32 indices, plus one final window chunk
+_RESIDENT = 512 << 20
+
+
+def _pages(system: dict, chunk: int) -> dict:
+    """Page a large host CSR list at complete chunk boundaries.
+
+    Only used while the owning catalogue or frozen linearisation is live.
+    Keep the compiled callback from pinning an old catalogue in the JIT cache.
+    """
+    ptr, entries = system["ptr"], system["nbr"]
+    starts = np.asarray(ptr)[0:-1:chunk]
+    first = np.r_[0, np.flatnonzero(np.diff(starts // _PAGE)) + 1]
+    spans = np.column_stack((first, np.r_[first[1:], len(starts)])).astype(np.int32)
+    offsets = np.r_[starts[first], len(entries)]
+    size = int(np.diff(offsets).max())
+    owner = ref(entries)
+
+    def read(index: np.ndarray) -> np.ndarray:
+        a, b = offsets[int(index):int(index) + 2]
+        data = owner()
+        if data is None:
+            raise RuntimeError("neighbour catalogue released during a solve")
+        page = np.empty(size, np.int32)
+        page[:b - a] = data[a:b]
+        page[b - a:] = -1
+        return page
+
+    def load(index: jax.Array) -> jax.Array:
+        return jax.pure_callback(read, jax.ShapeDtypeStruct((size,), jnp.int32), index)
+
+    return {"spans": jnp.asarray(spans), "load": jax.tree_util.Partial(load)}
+
+
+def _arrays(system: dict, chunk: int | None = None) -> dict:
     """Take only the operator inputs from the system, keeping indices integral."""
     data = {key: jnp.asarray(system[key], jnp.float64) for key in ("g0", "centre", "wcov", "mass", "mean", "cov")}
-    data.update({key: jnp.asarray(system[key], jnp.int32) for key in ("pop", "src", "nbr")})
+    data.update({key: jnp.asarray(system[key], jnp.int32) for key in ("pop", "src")})
+    if "load" in system:
+        data.update(load=system["load"], spans=system["spans"])
+    elif chunk is not None and "ptr" in system and system["nbr"].nbytes > _RESIDENT:
+        data.update(_pages(system, chunk))
+    else:
+        data["nbr"] = jnp.asarray(system["nbr"], jnp.int32)
     if "ptr" in system:
         data["ptr"] = jnp.asarray(system["ptr"], jnp.int64)
     for key in ("response", "metric_offset"):
@@ -104,7 +145,7 @@ def _stream(
     """
     length = len(system["centre"])
     batches = _chunks(length, chunk)
-    nbr = system["nbr"]
+    nbr = system.get("nbr")
     normal = x is not None and (metric is not None or whitener is not None)
     forward = x is not None and not normal
     blocks = x is None and r is None
@@ -113,18 +154,18 @@ def _stream(
     if gram:
         shape = (16 * n, 16 * n)
     result = jnp.zeros(shape, anchor.dtype)
-    if not length or not nbr.size:
+    if not length or (nbr is not None and not nbr.size):
         return result
 
     # For dense inputs the stride already includes padding. CSR needs room
     # for fluctuations about the mean, independent of the longest row.
     sparse = "ptr" in system
-    width = (nbr.size + length - 1) // length
-    size = min(nbr.size, 32768, chunk * width * (2 if sparse else 1))
-    lane = jnp.arange(size, dtype=jnp.int32)
-    flat = nbr.ravel()
+    width = 0 if nbr is None else (nbr.size + length - 1) // length
+    size = 32768 if nbr is None else min(nbr.size, 32768, chunk * width * (2 if sparse else 1))
 
-    def one(total: jax.Array, batch: jax.Array) -> tuple:
+    def one(flat: jax.Array, base: jax.Array | int, total: jax.Array, batch: jax.Array) -> tuple:
+        lanes = min(size, len(flat))
+        lane = jnp.arange(lanes, dtype=jnp.int32)
         lo = batch * chunk
         rows = lo + jnp.arange(chunk, dtype=jnp.int32)
         window = jnp.minimum(rows, length - 1)
@@ -135,16 +176,16 @@ def _stream(
         else:
             start = lo * width
             count = jnp.minimum(chunk, length - lo) * width
-        tiles = (count + size - 1) // size
+        tiles = (count + lanes - 1) // lanes
 
         def tile(i: jax.Array, state: tuple) -> tuple:
             acc, y = state
             t = jnp.minimum(i, 2 * tiles - 2 - i) if normal else i
-            pos = t * size + lane
+            pos = t * lanes + lane
             local = jnp.searchsorted(ends, pos, side="right") if sparse else pos // width
             local = jnp.minimum(local, chunk - 1).astype(jnp.int32)
             w = window[local]
-            entries = jnp.where(pos < count, flat[jnp.minimum(start + pos, flat.size - 1)], -1)
+            entries = jnp.where(pos < count, flat[jnp.minimum(start - base + pos, flat.size - 1)], -1)
             k, design = _pairs(system, anchor, w, entries)
             if gram:
                 return acc, y.at[local, k].add(design)
@@ -181,7 +222,16 @@ def _stream(
             total = total.at[rows].set(y, mode="drop")
         return total, None
 
-    return jax.lax.scan(one, result, batches)[0]
+    if nbr is not None:
+        return jax.lax.scan(partial(one, nbr.ravel(), 0), result, batches)[0]
+
+    def page(total: jax.Array, index: jax.Array) -> tuple:
+        lo, hi = system["spans"][index]
+        data = system["load"](index)
+        base = system["ptr"][lo * chunk]
+        return jax.lax.fori_loop(lo, hi, lambda i, acc: one(data, base, acc, i)[0], total), None
+
+    return jax.lax.scan(page, result, jnp.arange(len(system["spans"])))[0]
 
 
 @partial(jax.jit, static_argnames="chunk")
