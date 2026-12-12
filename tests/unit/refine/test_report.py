@@ -291,3 +291,63 @@ def test_probe_columns(monkeypatch):
     actual = report.probe_diagonal(*args, samples=disk)
     for k in ("variance", "volume_variance"):
         np.testing.assert_array_equal(expected[k], actual[k])
+
+
+def test_independent_stops(record_property):
+    """Zero, exact, breakdown, delayed and capped exits in the same compiled solve."""
+    import jax.numpy as jnp
+
+    from tests.theory.common import tol
+
+    with float64():
+        diagonal = jnp.array([1.0, 2.0, 4.0, -1.0])
+        normal = jax.tree_util.Partial(jnp.multiply, diagonal)
+        pre = jax.tree_util.Partial(jnp.positive)
+        rhs = jnp.array([[0.0, 0, 0, 0], [1.0, 0, 0, 0], [0.0, 0, 0, 1], [1.0, 1, 1, 0]])
+        for limit in (2, 20):
+            args = (normal, pre, limit)
+            before = report._solve_columns._cache_size()
+            actual = report._solve_columns(rhs, *args)
+            jax.block_until_ready(report._solve_columns(-rhs, *args))
+            assert report._solve_columns._cache_size() == before + 1
+            hlo = report._solve_columns.lower(rhs, *args).compile().as_text()
+            record_property(f"solve_columns_{limit}_bytes", len(hlo))
+            assert len(hlo) < 400_000
+            expected = jax.lax.map(lambda b, cap=limit: report._inverse_action(b, normal, pre, None, 1e-8, cap), rhs)
+            for a, b in zip(actual[1:], expected[1:]):
+                np.testing.assert_array_equal(a, b)
+            # At most four rounding operations per diagonal dot, condition at most four.
+            np.testing.assert_allclose(actual[0], expected[0], **tol(4, n=4 * limit))
+            assert len(np.unique(actual[2])) >= 3
+
+
+def test_stage_probe_batches(monkeypatch, record_property):
+    """Exercise different input and solve widths, including a partial final batch and generated signs."""
+    import jax.numpy as jnp
+
+    from tests.theory.common import tol
+
+    x = np.zeros((2, 16))
+    x[:, 0] = [1, 0]
+    c = x[None]
+    same = jax.tree_util.Partial(jnp.positive)
+    draws = np.random.default_rng(42).standard_normal((*x.shape, 7))
+    with float64():
+        for samples in (None, draws):
+            want = report.probe_diagonal({"x": x}, same, same, same, x.shape, samples=samples, probes=7)
+            monkeypatch.setattr(report, "_PROBE_BYTES", 2 * x.nbytes)
+            before = [fn._cache_size() for fn in (report._probe_rhs, report._sum_columns)]
+            variance, got = report._stage_probes(x, c, (same, same, same), x.shape, 7, samples, 3, lambda _: None)
+            assert variance == 1
+            for key in ("variance", "volume_variance"):
+                np.testing.assert_allclose(got[key], want[key], **tol(1, n=7 * 16))
+            assert report._probe_rhs._cache_size() == before[0] + 1
+            assert report._sum_columns._cache_size() == before[1] + int(samples is None)
+        v = jnp.zeros((3, *x.shape))
+        for fn, args in (
+            (report._probe_rhs, (v, same, x.shape, 2, 0, 1, 2, draws[..., :2])),
+            (report._sum_columns, (x, v, 1, 3, np.zeros((2, 10)))),
+        ):
+            hlo = fn.lower(*args).compile().as_text()
+            record_property(f"{fn.__name__}_bytes", len(hlo))
+            assert len(hlo) < 1_000_000

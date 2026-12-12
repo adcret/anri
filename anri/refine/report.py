@@ -408,7 +408,7 @@ def _inverse_action(
     v = project(v * scale)
     residual = jnp.linalg.norm(b - normal(v))
     good = info["converged"] & (residual <= rtol * jnp.linalg.norm(b))
-    return v, good
+    return v, good, info["iterations"]
 
 
 @partial(jax.jit, static_argnames="max_iter")
@@ -416,7 +416,7 @@ def _variances(
     c: jax.Array, normal: Callable, precondition: Callable, null: jax.Array | None, rtol: float, max_iter: int
 ) -> tuple:
     def one(row: jax.Array) -> tuple:
-        v, good = _inverse_action(row, normal, precondition, null, rtol, max_iter)
+        v, good, _ = _inverse_action(row, normal, precondition, null, rtol, max_iter)
         return jnp.vdot(row, v), good
 
     return jax.lax.map(one, c)
@@ -451,6 +451,111 @@ def contrast_variance(
         return variance
 
 
+def _probe_square(x: jax.Array, v: jax.Array, groups: tuple | None = None) -> jax.Array:
+    """One physical readout JVP, retaining the shared probe for populations in a group."""
+    _, dy = jax.jvp(_readouts, (x,), (v,))
+    if groups is None:
+        return jnp.concatenate((v[:, :1], dy), axis=1) ** 2
+    member, volume, offset, weights = groups
+    dm = jax.ops.segment_sum(weights * dy + offset * v[:, :1], member, len(volume)) / volume[:, None]
+    return dm[:, :, None] * dm[:, None, :]
+
+
+@partial(jax.jit, static_argnames=("data_shape", "width"))
+def _probe_rhs(
+    rhs: jax.Array,
+    adjoint: Callable,
+    data_shape: tuple,
+    width: int,
+    start: int,
+    offset: int,
+    count: int,
+    samples: jax.Array | None,
+) -> jax.Array:
+    """Compress one fixed-width input slab to moment coordinates before PCG."""
+    ids = jnp.arange(width)
+    if samples is None:
+        key = jax.random.PRNGKey(0)
+
+        def one(i: jax.Array) -> jax.Array:
+            return adjoint(jax.random.rademacher(jax.random.fold_in(key, i), data_shape, dtype=jnp.float64))
+
+        block = jax.vmap(one)(start + ids)
+    else:
+        block = jax.vmap(adjoint, in_axes=2)(samples)
+    return rhs.at[jnp.where(ids < count, offset + ids, len(rhs))].set(block, mode="drop")
+
+
+@partial(jax.jit, static_argnames="max_iter")
+def _solve_columns(rhs: jax.Array, normal: Callable, pre: Callable, max_iter: int = 2000) -> tuple:
+    """Map PCG so that vmap masks the entire loop state at each column's own exit."""
+    return jax.vmap(lambda b: _inverse_action(b, normal, pre, None, 1e-8, max_iter))(rhs)
+
+
+@jax.jit
+def _sum_columns(x: jax.Array, v: jax.Array, first: int, stop: int, total: jax.Array) -> jax.Array:
+    # Preserve the left-to-right sum, skipping the contrast and any padding.
+    return jax.lax.fori_loop(first, stop, lambda i, acc: acc + _probe_square(x, v[i]), total)
+
+
+def _stage_probes(
+    x: np.ndarray,
+    contrast: np.ndarray,
+    operators: tuple,
+    data_shape: tuple,
+    probes: int,
+    samples: ArrayLike | None,
+    width: int,
+    log: Callable,
+) -> tuple:
+    """Solve the test contrast and noise probes in bounded groups, keeping data-space slabs separate."""
+    normal, pre, adjoint = operators
+    batch = min(probes, width, max(1, _PROBE_BYTES // (8 * int(np.prod(data_shape)))))
+    zero = x[:, 0] == 0
+    safe = x.copy()
+    safe[zero] = 0
+    safe[zero, 0] = 1
+    moments = jnp.asarray(safe, jnp.float64)
+    total = jnp.zeros((len(x), 10), moments.dtype)
+    variance = None
+    log(f"Uncertainty PCG, {width} columns per solve, {batch} per adjoint")
+    for start in range(0, probes + 1, width):
+        count = min(width, probes + 1 - start)
+        first = int(start == 0)
+        rhs = jnp.zeros((width, *x.shape), moments.dtype)
+        if first:
+            rhs = rhs.at[0].set(contrast[0])
+        for i in range(first, count, batch):
+            lo = start + i - 1
+            size = min(batch, count - i)
+            slab = None
+            if samples is not None:
+                part = cast(np.ndarray, samples)[..., lo : lo + size]
+                if size < batch:
+                    part = np.pad(part, ((0, 0), (0, 0), (0, batch - size)))
+                slab = jnp.asarray(part, jnp.float64)
+                del part
+            rhs = _probe_rhs(rhs, adjoint, data_shape, batch, lo, i, size, slab)
+            # Bound outstanding transfers too. A layer-sized slab can exceed a GiB.
+            if i + batch < count:
+                rhs.block_until_ready()
+            del slab
+        v, good, iterations = _solve_columns(rhs, normal, pre)
+        passed, steps = jax.device_get((good, iterations))
+        log(f"Uncertainty PCG iterations from column {start} (0 is contrast) {steps[:count].tolist()}")
+        if first and passed[0]:
+            variance = float(jnp.vdot(rhs[0], v[0]))
+        if not passed[:count].all():
+            return variance, None
+        total = _sum_columns(moments, v, first, count, total)
+    values = np.asarray(total / probes)
+    physical = values[:, 1:].copy()
+    if not np.isfinite(physical).all():
+        raise ValueError("population readouts must be defined at the supplied moments")
+    physical[zero] = np.inf
+    return variance, {"variance": physical, "volume_variance": values[:, 0]}
+
+
 @partial(jax.jit, static_argnames=("data_shape", "probes", "max_iter"))
 def _probe(
     x: jax.Array, normal: Callable, precondition: Callable, adjoint: Callable, data_shape: tuple, key: jax.Array,
@@ -458,9 +563,10 @@ def _probe(
     samples: jax.Array | None = None, initial: jax.Array | None = None,
 ) -> tuple:  # fmt: skip
     shape = (len(x), 10) if groups is None else (len(groups[1]), 9, 9)
+    group_data = None
     if groups is not None:
         member, volume, mean, weights = groups
-        offset = _readouts(x) - mean[member]
+        group_data = member, volume, _readouts(x) - mean[member], weights
 
     def accumulate(i: int, state: tuple) -> tuple:
         total, good = state
@@ -468,16 +574,8 @@ def _probe(
             signs = jax.random.rademacher(jax.random.fold_in(key, i), data_shape, dtype=x.dtype)
         else:  # whitened noise samples with the statistics' full covariance (rf-cell-probes)
             signs = jax.lax.dynamic_index_in_dim(samples, i, axis=samples.ndim - 1, keepdims=False)
-        v, ok = _inverse_action(adjoint(signs), normal, precondition, null, rtol, max_iter)
-        # Jv for every physical readout, without storing P copies of a 9-by-16 Jacobian.
-        _, dy = jax.jvp(_readouts, (x,), (v,))
-        if groups is None:
-            sample = jnp.concatenate((v[:, :1], dy), axis=1)**2
-        else:
-            # Populations sharing a voxel/region see the same probe. Keep the
-            # cross terms and the derivative of their fitted volume weights.
-            dm = jax.ops.segment_sum(weights * dy + offset * v[:, :1], member, len(volume)) / volume[:, None]
-            sample = dm[:, :, None] * dm[:, None, :]
+        v, ok, _ = _inverse_action(adjoint(signs), normal, precondition, null, rtol, max_iter)
+        sample = _probe_square(x, v, group_data)
         return total + sample, good & ok
 
     start = jnp.zeros(shape, x.dtype) if initial is None else initial
@@ -565,7 +663,7 @@ def _block_solves(
 
         def column(row: jax.Array) -> tuple:
             rhs = jnp.zeros((n, 16), row.dtype).at[ids].add(row)
-            v, good = _inverse_action(rhs, normal, precondition, null, rtol, max_iter)
+            v, good, _ = _inverse_action(rhs, normal, precondition, null, rtol, max_iter)
             return jnp.einsum("ikd,kd->i", c, v[ids]), good
 
         return jax.lax.map(column, c)

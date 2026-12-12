@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Map refinement advances the uncertainty contrast and noise probes together in memory-bounded batches. Each solve keeps its own PCG stopping and residual checks. The stage log records the iteration counts in contrast and probe order.
+
 - Stream the map refiner’s normal products in bounded batches of window-entry pairs and reuse each Gaussian factorisation for the mass, shift and scatter.
 - Batch motor tables and lit-source rendering. Store large map catalogues with a flat neighbour list and per-window offsets.
 - Read sparse cells in bounded tiles and reuse Bragg predictions across raw recording slices.

@@ -110,6 +110,27 @@ def _entry_ids(keys: tuple, files: tuple, archive: np.lib.npyio.NpzFile, voxel: 
     return None
 
 
+def _solve_width(frozen: dict, columns: int, chunk: int) -> int:
+    """Budget additional float64 vectors, separately from the fixed operator and input slabs."""
+    n = len(frozen["inverse"])
+    per_column = 12 * 16 * n  # RHS, loop carry, preconditioned and final residuals, solution and work
+    budget = 2 << 30
+    cache = frozen.get("cache")
+    op = frozen["operator"]
+    if cache is not None:
+        # Cached forward and transpose can materialise source, pair and window vectors.
+        per_column += 32 * len(cache["pop"]) + 20 * len(cache["source"]) + 15 * len(op["centre"])
+    elif frozen.get("buckets"):
+        if op["nbr"].nbytes <= frozen["pair_bytes"]:
+            # Projected input and output per source. Only one transpose scratch column at a time.
+            per_column += 10 * len(op["pop"])
+            budget = 10 << 30
+    else:
+        # General operator gathers and scatters at most one tile of pairs at a time.
+        per_column += 48 * min(32768, op["nbr"].size) + 15 * chunk
+    return min(columns, max(1, budget // (8 * per_column)))
+
+
 def _uncertainty(
     group: h5py.Group, fit: dict, frozen: dict, use_dense: bool, probes: int, chunk: int, log: Callable
 ) -> tuple:
@@ -138,10 +159,10 @@ def _uncertainty(
         volumes = report.volume_report(x, cov)
         log(f"Coupled rank {cov['rank']} of {x.size} integrated moments")
     else:
-        normal, pre, wt = diagnostics._operators(frozen, chunk)
+        operators = diagnostics._operators(frozen, chunk)
         w = frozen["whitener"]
         # Whiten directly into the output. Keep complete individual probes
-        # contiguous within each slab so a solve can read one at a time.
+        # contiguous within each slab for bounded reads by the solve and diagnostics.
         whitened = None
         if samples is not None:
             block = min(32768, len(w))
@@ -157,18 +178,18 @@ def _uncertainty(
             # At zero the amplitude is the sole parameter of the retained template.
             contrast[:, np.asarray(frozen["operator"]["boundary"]), 1:] = 0
         group.attrs.update(chunk=chunk, probes=probes, relative_variance_se_bound=np.sqrt(2 / probes))
-        try:
-            variance = report.contrast_variance(contrast, normal, pre)
-            group.attrs["test_contrast_variance"] = float(variance[0])
-            sample = report.probe_diagonal({"x": safe}, normal, pre, wt, w.shape[:2], probes=probes, samples=whitened)
-            sd = np.sqrt(sample["variance"])
-            volumes = report.volume_report(x, sample)
-            group.attrs["solves_passed"] = True
-        except ArithmeticError as err:
+        width = _solve_width(frozen, probes + 1, chunk)
+        variance, sample = report._stage_probes(safe, contrast, operators, w.shape[:2], probes, whitened, width, log)
+        if variance is not None:
+            group.attrs["test_contrast_variance"] = variance
+        group.attrs["solves_passed"] = sample is not None
+        if sample is None:
             sd = np.full((len(x), 9), np.inf)
             volumes = report.volume_report(x, {"volume_variance": np.full(len(x), np.inf)})
-            group.attrs["solves_passed"] = False
-            log(f"Unresolved coupled uncertainty: {err}")
+            log("Unresolved coupled uncertainty: covariance PCG failed its convergence or relative residual test")
+        else:
+            sd = np.sqrt(sample["variance"])
+            volumes = report.volume_report(x, sample)
         _write_arrays(group, {"whitener": w, "inverse": frozen["inverse"]})
         if frozen.get("noise_whitener") is not None:
             _write_arrays(group, {"noise_whitener": frozen["noise_whitener"]})
