@@ -4614,3 +4614,77 @@ def test_trial_gain():
     assert is_zero((actual.dot(actual) + p).diff(t).subs(t, 0) - 2 * rho.dot(w * dl))
     lost = sum(i * sp.exp(-lam) * lam**i / sp.factorial(i) for i in range(2))
     assert is_zero(lost.diff(lam) - (1 - lam) * sp.exp(-lam))
+
+
+def test_box_cut():
+    """rf-box-cut from the ray chord, plane projection and Gaussian superlevel counts."""
+    r, a, h, x, y, d, z = sp.symbols("r a h x y d z", positive=True)
+    # Choose the target direction as polar axis. The other ray has unit length.
+    c = sp.Symbol("cos", real=True)
+    chord2 = (1 - c) ** 2 + 1 - c**2
+    assert is_zero((r - c) ** 2 + 1 - c**2 - (r - 1) ** 2 - r * chord2)
+    assert is_zero(chord2 - (1 - c**2) - (1 - c) ** 2)  # sine <= chord
+    # Plane normal along z, first point (x,0,h), in-plane separation (d,y).
+    ray = sp.Matrix([x, 0, h])
+    delta = sp.Matrix([d, y, 0])
+    cross = ray.cross(delta)
+    assert is_zero(cross.dot(cross) - h**2 * delta.dot(delta) - x**2 * y**2)
+    # Polarisation is the sum of two nonnegative squared transverse terms
+    # with weights in [0,1], plus the squared longitudinal component.
+    j, b = sp.symbols("j b", real=True)
+    v2 = 1 - c**2 - b**2
+    pol = (1 + j) * (1 - b**2) / 2 + (1 - j) * (1 - v2) / 2
+    assert is_zero(pol - c**2 - ((1 - j) * b**2 + (1 + j) * v2) / 2)
+    assert is_zero(pol - (1 - j) / 2 - (1 - j) * c**2 / 2 - j * (1 - b**2))
+    # A displacement of length a from a centre of length r.
+    assert is_zero(((r + a * c) ** 2 + a**2 * (1 - c**2) - r**2) / r**2 - 2 * a * c / r - (a / r) ** 2)
+    # Layer integral for one cell, then for all integer points allowed in the two intervals.
+    t, s, f, k = sp.symbols("t s f k", positive=True)
+    assert is_zero(sp.integrate(t * sp.exp(-(t**2) / 2), (t, d, sp.oo)) - sp.exp(-(d**2) / 2))
+    level = sp.sqrt(z**2 + y**2)
+    density = level * level.diff(y) * sp.exp(-(level**2) / 2)
+    upper = sp.integrate((s + k * y) * (f + k * y) * density, (y, 0, sp.oo))
+    assert is_zero(upper - sp.exp(-(z**2) / 2) * (s * f + sp.sqrt(sp.pi / 2) * (s + f) * k + 2 * k**2))
+    # f(t) with an arbitrary quadratic term. No assumption of a linear renderer.
+    f0, df, ddf, w, obs = sp.symbols("f0 df ddf w obs")
+    chi = (w * (f0 + t * df + t**2 * ddf - obs)) ** 2
+    assert is_zero(-chi.diff(t).subs(t, 0) - 2 * w**2 * (obs - f0) * df)
+
+
+def test_box_cut_code():
+    """Two frames, one distorted column and an anisotropic Gaussian."""
+    from anri.refine import recording
+
+    dx = np.zeros((5, 7))
+    dx[:, -1] = 0.5
+    geom = {
+        "det_trans": np.array([[0, 0, 1], [0, 1, 0], [1, 0, 0.0]]),
+        "beam_cen_shift": np.array([-2.0, -3.0, 0.0]),
+        "x_distance_shift": np.array([10.0, 0.0, 0.0]),
+        "k_in_lab": np.array([1.0, 0.0, 0.0]),
+        "wavelength": 1.0,
+        "pol_factor": 1.0,
+        "spatial": (dx, np.zeros_like(dx)),
+        "frame": {"R_L": np.eye(3), "R_A": np.eye(3)},
+    }
+    scan = {"det_shape": dx.shape, "omega": np.array([[0.0, 90.0]]), "monitor_scale": np.array([[2.0, 3.0]])}
+    system = {"centre": np.array([[-0.2, 0.6, 0.0]]), "wcov": np.diag([0.01, 0.0025, 0.0025])[None], "wrow": np.array([0])}
+    # Furthest corner (10, 7/2, 2), unit steps, plane distance 10.
+    # Rotate (-1/5,3/5) by 0 and 90 degrees, then add the incident unit ray.
+    y = sp.Symbol("y", positive=True)
+    total = 0
+    for r, m in [(1, 2), (1 / sp.sqrt(5), 3)]:
+        diameter = (100 + sp.Rational(49, 4) + 4) * y / (50 * sp.sqrt(r))
+        integrand = (1 + diameter) * (sp.Rational(3, 2) + diameter) * y * sp.exp(-(y**2) / 2)
+        total += m * sp.exp(-50 * (r - 1) ** 2) * min(35, sp.integrate(integrand, (y, 0, sp.oo)))
+    length = sp.sqrt(10) / 5
+    q = length + sp.Rational(1, 5)
+    u = 1 / sp.sqrt(10)
+    coefficients = total * q / (1 - q**2 / 2) ** 2 * sp.Matrix([1, u, u, u, 2 * u + u**2])
+    phi = (1 + sp.sqrt(5)) / 2
+    for cut, loss in [(0, 0), (1.5, 1 / sp.E), (2, phi**3 * sp.exp(-phi)), (3, 3)]:
+        actual = recording.cut_bound(system, dict(scan, cut=cut), geom, 2)
+        expected = np.array((loss * coefficients).evalf(30), float).T
+        # Fewer than 64 operations through rotation, range, LP, area and reduction.
+        # exp(-50(r-1)^2) has relative sensitivity 100 abs(r-1) to absolute range error.
+        np.testing.assert_allclose(actual, expected, **tol(expected.max() * (1 + 100 * (1 - 1 / np.sqrt(5))), 64))

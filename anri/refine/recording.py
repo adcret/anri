@@ -12,10 +12,95 @@ import numpy as np
 from anri.fwd import render
 from anri.fwd.render import make_row, render_phases, to_device
 from anri.geom.beam import beam_basis
-from anri.geom.gonio import nearest_omega
+from anri.geom.detector import detector_basis_vectors_lab
+from anri.geom.gonio import nearest_omega, scan_rotation
 from anri.io.imaged11 import recorded_moments, sorted_neighbourhoods
 from anri.maths.utils import float64
 from anri.refine import catalogue, reading
+
+
+@jax.jit
+def _box_cut(centre: jax.Array, sd: jax.Array, omega: jax.Array, scale: jax.Array, frame: dict,
+             beam: jax.Array, wavelength: float, pol: float, reach: float, kappa: float,
+             expansion: float, span: jax.Array, pixels: int) -> jax.Array:  # fmt: skip
+    """Envelope of all Gaussian cell weights, one scan row at a time (rf-box-cut)."""
+    unit = beam / jnp.linalg.norm(beam)
+    incident = jax.vmap(lambda angle: scan_rotation(frame, angle).T @ unit)(omega)
+
+    def one(args: tuple) -> jax.Array:
+        c, s = args
+        a = wavelength * s
+        r = jnp.linalg.norm(incident + wavelength * c, axis=1)
+        z = (r - 1) / a
+        h = 2 * a * expansion / jnp.sqrt(jnp.where(r > 0, r, 1))
+        count = span.prod() + jnp.sqrt(jnp.pi / 2) * span.sum() * h + 2 * h**2
+        area = jnp.where(r > 0, jnp.minimum(pixels, count), pixels)
+        mass = kappa * jnp.sum(scale * area * jnp.exp(-0.5 * z**2))
+        length = jnp.linalg.norm(c)
+        u = reach * s / length
+        q = wavelength * (length + reach * s)
+        p = jnp.maximum((1 - jnp.abs(pol)) / 2, jnp.maximum(0, 1 - q**2 / 2) ** 2)
+        features = jnp.array([1, u, u, u, 2 * u + u**2])
+        return jnp.where(p > 0, mass * jnp.minimum(1, q) * features / p, jnp.inf)
+
+    # Keep windows times frames bounded even for long scans.
+    return jax.lax.map(lambda pair: jax.vmap(one)(pair), (centre, sd))
+
+
+def cut_bound(system: dict, scan: dict, geom: dict, reach: float) -> np.ndarray:
+    """Absolute raw-cut bias bounds [windows, 5] before whitening (:eq:`rf-box-cut`).
+
+    Supply the fixed catalogue, its scan including the raw cut and optional
+    monitor_scale, and the reading geometry including any spatial offsets.
+    Group loss and selection of the catalogue are separate.
+    """
+    cut = int(scan.get("cut", 0))
+    result = np.zeros((len(system["centre"]), 5))
+    if not cut or not len(result):
+        return result
+    phi = (1 + np.sqrt(5)) / 2
+    kappa = {1: np.exp(-1.0), 2: phi**3 * np.exp(-phi)}.get(cut, float(cut))
+    shape = np.asarray(scan["det_shape"])
+    dx, dy = geom.get("spatial", (0.0, 0.0))
+    low = np.array([np.min(dy), np.min(dx)], float)
+    high = np.array([np.max(dy), np.max(dx)], float)
+    corners = np.where(list(np.ndindex(2, 2)), shape - 1 + high, low)
+    with float64():
+        det = (jnp.asarray(geom[k], jnp.float64) for k in ("det_trans", "beam_cen_shift", "x_distance_shift"))
+        slow, fast, origin = np.asarray(detector_basis_vectors_lab(*det))
+        steps = np.stack((slow, fast))
+        normal = np.cross(slow, fast)
+        height = abs(normal @ origin) / np.linalg.norm(normal)
+        distance2 = np.sum((origin + corners @ steps) ** 2, axis=1).max()
+        expansion = distance2 / (height * np.linalg.svd(steps, compute_uv=False).min())
+        frame = {k: np.asarray(geom["frame"][k], float) for k in ("R_L", "R_A")}
+        beam = np.asarray(geom["k_in_lab"], float)
+        omega = np.asarray(scan["omega"], float)
+        scale = np.broadcast_to(np.asarray(scan.get("monitor_scale", 1.0), float), omega.shape)
+        args = (
+            frame,
+            beam,
+            float(geom["wavelength"]),
+            float(geom["pol_factor"]),
+            float(reach),
+            float(kappa),
+            float(expansion),
+            1 + high - low,
+            int(shape.prod()),
+        )
+        rows = np.asarray(system["wrow"])
+        size = min(8192, 1 << (len(rows) - 1).bit_length())
+        width = min(128, size)
+        for start in range(0, len(rows), size):
+            stop = min(start + size, len(rows))
+            ids = np.arange(start, stop)
+            sd = np.sqrt(np.linalg.eigvalsh(system["wcov"][start:stop])[:, -1])
+            for row in np.unique(rows[start:stop]):
+                take = ids[rows[start:stop] == row]
+                padded = np.pad(take, (0, size - len(take)), mode="edge").reshape(-1, width)
+                block = _box_cut(system["centre"][padded], sd[padded - start], omega[row], scale[row], *args)
+                result[take] = np.asarray(block).reshape(-1, 5)[: len(take)]
+    return result
 
 
 @partial(jax.jit, static_argnames=("cut", "pixels_in_spot"))

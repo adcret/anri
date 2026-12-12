@@ -239,3 +239,18 @@ def test_raw_batches_compile_once(scan, record_property):
         hlo = recording._raw.lower(ids, *other).compile().as_text()
     record_property("recording_hlo_bytes", len(hlo))
     assert len(hlo) < 6_000_000
+
+
+def test_cut_bound_compile_once(record_property):
+    with float64():
+        frame = {"R_L": np.eye(3), "R_A": np.eye(3)}
+        args = (np.ones((2, 4)), np.arange(6.), np.ones(6), frame, np.array([1., 0., 0.]),
+                0.25, 1., 6., 1 / np.e, 5., np.ones(2), 128)
+        before = recording._box_cut._cache_size()
+        for value in (0.1, 0.2):
+            centre = np.full((2, 4, 3), value)
+            recording._box_cut(centre, *args).block_until_ready()
+        assert recording._box_cut._cache_size() - before <= 1
+        hlo = recording._box_cut.lower(centre, *args).compile().as_text()
+    record_property("cut_bound_hlo_bytes", len(hlo))
+    assert len(hlo) < 1_000_000

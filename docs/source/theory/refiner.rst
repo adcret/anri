@@ -864,7 +864,89 @@ spot of :math:`\sigma = 1` px.
 The bound falls as :math:`1/N` and the noise as :math:`1/\sqrt{N}`. Faint spots are therefore the ones whose cut bias
 can exceed their noise, by a factor this bound gives. The bound is tight in the worst case: light of one photon per
 cell over the whole box. For a soft box every cell is weighted by its window, :math:`\kappa_c\sum_p|\phi_p(f_p -
-m)|/(LP)_p`. The group rule
+m)|/(LP)_p`.
+
+**Reporting the cut in a map.** With ``--bound-cut`` use the recorded
+statistic :math:`T` as it stands. Do not assign a photon count to a
+censored cell or add predicted light to the record. For fixed windows and
+whitener :math:`B` fit the complete-light prediction :math:`f(x)` by
+minimising :math:`\|B(f(x)-T)\|^2`. This leaves a systematic error.
+For each box report an upper bound on the five absolute cut biases in
+:eq:`rf-round` units, separate from the noise. Include the frame scale
+:math:`m_j` of :eq:`rec-monitor`. For integer photon counts take the floor
+of the strict cut. At zero the loss vanishes. Above two use the looser
+bound :math:`c` since each count removed by the cut lies between zero and
+:math:`c`. Report the additional group bound separately, infinite for
+groups larger than one without information about neighbouring light.
+These are fixed-box bounds only. Selection of the box and propagation to
+estimated parameters are separate terms in the guarantee.
+
+**Summing over possible cells.** A bound from only the surviving pixels
+would miss precisely the cells at issue. The following envelope includes
+the whole detector, both branches and even masked pixels in the upper
+sum. For centre :math:`C`, largest principal window sd :math:`s`,
+wavelength :math:`l`, reach :math:`R`, incident unit vector :math:`b`
+and frame rotation :math:`Q_j`, put
+
+.. math::
+
+    a=ls,\quad r_j=\|b+l Q_j C\|,\quad z_j=(r_j-1)/a,\quad
+    u=Rs/\|C\|,\quad q=l(\|C\|+Rs).
+
+A ray :math:`v` in the box is a unit vector. Its distance from
+:math:`b+lQ_j C` is :math:`l\|g-C\|`, at most :math:`a` times the
+Mahalanobis distance. Its square is :math:`(1-r_j)^2+r_j\|v-e_j\|^2`,
+where :math:`e_j` is the direction of that target. Thus a Gaussian level
+of radius :math:`t\ge |z_j|` allows a ray diameter at most
+:math:`2a\sqrt{t^2-z_j^2}/\sqrt{r_j}`.
+
+Let :math:`D` be the longest range to the corners of the pixel-centre
+rectangle enlarged by the spatial offsets' extrema, :math:`h` the
+perpendicular detector distance and :math:`p` the smaller singular value
+of the two detector steps. By convexity all ranges are at most :math:`D`.
+Project a separation in the plane perpendicular to the first ray. This
+retains at least :math:`h/D` of its length (resolve along and across
+the ray's in-plane component). The projection is the second range times
+the sine of the angle, at most :math:`D` times the ray chord. Hence
+corrected pixel distances are at most :math:`D^2/(hp)` times that chord.
+For each axis put :math:`A_i=1+\max d_i-\min d_i` for the spatial offset
+:math:`d_i`. An interval of length :math:`w` holds at most :math:`1+w`
+integers. So the count at this level is at most
+:math:`\prod_i(A_i+H_j\sqrt{t^2-z_j^2})`, with
+:math:`H_j=2aD^2/(hp\sqrt{r_j})`.
+
+Integrate this count against :math:`t\exp(-t^2/2)\,dt` from
+:math:`|z_j|` to infinity. Each cell has contributed at least its
+truncated Gaussian weight. Substitute :math:`y=\sqrt{t^2-z_j^2}`.
+The zeroth, first and second moments of :math:`y\exp(-y^2/2)\,dy`
+are :math:`1,\sqrt{\pi/2},2`. Cap the count also at the full pixel
+count :math:`N` (use that alone at :math:`r_j=0`). Within reach,
+:math:`1/L\le\|b\times v\|\le\min(1,q)`. Polarisation is at least
+:math:`P_* = \max((1-|J|)/2, (1-q^2/2)_+^2)` for polarisation degree
+:math:`J`, since the sum of the two squared transverse components
+is :math:`1-(b\cdot v)^2` and :math:`b\cdot v\ge 1-q^2/2`.
+Finally :math:`\|g-C\|\le Rs` bounds each first feature, and expanding
+:math:`\|g\|^2` bounds the last. Thus componentwise
+
+.. math::
+    :label: rf-box-cut
+
+    |\Delta_{\rm cut}| \le
+    \kappa_c\frac{\min(1,q)}{P_*}(1,u,u,u,2u+u^2)
+    \sum_j m_j e^{-z_j^2/2}
+    \min\left(N,A_1 A_2+\sqrt{\pi/2}(A_1+A_2)H_j+2H_j^2\right).
+
+Report infinity if the polarisation lower bound vanishes at positive cut.
+The bound assumes the raw Poisson threshold in :eq:`rec-recorded`, with
+the supplied cut valid over the scan. A subtracted background, a varying
+threshold or nonstandard pixels require their own recording bounds.
+
+**Proof:** ``tests/theory/test_refiner.py::test_box_cut``,
+``tests/theory/test_refiner.py::test_box_cut_code``.
+
+**Code:** :func:`anri.refine.recording.cut_bound`.
+
+The group rule
 --------------
 
 Every kept neighbour of a kept pixel is in its group, so :math:`|G_p| \ge 1 +` (its kept neighbours) on every
@@ -3557,10 +3639,10 @@ would multiply their contribution to the normal by :math:`d` despite having iden
 Distinct windows that overlap still have the cross covariance of :eq:`rf-box-cov` when they share photons.
 
 The renderer also uses a finite patch of raw pixels and frames per source. Recentring that patch by rounding
-can exchange edge cells discontinuously. For complete counts, when an explicit absolute tolerance calls
+can exchange edge cells discontinuously. For complete counts and bounded cut bias, when an explicit absolute tolerance calls
 for further iterations after the noise-scaled mean step has converged, fix the patch origins for the remaining
 moment renders. Integrate the current moving peak on those cells. This removes changes of integration domain
-from the final step test. The finite patch omits light beyond its edges. For censored counts the
+from the final step test. The finite patch omits light beyond its edges. In the legacy deficit mode the
 moment and recording-deficit renders both centre their raw patches on the current model.
 
 Sum :eq:`rf-window-block` over the lit entries :math:`\mathcal N_i` in the same row and branch whose starting
@@ -3675,13 +3757,13 @@ all cross terms.
 The three tangents of :math:`\theta` with respect to :math:`a` give all nine deformation
 columns, since :math:`\partial a_i/\partial F_{mn}=\delta_{im}(g_j)_n`.
 Choose each raw integration patch at the trial mean and hold its integer origins fixed in
-the derivative. For complete counts retain the accepted patch once the proposed mean step is
+the derivative. For complete counts and bounded cut bias retain the accepted patch once the proposed mean step is
 within one local standard deviation. Dropping and adding boundary pixels can produce a
 finite jump for an arbitrarily small step. After a rejection with moving origins,
 retry the trial in the patch used to compute the derivative. Retain that patch if it
 restores descent. Its value at the switch is identical. This
 keeps a sharp peak inside the integration patch during large moves and removes changes of
-quadrature domain during the final convergence check. For censored counts the direction
+quadrature domain during the final convergence check. In the legacy deficit mode the direction
 conditions on the current deficit. Recompute the deficit at each trial with both raw
 renders centred on the trial mean. The measurement windows stay fixed.
 Re-render the proposed integrated moments, halve the step until the squared whitened residual
@@ -3784,6 +3866,17 @@ the deficit. Check it with that deficit held. A difference with the
 full trial can also include the patch jump in :eq:`rf-outer-patch`.
 
 **Proof:** ``tests/theory/test_refiner.py::test_trial_gain``.
+
+With ``--bound-cut`` use :math:`L\equiv0` throughout, including the
+count-only volume initialisation and the same patch retry as for complete
+counts. Thus :eq:`rf-trial-gain` gives the actual first derivative on a
+smooth patch, with stationary equation :math:`f'^TB^TB(f-T)=0` on free
+coordinates. A finite trial may still cross a patch or volume boundary.
+The legacy deficit path remains the default for comparison. Its two
+slopes generally disagree. Adding the unconditional missing expectation
+of :eq:`rec-expected` is different from the indexer's conditional
+expectation in :eq:`lik-censored`. A moment square with that addition
+has no EM ascent guarantee.
 
 **Rebuilding a measurement.** Let :math:`N` denote the sparse cell counts, :math:`L`
 the linear reading in a particular catalogue (including the LP correction and feature
@@ -3954,11 +4047,11 @@ second matrix; the factor on a shared mode from :math:`\matr{M}\vec{u} = (\lambd
 characteristic determinant for :math:`\matr{C} = c\matr{D}` on three unknowns; the modal step solved from
 :math:`(\lambda + \mu)d = \beta` and its gain; the step counts in rationals; all symbolic or exact).
 
-**The curvature term.** Without the cut, a window's prediction is a sum over its pairs, each a function of one
+**The curvature term.** Without a deficit correction, a window's prediction is a sum over its pairs, each a function of one
 population's sixteen unknowns (:eq:`rf-map-operator`, :eq:`rf-response`). So :math:`\matr{C}` has no entries between
 populations: it is block diagonal, and the Hessian :math:`\matr{H} - \matr{C}` differs from :math:`\matr{H}` only in
 the sixteen by sixteen blocks (each block's residual still depends on every population in its windows). With the
-cut the deficit depends on the summed light of all populations in a cell, and this does not hold. For a direction
+legacy correction the deficit depends on the summed light of all populations in a cell, and this does not hold. For a direction
 :math:`\vec{u}` write :math:`\vec{k}(\vec{u}) = \sum_{ab}u_a u_b\,\partial_a\partial_b\vec{\varphi}`, and
 :math:`\matr{P}_\perp = \matr{1} - \matr{G}\matr{H}^{-1}\matr{G}^T`. At a correctly specified solution inside the
 domain, for any fixed working weights, the residual is :math:`\matr{P}_\perp\vec{\epsilon}` to first order in the
