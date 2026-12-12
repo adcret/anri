@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stream the map refiner’s normal products in bounded batches of window-entry pairs and reuse each Gaussian factorisation for the mass, shift and scatter.
 - Batch motor tables and lit-source rendering. Store large map catalogues with a flat neighbour list and per-window offsets.
 - Read sparse cells in bounded tiles and reuse Bragg predictions across raw recording slices.
+- Page large neighbour lists and cell noise samples through temporary files. Release the previous rendered state before each trial. Keep PCG dot products representable during the delayed stopping test.
 
 - The map refiner renders 1024 lit sources per batch by default (`--batch`, was 32). On the 317-population bed on an A100: 1.43 s per outer step instead of 9.7 s, 0.26 GB more device memory, chi2 the same to the run-to-run spread of GPU summation order (bitwise equal between runs with `XLA_FLAGS=--xla_gpu_deterministic_ops=true`).
 

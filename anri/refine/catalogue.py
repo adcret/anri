@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from functools import partial
+from tempfile import SpooledTemporaryFile
 
 import jax
 import jax.numpy as jnp
@@ -304,10 +305,22 @@ def lit_entries(entries: dict, sources: dict, hkls: ArrayLike, f2: ArrayLike, om
                                        mu.reshape(-1, 3)[pick[kept]], cov.reshape(-1, 3, 3)[pick[kept]]))
     if not chunks:
         return empty
-    row_id, src, mass, mean, cov = map(np.concatenate, zip(*chunks))
+    # Sort just the keys. Copy each batch's large moment columns directly
+    # to their final positions, releasing that batch as it goes.
+    row_id, src, mass = (np.concatenate([part[k] for part in chunks]) for k in range(3))
     use = np.flatnonzero(mass > min_mass * maximum[src])
     use = use[np.lexsort((src[use], row_id[use]))]
-    return {"row": row_id[use], "src": src[use].astype(np.int32), "mass": mass[use], "mean": mean[use], "cov": cov[use]}
+    target = np.full(len(src), -1, np.int32)
+    target[use] = np.arange(len(use), dtype=np.int32)
+    mean, cov = np.empty((len(use), 3)), np.empty((len(use), 3, 3))
+    end = len(src)
+    while chunks:
+        _, _, _, mu, covariance = chunks.pop()
+        index = target[end - len(mu):end]
+        keep = index >= 0
+        mean[index[keep]], cov[index[keep]] = mu[keep], covariance[keep]
+        end -= len(mu)
+    return {"row": row_id[use], "src": src[use], "mass": mass[use], "mean": mean, "cov": cov}
 
 
 def windows(lit: dict, sources: dict, rel_width: float, merge: float = 0.25) -> dict:
@@ -365,7 +378,27 @@ def _neighbours(lit: dict, sources: dict, windows: dict, reach: float) -> dict:
     group = 2 * np.asarray(lit["row"], np.int64) + np.asarray(sources["branch"])[lit["src"]]
     wgroup = 2 * windows["wrow"].astype(np.int64) + windows["wbranch"]
     counts = np.zeros(len(c), np.int64)
-    parts = []
+    # Roll large catalogues onto temporary storage as the queries finish.
+    # This avoids keeping two copies of all pairs during concatenation.
+    with SpooledTemporaryFile(max_size=_NEIGHBOUR_BYTES) as file:
+        for part in _neighbour_blocks(mean, group, c, w, wgroup, reach, counts):
+            file.write(part.tobytes())
+        size = file.tell()
+        file.seek(0)
+        if size > _NEIGHBOUR_BYTES:
+            nbr = np.memmap(file, dtype=np.int32, mode="r+", shape=(size // 4,))
+        else:
+            nbr = np.frombuffer(file.read(), np.int32).copy()
+    return {"ptr": np.r_[0, counts.cumsum()], "nbr": nbr}
+
+
+_NEIGHBOUR_BYTES = 512 << 20
+_DENSE_SLOTS = 2**18
+
+
+def _neighbour_blocks(mean: np.ndarray, group: np.ndarray, c: np.ndarray, w: np.ndarray, wgroup: np.ndarray,
+                      reach: float, counts: np.ndarray) -> Iterator[np.ndarray]:
+    """Fill counts and yield the ordered neighbours of complete window blocks."""
     # Separate scan rows and branches by more than any query diameter
     # in a fourth coordinate. A block can span many groups, or part of one.
     order = np.argsort(group, kind="stable")
@@ -398,8 +431,7 @@ def _neighbours(lit: dict, sources: dict, windows: dict, reach: float) -> dict:
             delta = (whiten[i] @ (mean[j] - c[start + i])[..., None])[..., 0]
             use = np.einsum("ij,ij->i", delta, delta) <= reach**2
             counts[start + a:start + b] = np.bincount(i[use] - a, minlength=b - a)
-            parts.append(j[use].astype(np.int32))
-    return {"ptr": np.r_[0, counts.cumsum()], "nbr": np.concatenate(parts) if parts else np.empty(0, np.int32)}
+            yield j[use].astype(np.int32)
 
 
 def _width(system: dict) -> int:
@@ -450,6 +482,6 @@ def assemble(reference_ubi: ArrayLike, entries: dict, hkls: ArrayLike, f2: Array
     measurement = windows(lit, source, rel_width, merge)
     pairs = _neighbours(lit, source, measurement, reach + 1)
     n = len(measurement["centre"])
-    if n * int(np.max(np.diff(pairs["ptr"]), initial=0)) <= 2**18:
+    if n * int(np.max(np.diff(pairs["ptr"]), initial=0)) <= _DENSE_SLOTS:
         pairs = {"nbr": _dense_rows(pairs, np.arange(n))}
     return {**source, **lit, **measurement, **pairs}
