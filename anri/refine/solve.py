@@ -429,7 +429,7 @@ def refine_map(
     max_outer: int = 50,
     min_mass: float = 1e-7, etacut: float = 0.2, batch: int = 1024, chunk: int = 256,
     block_size: int = 4096, delay: int = 10, max_iter: int = 2000, chunks: Iterable | Callable[[], Iterable] | None = None,
-    log: Callable | None = None, cache_bytes: int = 256 << 20, response: str = "rendered",
+    log: Callable | None = None, cache_bytes: int = 256 << 20, pair_bytes: int = 0, response: str = "rendered",
     return_linearisation: bool = False, rebuild_after: int = 0, probes: int = 0,
 ) -> dict:  # fmt: skip
     """Refine one renderer node per indexed population against complete or recording-corrected statistics.
@@ -459,6 +459,9 @@ def refine_map(
     ``cache_bytes`` budgets the frozen pair coefficients, window normalisations and grouped
     Cholesky factors. Index arrays, source projections and kernel workspace are additional.
     Zero selects the streaming operator with population-block preconditioning.
+    Positive ``pair_bytes`` sets the device residency limit for the CSR neighbour list
+    and enables fused rendered products on supported NVIDIA GPUs when the cache does
+    not fit. Pages and workspaces are additional. Zero keeps the original operator.
     With return_linearisation, the additional linearisation field holds the final operator,
     anchor, undamped metric, whitener, population-block inverse and optional pair cache, and
     the noise whitener U with U^T U = W V W for the sandwich covariance (:eq:`rf-sandwich-floor`). With positive
@@ -508,7 +511,7 @@ def refine_map(
                                 begin=begin, report=report, reach=reach, epsilon=epsilon, tolerance=tolerance,
                                 batch=batch, chunk=chunk, block_size=block_size, delay=delay, max_iter=max_iter,
                                 max_outer=limit, initial_x=initial_x, initial_mean=initial_mean,
-                                initial_metric=initial_metric, cache_bytes=cache_bytes,
+                                initial_metric=initial_metric, cache_bytes=cache_bytes, pair_bytes=pair_bytes,
                                 response=response, return_linearisation=return_linearisation, probes=probes)[0]
         if not rebuild_after:
             break
@@ -544,7 +547,7 @@ def _fit_catalogue(
     system: dict, entries: dict, scan: dict, geom: dict, stats: ArrayLike | None, var: ArrayLike | None,
     chunks: Iterable | None, *, begin: float, report: Callable, reach: float, epsilon: float, tolerance: float | None,
     batch: int, chunk: int, block_size: int, delay: int, max_iter: int, max_outer: int,
-    initial_mean: ArrayLike | None = None, cache_bytes: int = 256 << 20, response: str = "rendered",
+    initial_mean: ArrayLike | None = None, cache_bytes: int = 256 << 20, pair_bytes: int = 0, response: str = "rendered",
     deadline: float | None = None, return_linearisation: bool = False, initial_x: ArrayLike | None = None,
     initial_metric: ArrayLike | None = None, probes: int = 0, trace: Callable | None = None,
 ) -> tuple:  # fmt: skip
@@ -564,12 +567,14 @@ def _fit_catalogue(
         raise ValueError("no lit measurement windows in the scan")
     if not isinstance(cache_bytes, (int, np.integer)) or cache_bytes < 0:
         raise ValueError("cache_bytes must be a nonnegative integer")
+    if not isinstance(pair_bytes, (int, np.integer)) or pair_bytes < 0:
+        raise ValueError("pair_bytes must be a nonnegative integer")
     if response not in ("unit", "rendered"):
         raise ValueError("response must be rendered or unit")
     exact = response == "rendered"
     with float64():
         plan = _render_plan(system, omega, dty, batch)
-        operator = refmap._arrays(system, chunk)
+        operator = refmap._arrays(system, chunk, pair_bytes)
         sources = {**jax.device_put({k: system[k] for k in ("refl", "branch")}),
                    "g0": operator["g0"], "pop": operator["pop"]}
         ent, h, f = _phase_jax(entries, scan["hkls"], scan["f2"])
@@ -623,7 +628,13 @@ def _fit_catalogue(
             members, triangle, slots, tiles = domains
             members, triangle, tiles = jax.device_put((members, triangle, tiles))
         if indices is None:
-            report("PCG streams window responses with one block per population")
+            buckets = refmap._pair_plan(system) if pair_bytes and exact else None
+            if buckets:
+                operator["buckets"] = buckets
+                layout = "paged" if "load" in operator else "resident"
+                report(f"PCG fuses rendered responses in {len(buckets)} width buckets with {layout} indices")
+            else:
+                report("PCG streams window responses with one block per population")
         else:
             blocks = f"{len(members)} blocks of up to {members.shape[1]} populations" if domains is not None else (
                 "one block per population"
@@ -874,7 +885,7 @@ def _fit_catalogue(
             # At zero the only nonzero column is the template amplitude.
             known = known.at[:, 0].set(determined | ((x[:, 0] == 0) & (normal[:, 0, 0] > 0)))
         physical = _read_physical(x, known)
-        fit = {
+        fit: dict = {
             **physical, "x": x, "render_mean": state, "locally_determined": determined,
             "flagged": state_invalid | ~determined, "null_directions": nulls, "discarded_features": feature_nulls,
             "local_mean_sd": mean_sd, "template_metric": operator.get("metric_offset", 0) + anchor[:, 9:],
@@ -894,11 +905,14 @@ def _fit_catalogue(
             normal.block_until_ready()
             del operator["spans"], operator["load"]
             operator["nbr"] = system["nbr"]
+        buckets = operator.pop("buckets", None)
         if return_linearisation:
             fit["linearisation"] = {"operator": operator, "anchor": anchor, "metric": metric, "whitener": w,
                                     "noise_whitener": _noise_whitener(w, var),
                                     "noise_samples": samples,
                                     "inverse": inverse, "cache": cache}
+            if pair_bytes:
+                fit["linearisation"].update(pair_bytes=pair_bytes, buckets=buckets)
         return fit, (operator, anchor, metric)
 
 

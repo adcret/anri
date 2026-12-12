@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional `--pair-bytes` for map refinement sets the device residency limit for neighbour indices
+  and enables fused float64 normal products on supported NVIDIA GPUs when rendered responses stream.
+
 - Map refinement reports each population's fitted volume, coupled standard deviation and one-sided
   5% empty flag in the stage file and diagnostic maps. The optional `--rebuild-after` re-reads the
   sparse cells when the fitted catalogue changes and records the history of each measurement.

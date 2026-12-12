@@ -47,9 +47,12 @@ def _operators(frozen: dict, chunk: int) -> tuple:
     n = len(inverse)
     if frozen.get("cache") is None:
         op = frozen["operator"]
-        if "ptr" in op and op["nbr"].nbytes > refmap._RESIDENT:
+        budget = frozen.get("pair_bytes", 0)
+        if "ptr" in op and op["nbr"].nbytes > (budget or refmap._RESIDENT):
             with float64():
-                op = refmap._arrays(op, chunk)
+                op = refmap._arrays(op, chunk, budget)
+        if frozen.get("buckets"):
+            op = {**op, "buckets": frozen["buckets"]}
         args = {"anchor": frozen["anchor"], "system": op}
         normal = bind(partial(_streamed_normal, chunk=chunk), w, **args)
         transpose = bind(partial(refmap.transpose, n_populations=n, chunk=chunk), **args)

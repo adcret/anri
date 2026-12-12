@@ -187,7 +187,8 @@ def refine(
     reach: float = 6, merge: float = 0.25, tolerance: float | None = None, epsilon: float = 0.1,
     max_outer: int = 50, rebuild_after: int = 0, min_mass: float = 1e-7, etacut: float = 0.2, cut: float = 0,
     pixels_in_spot: int = 1, response: str = "rendered", batch: int = 1024, chunk: int = 256,
-    block_size: int = 4096, sparse_chunk: int = 32768, cache_bytes: int = 256 << 20, delay: int = 10, max_iter: int = 2000,
+    block_size: int = 4096, sparse_chunk: int = 32768, cache_bytes: int = 256 << 20, pair_bytes: int = 0,
+    delay: int = 10, max_iter: int = 2000,
     window: tuple = (3, 7, 7), intensity_scale: float = 1.0, dense_bytes: int = 256 << 20,
     probes: int = 32, check: bool = False, command: str | None = None, origin: dict | None = None,
     log: Callable = lambda msg: None,
@@ -228,6 +229,10 @@ def refine(
         Maximum pixel records per HDF5 read from the sparse file.
     cache_bytes
         Budget in bytes for cached pair coefficients and grouped factors. Zero streams.
+    pair_bytes
+        Device residency limit for CSR neighbour indices. Positive enables fused rendered
+        products on supported NVIDIA GPUs when the cache does not fit. Zero keeps the
+        original operator. Allow separate memory for pages and source projections.
     delay, max_iter
         Delayed decrement look-ahead and maximum inner PCG iterations.
     window
@@ -247,7 +252,7 @@ def refine(
     options, sources, parameter_file = params.record(refine, locals(), origin, skip=_INPUTS)
     if rel_width is None or not np.isfinite(rel_width) or rel_width <= 0:
         raise ValueError("supply a finite positive rel_width from the measured peak widths")
-    if min(batch, chunk, block_size, sparse_chunk, probes) < 1 or min(cache_bytes, dense_bytes) < 0:
+    if min(batch, chunk, block_size, sparse_chunk, probes) < 1 or min(cache_bytes, pair_bytes, dense_bytes) < 0:
         raise ValueError(
             "batch, chunk, block_size, sparse_chunk and probes must be positive and byte budgets nonnegative"
         )
@@ -323,10 +328,18 @@ def refine(
         rendered = response == "rendered"
         trial = (30 if rendered else 13) * 8 * sizes["lit_entries"]
         resident = catalogue_bytes
-        if "ptr" in system and system["nbr"].nbytes > refmap._RESIDENT:
+        paged = "ptr" in system and system["nbr"].nbytes > (pair_bytes or refmap._RESIDENT)
+        if paged:
             offsets = system["ptr"][::chunk]
             maximum = int(np.diff(offsets, append=sizes["live_pairs"]).max())
             resident += 4 * (refmap._PAGE + maximum) - system["nbr"].nbytes
+        if pair_bytes and rendered and not cached:
+            buckets = refmap._pair_plan(system)
+            if buckets:
+                # One int32 per window. Paged products project inline without per-source scratch.
+                resident += 4 * sizes["windows"] + (0 if paged else 208 * sizes["sources"])
+            log(f"Neighbour indices {system['nbr'].nbytes} bytes, residency limit {pair_bytes} bytes, "
+                f"{len(buckets or {})} fused width buckets")
         fit_bytes = (
             resident + trial
             + (2 * 25 + 6 * 5) * 8 * sizes["windows"]
@@ -366,6 +379,7 @@ def refine(
         delay=delay,
         max_iter=max_iter,
         cache_bytes=cache_bytes,
+        pair_bytes=pair_bytes,
         response=response,
         probes=probes,
         log=log,
