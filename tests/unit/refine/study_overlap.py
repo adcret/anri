@@ -103,6 +103,12 @@ def run(work, label):
             if a == b:
                 continue
             grid = jax.device_put(reading._row_grid(operator["centre"][a:b], operator["wcov"][a:b], wbranch[a:b], reach))
+            # This small dense study needs all of a cell's slots simultaneously.
+            ptr, ids = map(np.asarray, grid[3])
+            width = np.diff(ptr).max()
+            slot = ptr[:-1, None] + np.arange(width)
+            table = np.where(slot < ptr[1:, None], ids[np.minimum(slot, len(ids) - 1)], -1)
+            grid = (*grid[:3], jax.device_put(table), *grid[4:])
             for block in reading._cell_blocks(parts, 128):
                 ids, terms, count = _slots(jnp.asarray(block), geo, grid, np.float64(reach**2))
                 ids = jnp.where(ids >= 0, ids + a, -1)

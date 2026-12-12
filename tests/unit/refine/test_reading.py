@@ -235,3 +235,17 @@ def test_cell_probes_sum_signed_single_cell_readings():
         again = reading.map_statistics([(s[:2], f[:2], om[:2], row[:2], count[:2]), (s[2:], f[2:], om[2:], row[2:], count[2:])],
                                        geom, system, 1, 6.0, 3, probes=7, seed=3)[2]
     np.testing.assert_allclose(again, noise, rtol=1e-12, atol=1e-12 * np.abs(noise).max())
+
+
+def test_probe_tile_compiles_once(record_property):
+    system = _system()
+    grid = reading._row_grid(system["centre"], system["wcov"], system["wbranch"], 6)
+    with float64():
+        args = (_geom(), grid, np.float64(36), np.ones((32, 4)))
+        before = reading._read_block._cache_size()
+        for value in (1., 2.):
+            reading._read_block(np.full((5, 32), value), *args).block_until_ready()
+        assert reading._read_block._cache_size() - before <= 1
+        hlo = reading._read_block.lower(np.ones((5, 32)), *args).compile().as_text()
+    record_property("reading_hlo_bytes", len(hlo))
+    assert len(hlo) < 1_000_000

@@ -70,11 +70,15 @@ def _row_grid(centre: np.ndarray, wcov: np.ndarray, branch: np.ndarray, reach: f
         entries.append(idx.astype(np.int32))
     key = np.concatenate(keys)
     order = np.argsort(key, kind="stable")
-    unique, first, count = np.unique(key[order], return_index=True, return_counts=True)
-    slot = np.arange(len(order)) - np.repeat(first, count)
+    unique, first = np.unique(key[order], return_index=True)
     nk = _capacity(len(unique))
-    table = np.full((nk, _capacity(count.max())), -1, np.int32)
-    table[np.repeat(np.arange(len(unique)), count), slot] = np.concatenate(entries)[order]
+    # Compressed buckets. A single crowded bin must not multiply every
+    # cell's work (and every sign probe) by the longest candidate list.
+    ptr = np.full(nk + 1, len(order), np.int64)
+    ptr[:len(first)] = first
+    ids = np.full(_capacity(len(order)), -1, np.int32)
+    ids[:len(order)] = np.concatenate(entries)[order]
+    table = ptr, ids
     keys_padded = np.concatenate((unique, (1 << 62) + np.arange(nk - len(unique), dtype=np.int64)))
     pad = _capacity(len(centre)) - len(centre)
     return (
@@ -101,20 +105,19 @@ def _terms(
     return jnp.concatenate((total * f, variance * (f[i] * f[j])))
 
 
-def _segment(ids: jax.Array, terms: jax.Array, n: int, pairwise: bool) -> jax.Array:
-    if pairwise:
-        # Sorted runs let a binary scan sum each window's cells (rf-round R3).
-        order = jnp.argsort(ids)
-        ids, terms = ids[order], terms[order]
+def _segment(ids: jax.Array, terms: jax.Array, n: int) -> jax.Array:
+    # Sorted runs let a binary scan sum each window's cells (rf-round R3).
+    order = jnp.argsort(ids)
+    ids, terms = ids[order], terms[order]
 
-        def combine(left: tuple, right: tuple) -> tuple:
-            i, a = left
-            j, b = right
-            return j, jnp.where((i == j)[..., None], a + b, b)
+    def combine(left: tuple, right: tuple) -> tuple:
+        i, a = left
+        j, b = right
+        return j, jnp.where((i == j)[..., None], a + b, b)
 
-        _, terms = jax.lax.associative_scan(combine, (ids, terms))
-        end = jnp.append(ids[1:] != ids[:-1], True)
-        ids = jnp.where(end, ids, -1)
+    _, terms = jax.lax.associative_scan(combine, (ids, terms))
+    end = jnp.append(ids[1:] != ids[:-1], True)
+    ids = jnp.where(end, ids, -1)
     return jax.ops.segment_sum(terms, ids, n)
 
 
@@ -160,17 +163,35 @@ def _read_block(
     xyz = jnp.clip(jnp.floor((g - origin) / edge + 1), 0, _SIDE - 1).astype(jnp.int64)
     key = _key(xyz, branch_of(ray, geom))
     pos = jnp.minimum(jnp.searchsorted(keys, key), keys.size - 1)
-    ids = jnp.where((keys[pos] == key)[:, None], table[pos], -1)
-    safe = jnp.maximum(ids, 0)
-    windows = jax.vmap(_terms, (None, None, None, 0, 0, None))
-    cells = jax.vmap(windows, (0, 0, 0, 0, 0, None))
-    terms = cells(g, v, count, centre[safe], whitener[safe], reach2)
-    if signs is not None:
-        # rf-cell-probes: each cell's photons a / N, scaled by sqrt(N) and a sign per probe, into every window it reaches.
-        scale = jax.lax.rsqrt(jnp.where(count > 0, count, 1.0))[:, None, None, None]
-        sample = terms[..., :5, None] * scale * signs[:, None, None, :]
-        terms = jnp.concatenate((terms, sample.reshape(*terms.shape[:2], -1)), axis=-1)
-    return _segment(ids.ravel(), terms.reshape(-1, terms.shape[-1]), centre.shape[0], slow.size > 10_000)
+    ptr, table_ids = table
+    begin = ptr[pos]
+    lengths = jnp.where((keys[pos] == key) & (count > 0), ptr[pos + 1] - begin, 0)
+    ends = jnp.cumsum(lengths)
+    n = len(centre)
+    probes = 0 if signs is None else signs.shape[1]
+    cols = 20 + 5 * probes
+    size = min(len(slow) * n, 65536, max(1, (1 << 22) // cols))
+    lane = jnp.arange(size)
+
+    def visit(i: jax.Array, total: jax.Array) -> jax.Array:
+        pair = i * size + lane
+        cell = jnp.minimum(jnp.searchsorted(ends, pair, side="right"), len(slow) - 1)
+        offset = pair - (ends[cell] - lengths[cell])
+        slot = jnp.minimum(begin[cell] + offset, len(table_ids) - 1)
+        ids = jnp.where(pair < ends[-1], table_ids[slot], -1)
+        safe = jnp.maximum(ids, 0)
+        terms = jax.vmap(_terms, (0, 0, 0, 0, 0, None))(
+            g[cell], v[cell], count[cell], centre[safe], whitener[safe], reach2
+        )
+        if signs is not None:
+            scale = jax.lax.rsqrt(jnp.where(count[cell] > 0, count[cell], 1.0))
+            sample = terms[:, :5, None] * scale[:, None, None] * signs[cell, None, :]
+            terms = jnp.concatenate((terms, sample.reshape(size, -1)), axis=-1)
+        if len(slow) > 10_000:
+            return total + _segment(ids, terms, n)
+        return total.at[jnp.where(ids >= 0, ids, n)].add(terms, mode="drop")
+
+    return jax.lax.fori_loop(0, (ends[-1] + size - 1) // size, visit, jnp.zeros((n, cols), g.dtype))
 
 
 def _row_chunks(chunks: Iterable[tuple], n_rows: int) -> Iterator[tuple]:
@@ -223,8 +244,8 @@ def _cell_blocks(parts: Iterable[tuple], size: int) -> Iterator[np.ndarray]:
         yield block
 
 
-def _add_partial(stack: list, current: jax.Array) -> None:
-    """Binary carry: combine equally deep sums on the device."""
+def _add_partial(stack: list, current: jax.Array | np.ndarray) -> None:
+    """Combine equally deep sums by binary carry."""
     for level, previous in enumerate(stack):
         if previous is None:
             stack[level] = current
@@ -234,7 +255,7 @@ def _add_partial(stack: list, current: jax.Array) -> None:
     stack.append(current)
 
 
-def _total(stack: list) -> jax.Array:
+def _total(stack: list) -> jax.Array | np.ndarray:
     return reduce(add, (part for part in stack if part is not None))
 
 
@@ -260,8 +281,8 @@ def map_statistics(
     They have shapes [windows, 5] and [windows, 5, 5], both float64. The covariance
     assumes independent Poisson cells and returns the diagonal window blocks of :eq:`rf-box-cov`.
 
-    Cell blocks are padded. Dense hash buckets use smaller fixed blocks to bound the number of
-    candidate pairs in flight. Row sums stay on device until their single final transfer.
+    Cell blocks are padded. Candidate pairs stream through bounded tiles of the occupied
+    hash buckets. Row sums stay on device until their single final transfer.
 
     With ``probes`` > 0 a third output [windows, 5, probes] holds noise samples whose covariance is the full
     covariance of the statistics, between windows that share cells too (:eq:`rf-cell-probes`); the signs are
@@ -282,6 +303,13 @@ def map_statistics(
     branch = branch.astype(np.int32, copy=False)
 
     # Carry pairs of equally deep block sums, also for rows revisited later in the stream.
+    stats = np.zeros((len(rows), 5))
+    var = np.zeros((len(rows), 5, 5))
+    noise = np.zeros((len(rows), 5, probes))
+    i, j = _UPPER
+    # Keep the first visit in the output itself. Only revisited rows need
+    # additional partial sums on the host.
+    seen = np.zeros(n_rows, bool)
     stacks: dict[int, list] = {}
     with float64():
         reading: dict = {
@@ -294,26 +322,23 @@ def map_statistics(
             if a == b:
                 continue
             grid = jax.device_put(_row_grid(centres[a:b], covs[a:b], branch[a:b], reach))
-            size = min(block_size, max(1, 65536 // grid[3].shape[1]))
             stack: list = []
-            if probes:
-                size = max(1, min(size, (1 << 22) // (grid[3].shape[1] * (20 + 5 * probes))))
-            for block in _cell_blocks(parts, size):
+            for block in _cell_blocks(parts, block_size):
                 signs = cell_signs(block[0], block[1], block[2], r, probes, seed) if probes else None
                 _add_partial(stack, _read_block(block, reading, grid, np.float64(reach**2), signs))
             # A row contiguous in the file retains only its final sum. A revisited row
             # keeps a second binary tree over visits, irrespective of how chunks were split.
-            _add_partial(stacks.setdefault(r, []), _total(stack))
-
-        stats = np.zeros((len(rows), 5))
-        var = np.zeros((len(rows), 5, 5))
-        noise = np.zeros((len(rows), 5, probes))
-        i, j = _UPPER
-        for r, stack in stacks.items():
-            a, b = bounds[r : r + 2]
-            total = np.asarray(_total(stack))[: b - a]
-            stats[a:b] = total[:, :5]
-            var[a:b, i, j] = var[a:b, j, i] = total[:, 5:20]
+            current = np.asarray(_total(stack))[: b - a]
+            if seen[r]:
+                if r not in stacks:
+                    first = np.column_stack((stats[a:b], var[a:b, i, j], noise[a:b].reshape(b - a, -1)))
+                    stacks[r] = [first]
+                _add_partial(stacks[r], current.copy())
+                current = _total(stacks[r])
+            seen[r] = True
+            stats[a:b] = current[:, :5]
+            var[a:b, i, j] = var[a:b, j, i] = current[:, 5:20]
             if probes:
-                noise[a:b] = total[:, 20:].reshape(-1, 5, probes)
-    return (stats, var, noise) if probes else (stats, var)
+                noise[a:b] = current[:, 20:].reshape(-1, 5, probes)
+
+        return (stats, var, noise) if probes else (stats, var)

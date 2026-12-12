@@ -223,3 +223,19 @@ def test_frame_chunks_match_whole_rows(scan, corrections):
     np.testing.assert_allclose(chunked, whole, rtol=0, atol=1e-12 * scale)
     np.testing.assert_allclose(share, whole_share, rtol=0, atol=1e-12)
     np.testing.assert_allclose(loss, whole, rtol=0, atol=1e-12 * scale)
+
+
+def test_raw_batches_compile_once(scan, record_property):
+    bed, _, args = scan
+    with float64():
+        ent, h, f = to_device(bed["entries"], args["hkls"], args["f2"])
+        motors = recording.render._row_arrays(args["omega"][:1], args["dty"][:1])
+        other = (np.zeros(2, np.int32), ent, h, f, args["geom"], motors, args["window"], args["det_shape"])
+        before = recording._raw._cache_size()
+        ids = np.arange(32, dtype=np.int32).reshape(2, 16)
+        for live in (29, 32):
+            jax.block_until_ready(recording._raw(np.where(ids < live, ids, -1), *other))
+        assert recording._raw._cache_size() - before <= 1
+        hlo = recording._raw.lower(ids, *other).compile().as_text()
+    record_property("recording_hlo_bytes", len(hlo))
+    assert len(hlo) < 6_000_000

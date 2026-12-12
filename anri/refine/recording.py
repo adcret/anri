@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from functools import partial
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from anri.fwd import render
 from anri.fwd.render import make_row, render_phases, to_device
+from anri.geom.beam import beam_basis
+from anri.geom.gonio import nearest_omega
 from anri.io.imaged11 import recorded_moments, sorted_neighbourhoods
 from anri.maths.utils import float64
-from anri.refine import reading
+from anri.refine import catalogue, reading
 
 
 @partial(jax.jit, static_argnames=("cut", "pixels_in_spot"))
@@ -39,6 +43,13 @@ def _read_slice(key: jax.Array, light: jax.Array, cells: jax.Array, start: jax.A
     return _read_losses(coords, patches, geom, grid, reach2, cut, pixels_in_spot)
 
 
+@partial(jax.jit, static_argnames="cut")
+def _single_pixels(block: jax.Array, geom: dict, grid: tuple, reach2: float, cut: float) -> jax.Array:
+    """Read a cut using only the central pixel."""
+    light = jnp.broadcast_to(block[4, :, None, None], (block.shape[1], 5, 5))
+    return _read_losses(block[:4], light, geom, grid, reach2, cut, 1)
+
+
 def _chunk_arrays(frame: np.ndarray, pixel: np.ndarray, light: np.ndarray, cells: tuple, shape: tuple,
                   size: int) -> tuple:  # fmt: skip
     """Put the chunk's sorted keys, light and cells on the device, padded to size x a power of 2 (few compiles).
@@ -56,6 +67,128 @@ def _chunk_arrays(frame: np.ndarray, pixel: np.ndarray, light: np.ndarray, cells
     c = np.stack([x[order] for x in cells])
     c = np.pad(c, ((0, 0), (0, total - n)), mode="edge")
     return jax.device_put((k, lam, c))
+
+
+@jax.jit
+def _project(ids: jax.Array, ent: dict, hkls: jax.Array, geom: dict) -> tuple:
+    """Projection shared by every frame slice, including sources outside the fit catalogue."""
+    pop, refl = jnp.divmod(ids // 2, len(hkls))
+    om, dy, valid, _ = catalogue._predict(pop, refl, ids % 2, ent, hkls, geom)
+    return om, jnp.where(valid >= 0, dy, jnp.nan)
+
+
+@partial(jax.jit, static_argnames="shape")
+def _select(source: jax.Array, segment: jax.Array, ent: dict, h: jax.Array, geom: dict,
+            motors: dict, margins: jax.Array, shape: tuple) -> jax.Array:
+    """Apply the renderer's exact selection to the range query's candidates."""
+    def one(s: jax.Array, i: jax.Array) -> jax.Array:
+        p, k = jnp.divmod(s // 2, len(h))
+        row = {key: motors[key][i] for key in ("omega_min", "omega_max", "omega_mid", "dty_mid")}
+        c, valid = render._centroid(ent["ubi"][p], ent["pos"][p], h[k], 1.0 - 2.0 * (s % 2),
+                                    geom["wavelength"], 0., 0., row["dty_mid"], geom)
+        return render._keep(c, valid, ent["pos"][p], geom, row, margins[i], shape)
+
+    return jax.vmap(one)(source, segment)
+
+
+@partial(jax.jit, static_argnames=("window", "shape"))
+def _raw(source: jax.Array, segment: jax.Array, ent: dict, h: jax.Array, f: jax.Array, geo: dict,
+         motors: dict, window: tuple, shape: tuple) -> tuple:
+    """Render a block of peaks and merge duplicate raw cells before returning them."""
+    def one(args: tuple) -> tuple:
+        s, r = args
+        row = jax.tree_util.tree_map(lambda x: x[r], motors)
+        p, k = jnp.divmod(jnp.maximum(s, 0) // 2, len(h))
+        fr, px, light, _ = render.render_peaks(p, k, s % 2, ent, h, f, geo, row, window, shape)
+        return fr + r * len(row["order"]), px, jnp.where((s[:, None] >= 0) & (fr >= 0), light, 0.)
+
+    frame, pixel, lam = jax.lax.map(one, (source, segment))
+    if jax.default_backend() == "cpu":
+        return render._compact(frame, pixel, lam)
+    npix = shape[0] * shape[1]
+    if npix * motors["order"].size >= 2**31 - 1:
+        npix = 0
+    return render._merge(frame, pixel, lam, npix)
+
+
+def _projection(phase: tuple, geom: dict) -> tuple:
+    ent, h, _ = phase
+    n = len(ent["pos"]) * len(h) * 2
+    angle, required = np.empty((2, n))
+    for live, ids in catalogue._batches(np.arange(n, dtype=np.int32), min(n, 2**17)):
+        om, y = jax.device_get(_project(ids, ent, h, geom))
+        angle[live], required[live] = om[:len(live)], y[:len(live)]
+    across = abs(float(beam_basis(geom["k_in_lab"])[1] @ geom["frame"]["d"]))
+    radius = np.linalg.norm(np.asarray(ent["pos"]), axis=1).max()
+    extent = radius + sum(np.linalg.norm(np.asarray(geom["frame"][k])) for k in ("t_A", "t_L"))
+    order = np.argsort(required).astype(np.int32)
+    return angle, required[order], order, across, radius, extent
+
+
+def _selected(phase: tuple, projection: tuple, geo: dict, rows: dict, margins: np.ndarray,
+              shape: tuple) -> tuple:
+    """Range query over dty, then omega. Round the broad phase outwards and retest with _keep."""
+    angle, required, order, across, radius, extent = projection
+    ent, h, _ = phase
+    y = rows["dty_mid"]
+    gap = margins[:, 3] + radius * np.radians(margins[:, 2])
+    if across:
+        # The across-beam offset is affine in dty (frm-reduce). Include
+        # roundoff in both projections, even close to parallel motion.
+        scale = extent + np.max(np.abs(y))
+        width = (gap + 128 * np.finfo(float).eps * scale) / across
+        left = np.searchsorted(required, y - width)
+        right = np.searchsorted(required, y + width, side="right")
+    else:
+        left, right = np.zeros(len(y), int), np.full(len(y), len(order))
+    selected = []
+    for row, index in catalogue._ranges(left, right, 2**20):
+        ids = order[index]
+        om = nearest_omega(angle[ids], rows["omega_mid"][row])
+        tol = margins[row, 2] + 128 * np.finfo(float).eps * (360 + np.abs(om))
+        use = (om >= rows["omega_min"][row] - tol) & (om <= rows["omega_max"][row] + tol)
+        if use.any():
+            selected.append((ids[use], row[use]))
+    if not selected:
+        return np.empty(0, np.int32), np.empty(0, np.int32)
+    ids, row = map(np.concatenate, zip(*selected))
+    meta = jax.device_put({k: rows[k] for k in ("omega_mid", "omega_min", "omega_max", "dty_mid")})
+    m = jax.device_put(margins)
+    keep = np.empty(len(ids), bool)
+    for live, ix in catalogue._batches(np.arange(len(ids)), min(2**17, len(order) * len(y))):
+        keep[live] = np.asarray(_select(ids[ix], row[ix], ent, h, geo, meta, m, shape))[:len(live)]
+    ids, row = ids[keep], row[keep]
+    perm = np.lexsort((ids, row))
+    return ids[perm], row[perm]
+
+
+def _render_slices(phase: tuple, projection: tuple, geom: dict, geo: dict, motors: dict, margins: np.ndarray,
+                   shape: tuple, window: tuple, batch: int, floor: float) -> tuple:
+    """Group slices of equal length. Keep their exposure edges, rates and frame indices separate."""
+    ids, row = _selected(phase, projection, geo, motors, margins, shape)
+    if not len(ids):
+        return np.empty(0, np.int32), np.empty(0, np.int32), np.empty(0)
+    ent, h, f = phase
+    width = min(batch, 1024, reading._capacity((2 * len(h) * len(ent["pos"]) + len(margins) - 1) // len(margins)))
+    which, packed, take = catalogue._pack_rows(row, ids, width)
+    packed.fill(-1)
+    packed.ravel()[take] = ids
+    motors = jax.device_put(motors)
+    group = min(max(1, batch // width), reading._capacity(len(which)))
+    mix = geom.get("psf_mix")
+    parts = []
+    for weight, sd in mix or [(1., None)]:
+        obj, instrument = ent, geo
+        if sd is not None:
+            obj = {**ent, "density": ent["density"] * weight}
+            instrument = {**geo, "sig_psf": jnp.asarray(sd, geo["sig_psf"].dtype)}
+        for live, ix in catalogue._batches(np.arange(len(which)), group):
+            sources = packed[ix]
+            sources[len(live):] = -1
+            result = _raw(sources, which[ix], obj, h, f, instrument, motors, window, shape)
+            parts.append(render._shard_pixels(*result[:3], result[3][None], result[0].size))
+    frame, pixel, lam = (np.concatenate(part) for part in zip(*parts))
+    return render._at_least(*render._merge_host(frame, pixel, lam, shape[0] * shape[1]), floor)
 
 
 def deficit_statistics(
@@ -121,42 +254,61 @@ def deficit_statistics(
             if np.any(np.asarray(ent["density"]) < 0):
                 raise ValueError("the recording model needs nonnegative population densities")
             u = "ubi" if "ubi" in ent else "grain_ubi"
-            phase = {**ent, u: np.asarray(ent[u], np.float64)}
-            device_phases.append(to_device(phase, np.asarray(h), np.asarray(strength)))
+            host = {**ent, u: np.asarray(ent[u], np.float64)}
+            device_phases.append(to_device(host, np.asarray(h), np.asarray(strength)))
         geo = jax.device_put(geom)
+
+        n = omega.shape[1]
+        step = n if frames_per_render is None else max(2, frames_per_render)
+        edges = list(range(0, n, step)) + [n]
+        if len(edges) > 2 and edges[-1] - edges[-2] < 2:
+            edges.pop(-2)
+        slices = list(zip(edges[:-1], edges[1:]))
+        groups = []
+        # The map stage has one flat phase and a fixed patch. Grain volumes
+        # and adaptive patches use the general forward renderer.
+        if len(phases) == 1 and "ubi" in phases[0][0] and max_frames is None and len(phases[0][0]["pos"]) and len(phases[0][1]):
+            render._psf_components(geom)
+            phase = device_phases[0]
+            projection = _projection(phase, geo)
+            for size in dict.fromkeys(np.diff(edges)):
+                starts = np.asarray([a for a, b in slices if b - a == size])
+                idx = starts[:, None] + np.arange(size)
+                raw = render._row_arrays(omega[:, idx], dty[:, idx], None if transmission is None else transmission[:, idx])
+                groups.append((idx.ravel(), raw, render._margins(window, raw, geom)))
+
+        def rendered(r: int) -> Iterator[tuple]:
+            if groups:
+                for idx, raw, margins in groups:
+                    motors = {k: v[r] for k, v in raw.items()}
+                    fr, px, lam = _render_slices(phase, projection, geom, geo, motors, margins[r],
+                                                  det_shape, window, batch, min_value)
+                    yield idx[fr], px, lam
+                return
+            for lo, hi in slices:
+                sl = slice(lo, hi)
+                row = make_row(omega[r, sl], dty[r, sl], None if transmission is None else transmission[r, sl])
+                fr, px, lam, _ = render_phases(device_phases, geo, row, det_shape, window=window, batch=batch,
+                                                min_value=min_value, max_frames=max_frames)
+                yield lo + fr, px, lam
 
         def read_row(r: int, a: int, b: int) -> None:
             grid = jax.device_put(reading._row_grid(centres[a:b], wcov[a:b], branch[a:b], reach))
-            size = min(block_size, max(1, 65536 // grid[3].shape[1]))  # same pair budget as the data reader
+            size = block_size
             stack: list = []
-            # The cut and group rule act within a frame (rec-reach), so the row renders in chunks of frames: each
-            # chunk integrates its own exposures of every peak, and the chunks' window sums add.
-            n = omega.shape[1]
-            step = n if frames_per_render is None else max(2, frames_per_render)
-            edges = list(range(0, n, step)) + [n]
-            if len(edges) > 2 and edges[-1] - edges[-2] < 2:
-                edges.pop(-2)
-            for lo, hi in zip(edges[:-1], edges[1:]):
-                sl = slice(lo, hi)
-                row = make_row(omega[r, sl], dty[r, sl], None if transmission is None else transmission[r, sl])
-                frame, pixel, lam, _ = render_phases(
-                    device_phases,
-                    geo,
-                    row,
-                    det_shape,
-                    window=window,
-                    batch=batch,
-                    min_value=min_value,
-                    max_frames=max_frames,
-                )
+            for frame, pixel, lam in rendered(r):
                 slow, fast = np.divmod(pixel, det_shape[1])
                 if mask is not None:
                     live = np.asarray(mask)[slow, fast] == 0
                     frame, pixel, lam, slow, fast = (v[live] for v in (frame, pixel, lam, slow, fast))
                 if not len(lam):
                     continue
-                scale = np.ones_like(lam) if monitor_scale is None else monitor_scale[r, sl][frame]
-                cells = (slow, fast, omega[r, sl][frame], scale)
+                scale = np.ones_like(lam) if monitor_scale is None else monitor_scale[r, frame]
+                cells = (slow, fast, omega[r, frame], scale)
+                if pixels_in_spot == 1:
+                    for part in reading._cell_blocks([(r, (*cells, lam))], size):
+                        reading._add_partial(stack, _single_pixels(part, geo, grid, reach**2, cut))
+                    continue
                 key, light, at = _chunk_arrays(frame, pixel, lam, cells, det_shape, size)
                 for start in range(0, len(lam), size):
                     reading._add_partial(stack, _read_slice(key, light, at, jnp.int32(start), geo, grid, reach**2,
@@ -170,5 +322,5 @@ def deficit_statistics(
 
         for r, (a, b) in enumerate(zip(bounds[:-1], bounds[1:])):
             if a < b:
-                read_row(r, a, b)
+                read_row(r, int(a), int(b))
     return deficit, share
