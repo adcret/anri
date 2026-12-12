@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Stream the map refiner’s normal products in bounded batches of window-entry pairs and reuse each Gaussian factorisation for the mass, shift and scatter.
+
 - The map refiner renders 1024 lit sources per batch by default (`--batch`, was 32). On the 317-population bed on an A100: 1.43 s per outer step instead of 9.7 s, 0.26 GB more device memory, chi2 the same to the run-to-run spread of GPU summation order (bitwise equal between runs with `XLA_FLAGS=--xla_gpu_deterministic_ops=true`).
 
 - The map refiner logs each outer step's render seconds and inner-solve seconds (`timings["render"]`, `timings["inner"]`; the inner time also holds the previous step's linearisation, still queued on the device), with no host sync added.

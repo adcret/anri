@@ -94,6 +94,26 @@ def position_design(reference: ArrayLike, weight: ArrayLike, centre: ArrayLike, 
         return _position_design(*(jnp.asarray(x, jnp.float64) for x in arrays), calibration)
 
 
+def _eliminate(rows: jax.Array) -> tuple:
+    """Partial-pivot elimination of a three-row augmented matrix, including log absolute determinant.
+
+    Do the three fixed pivots elementwise across the batch. Calling a general
+    LU kernel for every tiny solve dominates the streamed rendered tangent.
+    """
+    a, b, c = rows
+    swap = jnp.abs(b[0]) > jnp.abs(a[0])
+    a, b = jnp.where(swap, b, a), jnp.where(swap, a, b)
+    swap = jnp.abs(c[0]) > jnp.abs(a[0])
+    a, c = jnp.where(swap, c, a), jnp.where(swap, a, c)
+    b = b[1:] - (b[0] / a[0]) * a[1:]
+    c = c[1:] - (c[0] / a[0]) * a[1:]
+    swap = jnp.abs(c[0]) > jnp.abs(b[0])
+    b, c = jnp.where(swap, c, b), jnp.where(swap, b, c)
+    c = c[1:] - (c[0] / b[0]) * b[1:]
+    logdet = jnp.log(jnp.abs(a[0])) + jnp.log(jnp.abs(b[0])) + jnp.log(jnp.abs(c[0]))
+    return logdet, a, b, c
+
+
 @jax.jit
 def _window_design(
     reference: jax.Array,
@@ -106,11 +126,17 @@ def _window_design(
 ) -> jax.Array:
     delta = mean - centre
     total = covariance + window
-    solved = jnp.linalg.solve(total, delta)
-    log_ratio = jnp.linalg.slogdet(window)[1] - jnp.linalg.slogdet(total)[1]
+    # One factorisation of H for the determinant and all four right sides.
+    logdet, a, b, c = _eliminate(jnp.column_stack((total, delta, covariance)))
+    z = c[1:] / c[0]
+    y = (b[2:] - b[1] * z) / b[0]
+    x = (a[3:] - a[2] * z - a[1] * y) / a[0]
+    solution = jnp.stack((x, y, z))
+    solved = solution[:, 0]
+    log_ratio = _eliminate(window)[0] - logdet
     weight = mass * jnp.exp(0.5 * (log_ratio - delta @ solved))
     shift = window @ solved  # pulled mean minus the window centre
-    scatter = window @ jnp.linalg.solve(total, covariance)
+    scatter = window @ solution[:, 1:]
     norm2 = centre @ centre
     target = jnp.concatenate(
         (

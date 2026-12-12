@@ -19,6 +19,8 @@ def _arrays(system: dict) -> dict:
     """Take only the operator inputs from the system, keeping indices integral."""
     data = {key: jnp.asarray(system[key], jnp.float64) for key in ("g0", "centre", "wcov", "mass", "mean", "cov")}
     data.update({key: jnp.asarray(system[key], jnp.int32) for key in ("pop", "src", "nbr")})
+    if "ptr" in system:
+        data["ptr"] = jnp.asarray(system["ptr"], jnp.int64)
     for key in ("response", "metric_offset"):
         if key in system:
             data[key] = jnp.asarray(system[key], jnp.float64)
@@ -64,7 +66,7 @@ def _response_pair(g: jax.Array, c: jax.Array, window: jax.Array, mass: jax.Arra
 
 
 def _pair_terms(system: dict, anchor: jax.Array, window: jax.Array, entries: jax.Array) -> tuple:
-    """Evaluate one neighbour slot across a chunk of windows using the reference Gaussian block."""
+    """Evaluate a tile of window-entry pairs using the reference Gaussian block."""
     j = jnp.maximum(entries, 0)
     s = system["src"][j]
     k = system["pop"][s]
@@ -98,32 +100,92 @@ def _pairs(system: dict, anchor: jax.Array, window: jax.Array, entries: jax.Arra
     return k, _expand(g, system["centre"][window], column, jac, w)
 
 
+def _stream(
+    system: dict, anchor: jax.Array, chunk: int, *, x: jax.Array | None = None,
+    r: jax.Array | None = None, metric: jax.Array | None = None, whitener: jax.Array | None = None,
+    n_populations: int | None = None,
+) -> jax.Array:
+    """Apply A, A.T, A.T M A, or accumulate the separate local blocks, in bounded pair tiles.
+
+    In a normal product the last forward tile is also the first adjoint tile. Most
+    chunks fit in one tile. For a crowded chunk walk back over earlier tiles only
+    after forming the complete window sums, including all cross terms.
+    """
+    length = len(system["centre"])
+    batches = _chunks(length, chunk)
+    nbr = system["nbr"]
+    normal = x is not None and (metric is not None or whitener is not None)
+    forward = x is not None and not normal
+    blocks = x is None and r is None
+    n = len(anchor) if n_populations is None else n_populations
+    shape = (length, 5) if forward else (n, 16, 16) if blocks else (n, 16)
+    result = jnp.zeros(shape, anchor.dtype)
+    if not length or not nbr.size:
+        return result
+
+    # For dense inputs the stride already includes padding. CSR needs room
+    # for fluctuations about the mean, independent of the longest row.
+    sparse = "ptr" in system
+    width = (nbr.size + length - 1) // length
+    size = min(nbr.size, 32768, chunk * width * (2 if sparse else 1))
+    lane = jnp.arange(size, dtype=jnp.int32)
+    flat = nbr.ravel()
+
+    def one(total: jax.Array, batch: jax.Array) -> tuple:
+        lo = batch * chunk
+        rows = lo + jnp.arange(chunk, dtype=jnp.int32)
+        window = jnp.minimum(rows, length - 1)
+        if sparse:
+            start = system["ptr"][lo]
+            ends = system["ptr"][jnp.minimum(rows + 1, length)] - start
+            count = ends[-1]
+        else:
+            start = lo * width
+            count = jnp.minimum(chunk, length - lo) * width
+        tiles = (count + size - 1) // size
+
+        def tile(i: jax.Array, state: tuple) -> tuple:
+            acc, y = state
+            t = jnp.minimum(i, 2 * tiles - 2 - i) if normal else i
+            pos = t * size + lane
+            local = jnp.searchsorted(ends, pos, side="right") if sparse else pos // width
+            local = jnp.minimum(local, chunk - 1).astype(jnp.int32)
+            w = window[local]
+            entries = jnp.where(pos < count, flat[jnp.minimum(start + pos, flat.size - 1)], -1)
+            k, design = _pairs(system, anchor, w, entries)
+            if x is not None:
+                values = (design @ x[k, :, None])[..., 0]
+                y = y.at[local].add(jnp.where(i < tiles, values, 0))
+            if forward:
+                return acc, y
+            jt = design.swapaxes(1, 2)
+            if blocks:
+                values = jt @ (design if metric is None else metric[w] @ design)
+            elif normal:
+                if whitener is not None:
+                    b = whitener[window]
+                    z = b.swapaxes(1, 2) @ (b @ y[..., None])
+                else:
+                    assert metric is not None
+                    z = metric[window] @ y[..., None]
+                values = jnp.where(i >= tiles - 1, (jt @ z[local])[..., 0], 0)
+            else:
+                assert r is not None
+                values = (jt @ r[w, :, None])[..., 0]
+            return acc.at[k].add(values), y
+
+        total, y = jax.lax.fori_loop(jnp.zeros_like(tiles), 2 * tiles - 1 if normal else tiles, tile,
+                                     (total, jnp.zeros((chunk, 5), anchor.dtype)))
+        if forward:
+            total = total.at[rows].set(y, mode="drop")
+        return total, None
+
+    return jax.lax.scan(one, result, batches)[0]
+
+
 @partial(jax.jit, static_argnames="chunk")
 def _forward(x: jax.Array, anchor: jax.Array, system: dict, chunk: int) -> jax.Array:
-    length, width = system["nbr"].shape
-    batches = _chunks(length, chunk)
-    if not length or not width:
-        return jnp.zeros((length, 5), x.dtype)
-
-    def one(batch: jax.Array) -> jax.Array:
-        window, neighbours = _window_chunk(system, batch, chunk)
-
-        def contribute(total: jax.Array, entries: jax.Array) -> jax.Array:
-            k, J = _pairs(system, anchor, window, entries)
-            if "response" not in system:
-                z = x[k]
-                first = jnp.einsum("bij,bj->bi", z[:, 1:10].reshape(-1, 3, 3), J[:, 1, 1:4])
-                second = jnp.sum(z[:, 10:] * J[:, 4, 10:], axis=1)
-                delta = jnp.column_stack((jnp.zeros_like(second), first, second))
-                return total + (z[:, :1] * J[:, :, 0] + delta)
-            return total + (J @ x[k, :, None])[..., 0]
-
-        def add(total: jax.Array, entries: jax.Array) -> tuple:
-            return jax.lax.cond((entries >= 0).any(), contribute, lambda t, _: t, total, entries), None
-
-        return jax.lax.scan(add, jnp.zeros((chunk, 5), x.dtype), neighbours)[0]
-
-    return jax.lax.map(one, batches).reshape(-1, 5)[:length]
+    return _stream(system, anchor, chunk, x=x)
 
 
 def forward(x: ArrayLike, anchor: ArrayLike, system: dict, chunk: int = 4096) -> jax.Array:
@@ -139,7 +201,8 @@ def forward(x: ArrayLike, anchor: ArrayLike, system: dict, chunk: int = 4096) ->
     covariance with respect to the deformed source vector. Multiplication by the indexed vector
     supplies the nine deformation columns. ``metric_offset[k]`` is the six-component difference
     between fitted and rendered intensive metrics at the linearisation (:eq:`rf-response`).
-    At most ``chunk`` windows evaluate one neighbour slot at a time.
+    Alternatively, ``ptr`` holds the offsets into a flat ``nbr`` without padding.
+    Evaluate at most ``chunk`` windows at once, in tiles of at most 32768 pairs.
     """
     with float64():
         return _forward(jnp.asarray(x, jnp.float64), jnp.asarray(anchor, jnp.float64), _arrays(system), chunk)
@@ -157,32 +220,7 @@ def _rendered_value(x: jax.Array, anchor: jax.Array, system: dict, chunk: int) -
 def _accumulate(
     r: jax.Array | None, anchor: jax.Array, system: dict, n_populations: int, metric: jax.Array | None, chunk: int
 ) -> jax.Array:
-    length, width = system["nbr"].shape
-    batches = _chunks(length, chunk)
-    shape = (n_populations, 16, 16) if r is None else (n_populations, 16)
-    result = jnp.zeros(shape, anchor.dtype)
-    if not length or not width:
-        return result
-
-    # Carry just the output through the chunks. Returning a population array per chunk would gather the whole map.
-    def one(total: jax.Array, batch: jax.Array) -> tuple:
-        window, neighbours = _window_chunk(system, batch, chunk)
-
-        def contribute(acc: jax.Array, entries: jax.Array) -> jax.Array:
-            k, J = _pairs(system, anchor, window, entries)
-            jt = J.swapaxes(1, 2)
-            if r is None:
-                values = jt @ (J if metric is None else metric[window] @ J)
-            else:
-                values = (jt @ r[window, :, None])[..., 0]
-            return acc.at[k].add(values)
-
-        def add(acc: jax.Array, entries: jax.Array) -> tuple:
-            return jax.lax.cond((entries >= 0).any(), contribute, lambda t, _: t, acc, entries), None
-
-        return jax.lax.scan(add, total, neighbours)[0], None
-
-    return jax.lax.scan(one, result, batches)[0]
+    return _stream(system, anchor, chunk, r=r, metric=metric, n_populations=n_populations)
 
 
 def transpose(r: ArrayLike, anchor: ArrayLike, system: dict, n_populations: int, chunk: int = 4096) -> jax.Array:

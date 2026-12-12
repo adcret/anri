@@ -33,6 +33,10 @@ def _normal(forward: Callable, wt: Callable, w: jax.Array, x: jax.Array) -> jax.
     return wt(_product(w, forward(x)))
 
 
+def _streamed_normal(w: jax.Array, x: jax.Array, *, anchor: jax.Array, system: dict, chunk: int) -> jax.Array:
+    return refmap._stream(system, anchor, chunk, x=x, whitener=w)
+
+
 def _operators(frozen: dict, chunk: int) -> tuple:
     """Bind the final undamped normal, population preconditioner and the adjoint that the probes use.
 
@@ -43,17 +47,18 @@ def _operators(frozen: dict, chunk: int) -> tuple:
     n = len(inverse)
     if frozen.get("cache") is None:
         args = {"anchor": frozen["anchor"], "system": frozen["operator"]}
-        forward = bind(partial(refmap.forward, chunk=chunk), **args)
+        normal = bind(partial(_streamed_normal, chunk=chunk), w, **args)
         transpose = bind(partial(refmap.transpose, n_populations=n, chunk=chunk), **args)
     else:
         forward = bind(refmap._cached_forward, cache=frozen["cache"])
         transpose = bind(partial(_adjoint, n=n), forward)
+        normal = bind(_normal, forward, bind(_weighted_transpose, transpose, w), w)
     wt = bind(_weighted_transpose, transpose, w)
     # Probes for the sandwich covariance (rf-sandwich-floor) draw the counting noise, not the working weights.
     # With cell-level samples (rf-cell-probes) the probes take them through the plain adjoint; else the per-window noise.
     noise = None if frozen.get("noise_samples") is not None else frozen.get("noise_whitener")
     probe = wt if noise is None else bind(_weighted_transpose, transpose, noise)
-    return bind(_normal, forward, wt, w), bind(_product, inverse), probe
+    return normal, bind(_product, inverse), probe
 
 
 def _grid(h: h5py.File, values: np.ndarray, fill: bool | float) -> np.ndarray:

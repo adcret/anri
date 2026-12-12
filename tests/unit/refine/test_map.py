@@ -256,3 +256,30 @@ def test_damped_domain_preconditioner(example):
                 wanted[group, sl, sl] = gram[k]
     np.testing.assert_allclose(actual, wanted, **tol(np.max(np.abs(wanted)), n=16))
     np.testing.assert_allclose(product, (gram @ x[..., None])[..., 0], **tol(np.linalg.norm(gram) * np.linalg.norm(x), n=16))
+
+
+def test_streamed_normal_tiles(example, record_property):
+    # An empty chunk, then a window spanning several tiles. Only the complete
+    # forward sum can enter the transpose, even across a tile boundary.
+    system, anchor, x, _, metric = example
+    nbr = np.full((len(metric), 23), -1, np.int32)
+    nbr[3] = np.arange(23) % len(system["src"])
+    nbr[-1, :2] = [1, 0]
+    system = dict(system, nbr=nbr, response=np.ones((len(nbr), 10, 3)), metric_offset=anchor[:, 9:])
+    csr = dict(system, ptr=np.r_[0, np.cumsum((nbr >= 0).sum(axis=1))], nbr=nbr[nbr >= 0])
+
+    @jax.jit
+    def normal(op, a, v, m):
+        return refmap._stream(op, a, 2, x=v, metric=m)
+
+    with float64():
+        args = refmap._arrays(csr), anchor, x, metric
+        value = normal(*args)
+        normal(*args).block_until_ready()
+        assert normal._cache_size() == 1
+        hlo = normal.lower(*args).compile().as_text()
+        record_property("stream_hlo_bytes", len(hlo))
+        assert len(hlo) < 1_500_000
+        y = refmap.forward(x, anchor, system, 3)
+        expected = refmap.transpose((metric @ y[..., None])[..., 0], anchor, system, len(x), 3)
+        np.testing.assert_allclose(value, expected, **tol(np.max(np.abs(expected)), n=nbr.size))

@@ -168,17 +168,10 @@ def _solve_frozen(
     system: dict, anchor: jax.Array, metric: jax.Array, rhs: jax.Array, x: jax.Array, inverse: jax.Array,
     epsilon: float, chunk: int, delay: int, max_iter: int, damping: tuple | None = None,
 ) -> tuple:  # fmt: skip
-    # A window permutation cancels in A.T M A. Pack similar row lengths together once
-    # outside PCG, so wholly padded slots skip the Gaussian solves for a whole chunk.
-    order = jnp.argsort(jnp.sum(system["nbr"] >= 0, axis=1))
-    system = {**system, **{k: system[k][order] for k in ("centre", "wcov", "nbr")}}
-    metric = metric[order]
-
     free = True if damping is None else (x[:, :1] > 0) | (rhs[:, :1] > 0)
 
     def normal(v: jax.Array) -> jax.Array:
-        y = refmap.forward(v, anchor, system, chunk)
-        gram = refmap.transpose(_mv(metric, y), anchor, system, len(x), chunk)
+        gram = refmap._stream(system, anchor, chunk, x=v, metric=metric)
         return gram if damping is None else free * (gram + _damp(v, damping))
 
     dx, info = pcg(normal, free * rhs, lambda r: free * _mv(inverse, r), jnp.zeros_like(x), epsilon, delay, max_iter)
