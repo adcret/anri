@@ -33,8 +33,25 @@ def _normal(forward: Callable, wt: Callable, w: jax.Array, x: jax.Array) -> jax.
     return wt(_product(w, forward(x)))
 
 
-def _streamed_normal(w: jax.Array, x: jax.Array, *, anchor: jax.Array, system: dict, chunk: int) -> jax.Array:
-    return refmap._stream(system, anchor, chunk, x=x, whitener=w)
+def _streamed_product(
+    w: jax.Array, x: jax.Array, *, anchor: jax.Array, system: dict, chunk: int, adjoint: bool = False
+) -> jax.Array:
+    if "buckets" not in system:
+        return refmap._stream(system, anchor, chunk, x=x, whitener=w)
+    # Mapping a Pallas call directly would launch one window program per RHS.
+    # Pass the operator explicitly so the batching rule captures no tracers.
+    from jax.custom_batching import custom_vmap
+
+    def product(op: dict, a: jax.Array, weight: jax.Array, v: jax.Array) -> jax.Array:
+        return refmap._projected_normal(op, a, op["buckets"], v, chunk, weight, True, adjoint)
+
+    batched = custom_vmap(product)
+
+    @batched.def_vmap
+    def columns(size: int, mapped: list, op: dict, a: jax.Array, weight: jax.Array, v: jax.Array) -> tuple:
+        return product(op, a, weight, v), True
+
+    return batched(system, anchor, w, x)
 
 
 def _operators(frozen: dict, chunk: int) -> tuple:
@@ -45,6 +62,11 @@ def _operators(frozen: dict, chunk: int) -> tuple:
     bind = jax.tree_util.Partial
     w, inverse = frozen["whitener"], frozen["inverse"]
     n = len(inverse)
+    # Cell samples already include the full counting noise. Otherwise apply the
+    # per-window noise factor for the sandwich, falling back to the working model.
+    noise = None if frozen.get("noise_samples") is not None else frozen.get("noise_whitener")
+    weight = w if noise is None else noise
+    pre = bind(_product, inverse)
     if frozen.get("cache") is None:
         op = frozen["operator"]
         budget = frozen.get("pair_bytes", 0)
@@ -54,18 +76,16 @@ def _operators(frozen: dict, chunk: int) -> tuple:
         if frozen.get("buckets"):
             op = {**op, "buckets": frozen["buckets"]}
         args = {"anchor": frozen["anchor"], "system": op}
-        normal = bind(partial(_streamed_normal, chunk=chunk), w, **args)
+        normal = bind(partial(_streamed_product, chunk=chunk), w, **args)
+        if "buckets" in op:
+            probe = bind(partial(_streamed_product, chunk=chunk, adjoint=True), weight, **args)
+            return normal, pre, probe
         transpose = bind(partial(refmap.transpose, n_populations=n, chunk=chunk), **args)
     else:
         forward = bind(refmap._cached_forward, cache=frozen["cache"])
         transpose = bind(partial(_adjoint, n=n), forward)
         normal = bind(_normal, forward, bind(_weighted_transpose, transpose, w), w)
-    wt = bind(_weighted_transpose, transpose, w)
-    # Probes for the sandwich covariance (rf-sandwich-floor) draw the counting noise, not the working weights.
-    # With cell-level samples (rf-cell-probes) the probes take them through the plain adjoint; else the per-window noise.
-    noise = None if frozen.get("noise_samples") is not None else frozen.get("noise_whitener")
-    probe = wt if noise is None else bind(_weighted_transpose, transpose, noise)
-    return normal, bind(_product, inverse), probe
+    return normal, pre, bind(_weighted_transpose, transpose, weight)
 
 
 def _grid(h: h5py.File, values: np.ndarray, fill: bool | float) -> np.ndarray:

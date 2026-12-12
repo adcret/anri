@@ -116,10 +116,10 @@ def _pair_plan(system: dict) -> dict | None:
     return buckets or None
 
 
-def _window_product(
-    i: jax.Array, entries: jax.Array, live: jax.Array, inputs: tuple, whiten: bool, inline: bool
+def _window_columns(
+    i: jax.Array, entries: jax.Array, live: jax.Array, inputs: tuple, whiten: bool, inline: bool, adjoint: bool = False
 ) -> tuple:
-    """Reduce one whole window, then apply its transpose. Each tuple index is a fixed coordinate."""
+    """Form the response once per window and return its action on any one column."""
     src, centre, wcov, mass, mean, cov, response, metric, data = inputs
     j = jnp.maximum(entries, 0)
     s = src[j]
@@ -134,33 +134,49 @@ def _window_product(
         g = tuple(g0[s, axis] for axis in range(3))
         dyad = _packed_dyad(*g)
 
-        def project(z: jax.Array, start: int) -> tuple:
-            u = tuple(_dot(tuple(z[k, start + row * 3 + col] for col in range(3)), g) for row in range(3))
-            return u, _dot(dyad, tuple(z[k, start + col] for col in range(9, 15)))
+        def project(z: jax.Array, start: int, prefix: tuple = ()) -> tuple:
+            u = tuple(_dot(tuple(z[prefix + (k, start + row * 3 + col)] for col in range(3)), g) for row in range(3))
+            return u, _dot(dyad, tuple(z[prefix + (k, start + col)] for col in range(9, 15)))
 
         u, q = project(anchor, 0)
         a = tuple(y + z for y, z in zip(g, u))
         b = _dot(dyad, tuple(offset[k, col] for col in range(6)))
-        v, t = project(vector, 1)
-        x = (vector[k, 0], *v, t)
     else:
         vector, deformed, anchor, offset, boundary = data
         k = s
         a = tuple(deformed[s, col] for col in range(3))
         u = tuple(anchor[s, col] for col in (1, 2, 3))
         q, b = anchor[s, 4], offset[s]
-        x = tuple(vector[s, col] for col in range(5))
     columns = _projected_pair(c, h, a, u, q, b, theta, tangent, boundary[k] != 0)
     live = live & (entries >= 0) & (theta[0] != 0)
-    y = tuple(jnp.sum(jnp.where(live, _dot(row, x), 0.0)) for row in zip(*columns))
     m = tuple(tuple(metric[i, k, l] for l in range(5)) for k in range(5))
-    z = tuple(_dot(row, y) for row in m)
-    if whiten:
-        z = tuple(_dot(row, z) for row in zip(*m))
-    values = tuple(_dot(column, z) for column in columns)
-    if inline:
-        values = (values[0], *(v * gj for v in values[1:4] for gj in g), *(values[4] * d for d in dyad))
-    return k, live, values
+
+    def apply(prefix: tuple) -> tuple:
+        if adjoint:
+            z = tuple(vector[prefix + (i, col)] for col in range(5))
+        else:
+            if inline:
+                v, t = project(vector, 1, prefix)
+                x = (vector[prefix + (k, 0)], *v, t)
+            else:
+                x = tuple(vector[prefix + (s, col)] for col in range(5))
+            y = tuple(jnp.sum(jnp.where(live, _dot(row, x), 0.0)) for row in zip(*columns))
+            z = tuple(_dot(row, y) for row in m)
+        if whiten:
+            z = tuple(_dot(row, z) for row in zip(*m))
+        values = tuple(_dot(column, z) for column in columns)
+        if inline:
+            values = (values[0], *(v * gj for v in values[1:4] for gj in g), *(values[4] * d for d in dyad))
+        return values
+
+    return k, live, apply
+
+
+def _window_product(
+    i: jax.Array, entries: jax.Array, live: jax.Array, inputs: tuple, whiten: bool, inline: bool, adjoint: bool = False
+) -> tuple:
+    k, valid, apply = _window_columns(i, entries, live, inputs, whiten, inline, adjoint)
+    return k, valid, apply(())
 
 
 def _project(z: jax.Array, g: jax.Array, pop: jax.Array, dyad: jax.Array) -> tuple:
@@ -170,14 +186,17 @@ def _project(z: jax.Array, g: jax.Array, pop: jax.Array, dyad: jax.Array) -> tup
     return x, u, jnp.sum(x[:, 10:] * dyad, axis=1)
 
 
-def _product_inputs(system: dict, anchor: jax.Array, x: jax.Array, matrix: jax.Array, inline: bool) -> tuple:
+def _product_inputs(
+    system: dict, anchor: jax.Array, x: jax.Array, matrix: jax.Array, inline: bool, adjoint_only: bool = False
+) -> tuple:
     """Supply raw or projected vectors and the matching transpose to the same window kernel."""
     args = tuple(system[k] for k in ("src", "centre", "wcov", "mass", "mean", "cov", "response"))
     g, pop = system["g0"], system["pop"]
     boundary = system["boundary"].astype(jnp.int32)
     if inline:
         data = (g, pop, x, anchor, system["metric_offset"], boundary)
-        return (*args, matrix, data), x, lambda result: result
+        target = jnp.zeros((*x.shape[:-2], len(anchor), 16), x.dtype) if adjoint_only else x
+        return (*args, matrix, data), target, lambda result: result
 
     dyad = _dyad(g)
 
@@ -185,23 +204,39 @@ def _product_inputs(system: dict, anchor: jax.Array, x: jax.Array, matrix: jax.A
         rows, u, q = _project(z, g, pop, dyad)
         return jnp.column_stack((rows[:, 0], u, q))
 
-    v = project(x)
+    if adjoint_only:
+        v = jnp.zeros((*x.shape[:-2], len(pop), 5), x.dtype)
+    else:
+        v = project(x) if x.ndim == 2 else jax.lax.map(project, x)
     u = project(jnp.pad(anchor, ((0, 0), (1, 0))))
     b = jnp.sum(system["metric_offset"][pop] * dyad, axis=1)
-    data = (v, g + u[:, 1:4], u, b, boundary[pop])
-    transpose = jax.linear_transpose(project, x)
-    return (*args, matrix, data), v, lambda result: transpose(result)[0]
+    data = (x if adjoint_only else v, g + u[:, 1:4], u, b, boundary[pop])
+    transpose = jax.linear_transpose(project, jax.ShapeDtypeStruct((len(anchor), 16), x.dtype))
+
+    def adjoint(result: jax.Array) -> jax.Array:
+        if result.ndim == 2:
+            return transpose(result)[0]
+        return jax.lax.map(lambda col: transpose(col)[0], result)
+
+    return (*args, matrix, data), v, adjoint
 
 
 def _projected_normal(
-    system: dict, anchor: jax.Array, buckets: dict, x: jax.Array, chunk: int, matrix: jax.Array, whiten: bool
+    system: dict,
+    anchor: jax.Array,
+    buckets: dict,
+    x: jax.Array,
+    chunk: int,
+    matrix: jax.Array,
+    whiten: bool,
+    adjoint: bool = False,
 ) -> jax.Array:
     """One fused JAX program per width. Paged lists reuse the ordinary CSR page boundaries."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import triton as plt
 
     paged = "load" in system
-    args, v, transpose = _product_inputs(system, anchor, x, matrix, paged)
+    args, v, transpose = _product_inputs(system, anchor, x, matrix, paged, adjoint)
     ptr = system.get("ptr")
     if ptr is None:
         ptr = jnp.arange(len(system["centre"]) + 1, dtype=jnp.int64) * system["nbr"].shape[1]
@@ -225,9 +260,19 @@ def _projected_normal(
             lane = jnp.arange(width, dtype=jnp.int32)
             live = lane < stop - start
             entries = nbr[start - bounds[2] + jnp.where(live, lane, 0)]
-            s, valid, values = _window_product(i, entries, live, inputs, whiten, paged)
-            for k, value in enumerate(values):
-                plt.atomic_add(result, (s, k), value, mask=valid)
+            if x.ndim == 2:
+                s, valid, values = _window_product(i, entries, live, inputs, whiten, paged, adjoint)
+                for k, value in enumerate(values):
+                    plt.atomic_add(result, (s, k), value, mask=valid)
+                return
+
+            s, valid, apply = _window_columns(i, entries, live, inputs, whiten, paged, adjoint)
+
+            def column(q: jax.Array, _: None) -> None:
+                for k, value in enumerate(apply((q,))):
+                    plt.atomic_add(result, (q, s, k), value, mask=valid)
+
+            jax.lax.fori_loop(0, len(x), column, None)
 
         if paged:
             pl.when(pos < bounds[1])(one)

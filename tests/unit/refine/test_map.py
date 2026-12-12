@@ -353,3 +353,55 @@ def test_projected_normal(example, record_property, monkeypatch):
             record_property(f"projected_{before}_hlo_bytes", len(hlo))
             assert len(hlo) < 1_500_000
             np.testing.assert_allclose(got, want, **tol(np.max(np.abs(want)), n=4 * nbr.size))
+
+
+def test_uncertainty_products(example, record_property, monkeypatch):
+    """Apply a nonsymmetric whitener, including the independent adjoint used for cell draws."""
+    import jax.numpy as jnp
+
+    from anri.refine import diagnostics
+
+    system, anchor, x, r, metric = example
+    nbr = system["nbr"]
+    system = dict(
+        system,
+        ptr=np.r_[0, np.cumsum((nbr >= 0).sum(axis=1))],
+        nbr=nbr[nbr >= 0],
+        wcov=np.broadcast_to(0.1 * np.eye(3), (len(nbr), 3, 3)),
+        response=np.random.default_rng(42).normal(size=(len(nbr), 10, 3)),
+        metric_offset=anchor[:, 9:],
+        boundary=np.array([True, False, False]),
+    )
+    monkeypatch.setattr(refmap, "_PAGE", 8)
+
+    @jax.jit
+    def products(normal, adjoint, vectors, draws):
+        return jax.vmap(normal)(vectors), jax.vmap(adjoint)(draws)
+
+    with float64():
+        w = jnp.tril(jnp.asarray(metric))
+        vectors = jnp.stack((x, x[::-1], -x))
+        draws = jnp.stack((r, -r, r[::-1]))
+        frozen = {
+            "operator": refmap._arrays(system),
+            "anchor": jnp.asarray(anchor),
+            "whitener": w,
+            "inverse": np.zeros((len(x), 16, 16)),
+        }
+        normal, _, wt = diagnostics._operators(frozen, 2)
+        reference = jax.lax.map(normal, vectors), jax.lax.map(wt, draws)
+        for budget in (1024, 1):
+            frozen.update(pair_bytes=budget, buckets=refmap._pair_plan(system))
+            # The callback needs the host catalogue to stay live.
+            frozen["operator"]["nbr"] = system["nbr"]
+            normal, _, wt = diagnostics._operators(frozen, 2)
+            args = normal, wt, vectors, draws
+            before = products._cache_size()
+            actual = products(*args)
+            jax.block_until_ready(products(normal, wt, -vectors, -draws))
+            assert products._cache_size() == before + 1
+            hlo = products.lower(*args).compile().as_text()
+            record_property(f"uncertainty_products_{budget}_bytes", len(hlo))
+            assert len(hlo) < 2_500_000
+            for got, want in zip(actual, reference):
+                np.testing.assert_allclose(got, want, **tol(np.max(np.abs(want)), n=4 * nbr.size))
