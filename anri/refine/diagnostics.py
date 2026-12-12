@@ -118,7 +118,11 @@ def resolution_map(
         else:
             if not source.attrs["solves_passed"]:
                 raise ValueError("the matrix-free covariance failed its inverse-solve check")
-            frozen = {k: source[k][:] for k in ("whitener", "inverse", "noise_whitener", "noise_samples") if k in source}
+            frozen = {k: source[k][:] for k in ("whitener", "inverse") if k in source}
+            if "noise_samples" in source:
+                frozen["noise_samples"] = source["noise_samples"]
+            elif "noise_whitener" in source:
+                frozen["noise_whitener"] = source["noise_whitener"][:]
             if "cache" in source:
                 frozen["cache"] = {k: arr[:] for k, arr in source["cache"].items()}
             else:

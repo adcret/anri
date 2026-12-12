@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator
 from functools import partial, reduce
 from itertools import groupby
 from operator import add, itemgetter
+from tempfile import TemporaryFile
 
 import jax
 import jax.numpy as jnp
@@ -35,6 +36,7 @@ def _capacity(n: int) -> int:
     return 1 << (int(n) - 1).bit_length()
 
 
+_PROBE_BYTES = 512 << 20
 _SIDE = 1 << 20  # Three 20-bit grid coordinates and one branch bit fit in int64.
 _UPPER = np.triu_indices(5)
 
@@ -259,6 +261,14 @@ def _total(stack: list) -> jax.Array | np.ndarray:
     return reduce(add, (part for part in stack if part is not None))
 
 
+def _sample_buffer(shape: tuple) -> np.ndarray:
+    """Back large probe sets by temporary storage, released with the last view."""
+    if 8 * np.prod(shape) <= _PROBE_BYTES:
+        return np.zeros(shape)
+    with TemporaryFile() as file:
+        return np.memmap(file, dtype=np.float64, mode="w+", shape=shape)
+
+
 def map_statistics(
     chunks: Iterable[tuple], geom: dict, system: dict, n_rows: int, reach: float = 6, block_size: int = 65536,
     probes: int = 0, seed: int = 0,
@@ -305,7 +315,7 @@ def map_statistics(
     # Carry pairs of equally deep block sums, also for rows revisited later in the stream.
     stats = np.zeros((len(rows), 5))
     var = np.zeros((len(rows), 5, 5))
-    noise = np.zeros((len(rows), 5, probes))
+    noise = _sample_buffer((len(rows), 5, probes))
     i, j = _UPPER
     # Keep the first visit in the output itself. Only revisited rows need
     # additional partial sums on the host.

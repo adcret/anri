@@ -115,7 +115,6 @@ def _uncertainty(
     safe[~physical] = 0
     safe[~physical, 0] = 1
     samples = frozen.get("noise_samples")
-    whitened = None if samples is None else np.asarray(frozen["whitener"]) @ np.asarray(samples)
     if samples is not None:
         group.attrs["covariance"] = ("sandwich under the recorded counts' variance, photons shared between windows "
                                      f"included, from {samples.shape[2]} cell-level samples (rf-cell-probes)")
@@ -134,6 +133,16 @@ def _uncertainty(
     else:
         normal, pre, wt = diagnostics._operators(frozen, chunk)
         w = frozen["whitener"]
+        # Whiten directly into the output. Keep complete individual probes
+        # contiguous within each slab so a solve can read one at a time.
+        whitened = None
+        if samples is not None:
+            block = min(32768, len(w))
+            whitened = group.create_dataset("noise_samples", shape=samples.shape, dtype=np.float64,
+                                            compression="lzf", chunks=(block, 5, 1))
+            for start in range(0, len(w), block):
+                sl = slice(start, start + block)
+                whitened[sl] = np.asarray(w[sl]) @ samples[sl]
         # Data-space sign probes have no component along a joint null direction.
         # Test an independent, continuous moment-space contrast against the true
         # residual first. A successful solve is a numerical check, not a rank proof.
@@ -157,8 +166,6 @@ def _uncertainty(
         _write_arrays(group, {"whitener": w, "inverse": frozen["inverse"]})
         if frozen.get("noise_whitener") is not None:
             _write_arrays(group, {"noise_whitener": frozen["noise_whitener"]})
-        if whitened is not None:
-            _write_arrays(group, {"noise_samples": whitened})
         if frozen["cache"] is None:
             _write_arrays(group, {"anchor": frozen["anchor"]})
             _write_arrays(group.create_group("operator"), frozen["operator"])

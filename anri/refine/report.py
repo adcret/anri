@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from functools import partial
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +19,7 @@ from anri.maths.utils import float64
 from anri.refine import catalogue, rays, solve
 from anri.refine import map as refmap
 
+_PROBE_BYTES = 512 << 20
 _PAIRS = jax.jit(refmap._pairs)
 _PACK = ((0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1))
 
@@ -453,7 +455,7 @@ def contrast_variance(
 def _probe(
     x: jax.Array, normal: Callable, precondition: Callable, adjoint: Callable, data_shape: tuple, key: jax.Array,
     probes: int, null: jax.Array | None, rtol: float, max_iter: int, groups: tuple | None = None,
-    samples: jax.Array | None = None,
+    samples: jax.Array | None = None, initial: jax.Array | None = None,
 ) -> tuple:  # fmt: skip
     shape = (len(x), 10) if groups is None else (len(groups[1]), 9, 9)
     if groups is not None:
@@ -478,8 +480,29 @@ def _probe(
             sample = dm[:, :, None] * dm[:, None, :]
         return total + sample, good & ok
 
-    total, good = jax.lax.fori_loop(0, probes, accumulate, (jnp.zeros(shape, x.dtype), jnp.bool_(True)))
+    start = jnp.zeros(shape, x.dtype) if initial is None else initial
+    total, good = jax.lax.fori_loop(0, probes, accumulate, (start, jnp.bool_(True)))
     return total / probes, good
+
+
+def _probes(x: jax.Array, normal: Callable, precondition: Callable, adjoint: Callable, data_shape: tuple,
+            key: jax.Array, probes: int, null: jax.Array | None, rtol: float, max_iter: int,
+            groups: tuple | None = None, samples: Any = None) -> jax.Array:
+    """Keep only one data-space column on the device for large sample sets."""
+    args = (x, normal, precondition, adjoint, data_shape, key)
+    if samples is None or 8 * np.prod(data_shape) * probes <= _PROBE_BYTES:
+        batch = None if samples is None else jnp.asarray(samples, jnp.float64)
+        value, good = _probe(*args, probes, null, rtol, max_iter, groups, batch)
+        _check_solve(good)
+        return value
+
+    # Preserve the order of the unscaled sum in _probe.
+    total = jnp.zeros((len(x), 10) if groups is None else (len(groups[1]), 9, 9), x.dtype)
+    for i in range(probes):
+        column = jnp.asarray(samples[..., i:i + 1], jnp.float64)
+        total, good = _probe(*args, 1, null, rtol, max_iter, groups, column, total)
+        _check_solve(good)
+    return total / probes
 
 
 def probe_diagonal(
@@ -502,8 +525,7 @@ def probe_diagonal(
     A zero-volume template retains its amplitude variance and has undefined physical readouts.
     """
     if samples is not None:
-        samples = jnp.asarray(samples, jnp.float64)
-        probes = int(samples.shape[-1])
+        probes = int(np.shape(samples)[-1])
     if not isinstance(probes, (int, np.integer)) or probes < 1:
         raise ValueError("probes must be a positive integer")
     with float64():
@@ -515,20 +537,8 @@ def probe_diagonal(
         # The amplitude contrast is independent of the physical readout Jacobian.
         # Evaluate that Jacobian at identity on zero-volume rows and discard it below.
         safe = jnp.where(zero[:, None], jnp.zeros_like(x).at[:, 0].set(1), x)
-        value, good = _probe(
-            safe,
-            _operator(apply_normal),
-            _operator(precondition),
-            _operator(whitened_transpose),
-            tuple(data_shape),
-            jax.random.PRNGKey(seed),
-            probes,
-            basis,
-            rtol,
-            max_iter,
-            samples=samples,
-        )
-        _check_solve(good)
+        value = _probes(safe, _operator(apply_normal), _operator(precondition), _operator(whitened_transpose),
+                        tuple(data_shape), jax.random.PRNGKey(seed), probes, basis, rtol, max_iter, samples=samples)
         volume_variance, variance = np.array(value[:, 0]), np.array(value[:, 1:])
         if not np.isfinite(variance).all():
             raise ValueError("population readouts must be defined at the supplied moments")
@@ -730,7 +740,7 @@ def block_means(
             total = np.bincount(membership, weights=x[:, 0])
             if probing:
                 assert whitened_transpose is not None and data_shape is not None
-                values, good = _probe(
+                values = _probes(
                     jnp.asarray(readouts),
                     normal,
                     pre,
@@ -742,9 +752,8 @@ def block_means(
                     rtol,
                     max_iter,
                     (membership, np.where(total > 0, total, 1), mean, x[:, :1]),
-                    samples=None if samples is None else jnp.asarray(samples, jnp.float64),
+                    samples=samples,
                 )
-                _check_solve(good)
                 covs = np.array(values)
                 sampling = {"probes": voxel_probes, "relative_variance_se_bound": np.sqrt(2 / voxel_probes)}
             else:

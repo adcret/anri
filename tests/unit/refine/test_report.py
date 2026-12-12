@@ -269,3 +269,25 @@ def test_resolution_map():
         2: level([0.08, 0.4, np.inf], [0, 0, 1, 2]),
     }
     np.testing.assert_equal(report.resolution_map(blocks, 0.1), [2, 1, 4, np.nan])
+
+
+def test_probe_columns(monkeypatch):
+    from anri.refine import reading
+
+    x = np.zeros((2, 16))
+    x[:, 0] = 1
+    samples = np.random.default_rng(0).normal(size=(2, 16, 4))
+
+    def same(v):
+        return v
+
+    args = {"x": x}, same, same, same, x.shape
+    expected = report.probe_diagonal(*args, samples=samples)
+    monkeypatch.setattr(reading, "_PROBE_BYTES", 0)
+    monkeypatch.setattr(report, "_PROBE_BYTES", 0)
+    disk = reading._sample_buffer(samples.shape)
+    assert isinstance(disk, np.memmap)
+    disk[:] = samples
+    actual = report.probe_diagonal(*args, samples=disk)
+    for k in ("variance", "volume_variance"):
+        np.testing.assert_array_equal(expected[k], actual[k])
