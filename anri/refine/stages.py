@@ -128,7 +128,10 @@ def _solve_width(frozen: dict, columns: int, chunk: int) -> int:
     else:
         # General operator gathers and scatters at most one tile of pairs at a time.
         per_column += 48 * min(32768, op["nbr"].size) + 15 * chunk
-    return min(columns, max(1, budget // (8 * per_column)))
+    limit = max(1, budget // (8 * per_column))
+    # Balance the fewest possible groups. Masked padding still costs a full product column.
+    groups = (columns + limit - 1) // limit
+    return (columns + groups - 1) // groups
 
 
 def _uncertainty(

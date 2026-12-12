@@ -231,6 +231,15 @@ def test_final_linearisation(files, monkeypatch):
         np.testing.assert_equal(old[k], new[k])
 
 
+def test_solve_width():
+    # Only lengths and the CSR byte count matter. No layer-sized allocation.
+    frozen = {"operator": {"nbr": np.arange(2, dtype=np.int32)}, "pair_bytes": 1, "buckets": {32: [0]}}
+    assert stages._solve_width(dict(frozen, inverse=range(4261)), 33, 256) == 33
+    layer = dict(frozen, inverse=range(62875))
+    assert stages._solve_width(layer, 22, 256) == 22
+    assert stages._solve_width(layer, 33, 256) == 17
+
+
 @pytest.mark.parametrize("paged", [False, True])
 def test_probe_report(files, tmp_path, monkeypatch, paged):
     pop, sparse, options = files
