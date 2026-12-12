@@ -175,8 +175,8 @@ def _stream(
         if gram:
             assert metric is not None
             a = y.transpose(0, 2, 1, 3).reshape(chunk, 5, n * 16)
-            flat = a.reshape(-1, n * 16)
-            total = total + flat.T @ (metric[window] @ a).reshape(flat.shape)
+            matrix = a.reshape(-1, n * 16)
+            total = total + matrix.T @ (metric[window] @ a).reshape(matrix.shape)
         if forward:
             total = total.at[rows].set(y, mode="drop")
         return total, None
