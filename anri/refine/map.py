@@ -11,7 +11,7 @@ import numpy as np
 from jax.typing import ArrayLike
 
 from anri.maths.utils import float64
-from anri.refine.rays import _design, _window_design
+from anri.refine.rays import _design, _dyad, _packed_dyad, _window_design
 
 _PACK = ((0, 1, 2, 1, 0, 0), (0, 1, 2, 2, 2, 1))
 
@@ -91,6 +91,187 @@ def _projected_pair(
     return col, *jac, (zero, zero, zero, zero, weight / l2)
 
 
+def _pair_plan(system: dict) -> dict | None:
+    """Choose one program width per nonempty catalogue window on supported NVIDIA GPUs."""
+    if jax.default_backend() != "gpu" or "NVIDIA" not in jax.devices()[0].device_kind:
+        return None
+    try:
+        from jax.experimental.pallas import triton as plt
+    except ImportError:
+        return None
+    if not hasattr(plt, "CompilerParams") or not hasattr(plt, "atomic_add"):
+        return None
+    nbr = system["nbr"]
+    widths = np.diff(system["ptr"]) if "ptr" in system else np.full(len(nbr), nbr.shape[1])
+    if widths.max(initial=0) > 512:
+        # Larger windows can span several tiles in the general operator.
+        return None
+    buckets = {}
+    lo = 0
+    for width in (32, 64, 128, 256, 512):
+        ids = np.flatnonzero((widths > lo) & (widths <= width)).astype(np.int32)
+        if len(ids):
+            buckets[width] = jnp.asarray(ids)
+        lo = width
+    return buckets or None
+
+
+def _window_product(
+    i: jax.Array, entries: jax.Array, live: jax.Array, inputs: tuple, whiten: bool, inline: bool
+) -> tuple:
+    """Reduce one whole window, then apply its transpose. Each tuple index is a fixed coordinate."""
+    src, centre, wcov, mass, mean, cov, response, metric, data = inputs
+    j = jnp.maximum(entries, 0)
+    s = src[j]
+    c = tuple(centre[i, k] for k in range(3))
+    h = wcov[i, 0, 0]
+    theta = (mass[j], *(mean[j, k] for k in range(3)), *(cov[j, k, l] for k, l in zip(*_PACK)))
+    tangent = tuple(tuple(response[j, k, l] for l in range(3)) for k in range(10))
+    if inline:
+        # Paged lists have a tighter memory budget. Project here to avoid O(sources) scratch.
+        g0, pop, vector, anchor, offset, boundary = data
+        k = pop[s]
+        g = tuple(g0[s, axis] for axis in range(3))
+        dyad = _packed_dyad(*g)
+
+        def project(z: jax.Array, start: int) -> tuple:
+            u = tuple(_dot(tuple(z[k, start + row * 3 + col] for col in range(3)), g) for row in range(3))
+            return u, _dot(dyad, tuple(z[k, start + col] for col in range(9, 15)))
+
+        u, q = project(anchor, 0)
+        a = tuple(y + z for y, z in zip(g, u))
+        b = _dot(dyad, tuple(offset[k, col] for col in range(6)))
+        v, t = project(vector, 1)
+        x = (vector[k, 0], *v, t)
+    else:
+        vector, deformed, anchor, offset, boundary = data
+        k = s
+        a = tuple(deformed[s, col] for col in range(3))
+        u = tuple(anchor[s, col] for col in (1, 2, 3))
+        q, b = anchor[s, 4], offset[s]
+        x = tuple(vector[s, col] for col in range(5))
+    columns = _projected_pair(c, h, a, u, q, b, theta, tangent, boundary[k] != 0)
+    live = live & (entries >= 0) & (theta[0] != 0)
+    y = tuple(jnp.sum(jnp.where(live, _dot(row, x), 0.0)) for row in zip(*columns))
+    m = tuple(tuple(metric[i, k, l] for l in range(5)) for k in range(5))
+    z = tuple(_dot(row, y) for row in m)
+    if whiten:
+        z = tuple(_dot(row, z) for row in zip(*m))
+    values = tuple(_dot(column, z) for column in columns)
+    if inline:
+        values = (values[0], *(v * gj for v in values[1:4] for gj in g), *(values[4] * d for d in dyad))
+    return k, live, values
+
+
+def _project(z: jax.Array, g: jax.Array, pop: jax.Array, dyad: jax.Array) -> tuple:
+    """Project population moments once per indexed source (rf-map-operator)."""
+    x = z[pop]
+    u = jnp.einsum("sij,sj->si", x[:, 1:10].reshape(-1, 3, 3), g)
+    return x, u, jnp.sum(x[:, 10:] * dyad, axis=1)
+
+
+def _product_inputs(system: dict, anchor: jax.Array, x: jax.Array, matrix: jax.Array, inline: bool) -> tuple:
+    """Supply raw or projected vectors and the matching transpose to the same window kernel."""
+    args = tuple(system[k] for k in ("src", "centre", "wcov", "mass", "mean", "cov", "response"))
+    g, pop = system["g0"], system["pop"]
+    boundary = system["boundary"].astype(jnp.int32)
+    if inline:
+        data = (g, pop, x, anchor, system["metric_offset"], boundary)
+        return (*args, matrix, data), x, lambda result: result
+
+    dyad = _dyad(g)
+
+    def project(z: jax.Array) -> jax.Array:
+        rows, u, q = _project(z, g, pop, dyad)
+        return jnp.column_stack((rows[:, 0], u, q))
+
+    v = project(x)
+    u = project(jnp.pad(anchor, ((0, 0), (1, 0))))
+    b = jnp.sum(system["metric_offset"][pop] * dyad, axis=1)
+    data = (v, g + u[:, 1:4], u, b, boundary[pop])
+    transpose = jax.linear_transpose(project, x)
+    return (*args, matrix, data), v, lambda result: transpose(result)[0]
+
+
+def _projected_normal(
+    system: dict, anchor: jax.Array, buckets: dict, x: jax.Array, chunk: int, matrix: jax.Array, whiten: bool
+) -> jax.Array:
+    """One fused JAX program per width. Paged lists reuse the ordinary CSR page boundaries."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as plt
+
+    paged = "load" in system
+    args, v, transpose = _product_inputs(system, anchor, x, matrix, paged)
+    ptr = system.get("ptr")
+    if ptr is None:
+        ptr = jnp.arange(len(system["centre"]) + 1, dtype=jnp.int64) * system["nbr"].shape[1]
+
+    def kernel(
+        _: jax.Array,
+        windows: jax.Array,
+        offsets: jax.Array,
+        nbr: jax.Array,
+        bounds: jax.Array,
+        inputs: tuple,
+        result: jax.Array,
+        *,
+        width: int,
+    ) -> None:
+        pos = pl.program_id(0)
+
+        def one() -> None:
+            i = windows[bounds[0] + pos]
+            start, stop = offsets[i], offsets[i + 1]
+            lane = jnp.arange(width, dtype=jnp.int32)
+            live = lane < stop - start
+            entries = nbr[start - bounds[2] + jnp.where(live, lane, 0)]
+            s, valid, values = _window_product(i, entries, live, inputs, whiten, paged)
+            for k, value in enumerate(values):
+                plt.atomic_add(result, (s, k), value, mask=valid)
+
+        if paged:
+            pl.when(pos < bounds[1])(one)
+        else:
+            one()
+
+    def page(index: jax.Array, total: jax.Array) -> jax.Array:
+        if paged:
+            rows = system["spans"][index] * chunk
+            data = system["load"](index)
+            base = ptr[rows[0]]
+        else:
+            data = system["nbr"].ravel()
+            base = 0
+
+        def bucket(total: jax.Array, width: int, ids: jax.Array) -> jax.Array:
+            size = min(len(ids), 65536) if paged else len(ids)
+            call = pl.pallas_call(
+                partial(kernel, width=width),
+                out_shape=jax.ShapeDtypeStruct(v.shape, v.dtype),
+                grid=(size,),
+                input_output_aliases={0: 0},
+                compiler_params=plt.CompilerParams(num_warps=width // 32),
+            )
+            if paged:
+                lo, hi = jnp.searchsorted(ids, rows)
+
+                def run(i: jax.Array, accum: jax.Array) -> jax.Array:
+                    start = lo + i * size
+                    bounds = jnp.array([start, hi - start, base], jnp.int64)
+                    return call(accum, ids, ptr, data, bounds, args)
+
+                return jax.lax.fori_loop(0, (hi - lo + size - 1) // size, run, total)
+            return call(total, ids, ptr, data, jnp.zeros(3, jnp.int64), args)
+
+        for width, ids in buckets.items():
+            total = bucket(total, width, ids)
+        return total
+
+    zero = jnp.zeros_like(v)
+    out = jax.lax.fori_loop(0, len(system["spans"]), page, zero) if paged else page(jnp.int32(0), zero)
+    return transpose(out)
+
+
 def _pages(system: dict, chunk: int) -> dict:
     """Page a large host CSR list at complete chunk boundaries.
 
@@ -121,13 +302,13 @@ def _pages(system: dict, chunk: int) -> dict:
     return {"spans": jnp.asarray(spans), "load": jax.tree_util.Partial(load)}
 
 
-def _arrays(system: dict, chunk: int | None = None) -> dict:
+def _arrays(system: dict, chunk: int | None = None, pair_bytes: int = 0) -> dict:
     """Take only the operator inputs from the system, keeping indices integral."""
     data = {key: jnp.asarray(system[key], jnp.float64) for key in ("g0", "centre", "wcov", "mass", "mean", "cov")}
     data.update({key: jnp.asarray(system[key], jnp.int32) for key in ("pop", "src")})
     if "load" in system:
         data.update(load=system["load"], spans=system["spans"])
-    elif chunk is not None and "ptr" in system and system["nbr"].nbytes > _RESIDENT:
+    elif chunk is not None and "ptr" in system and system["nbr"].nbytes > (pair_bytes or _RESIDENT):
         data.update(_pages(system, chunk))
     else:
         data["nbr"] = jnp.asarray(system["nbr"], jnp.int32)
@@ -218,6 +399,10 @@ def _stream(
     batches = _chunks(length, chunk)
     nbr = system.get("nbr")
     normal = x is not None and (metric is not None or whitener is not None)
+    if normal and "buckets" in system:
+        matrix = metric if whitener is None else whitener
+        assert x is not None and matrix is not None
+        return _projected_normal(system, anchor, system["buckets"], x, chunk, matrix, whitener is not None)
     forward = x is not None and not normal
     blocks = x is None and r is None
     n = len(anchor) if n_populations is None else n_populations
@@ -421,8 +606,7 @@ def _pair_cache(system: dict, anchor: jax.Array, windows: jax.Array, entries: ja
         # Bound the projection table by the number of pairs even in that case.
         g, pop = g[source], pop[source]
         source = jnp.arange(len(source), dtype=jnp.int32)
-    # Unit normalisation exposes the six coefficients of the packed quadratic form in rays._design.
-    dyad = _design(g, jnp.ones(len(g)), jnp.array([1.0, 0.0, 0.0]))[:, 4, 10:]
+    dyad = _dyad(g)
     inv_l = 1 / jnp.linalg.norm(system["centre"], axis=1)
     col, jac, w = jax.lax.map(terms, (windows, entries))
     response = {} if jac is None else {"jac": jac.reshape(-1, 5, 3), "weight": w.ravel()}
@@ -443,9 +627,7 @@ def _pair_cache(system: dict, anchor: jax.Array, windows: jax.Array, entries: ja
 def _cached_forward(x: jax.Array, cache: dict) -> jax.Array:
     """Apply the cached response, projecting each population only once per source."""
     window, source = cache["window"], cache["source"]
-    z = x[cache["pop"]]
-    u = jnp.einsum("sij,sj->si", z[:, 1:10].reshape(-1, 3, 3), cache["g"])
-    q = jnp.sum(z[:, 10:] * cache["dyad"], axis=1)
+    z, u, q = _project(x, cache["g"], cache["pop"], cache["dyad"])
     col = cache["column"]
     w = cache.get("weight", col[:, 0])
     if "jac" in cache:

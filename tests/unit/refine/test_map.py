@@ -293,3 +293,63 @@ def test_streamed_normal_tiles(example, record_property, monkeypatch):
         hlo = normal.lower(paged, anchor, x, metric).compile().as_text()
         record_property("paged_hlo_bytes", len(hlo))
         assert len(hlo) < 1_500_000
+
+
+def test_projected_normal(example, record_property, monkeypatch):
+    import jax.numpy as jnp
+
+    system, anchor, x, _, metric = example
+    nbr = system["nbr"].copy()
+    nbr[0] = -1
+    nbr[-1] = [1, 0, 0, 3]
+    system = dict(
+        system,
+        nbr=nbr,
+        wcov=np.broadcast_to(np.eye(3) * 0.1, (len(nbr), 3, 3)),
+        response=np.random.default_rng(42).normal(size=(len(nbr), 10, 3)),
+        metric_offset=anchor[:, 9:],
+        boundary=np.array([True, False, False]),
+    )
+    csr = dict(system, ptr=np.r_[0, np.cumsum((nbr >= 0).sum(axis=1))], nbr=nbr[nbr >= 0])
+    monkeypatch.setattr(refmap, "_PAGE", 8)
+
+    def normal(op, a, v, m, paged):
+        if "buckets" in op:
+            if paged:
+                return refmap._stream(op, a, 2, x=v, whitener=m)
+            return refmap._stream(op, a, 2, x=v, metric=m)
+        # Exercise both window bodies in CPU CI with ordinary JAX arrays.
+        inputs, target, transpose = refmap._product_inputs(op, a, v, m, paged)
+
+        def one(i, entries):
+            return refmap._window_product(i, entries, entries >= 0, inputs, paged, paged)
+
+        s, valid, values = jax.vmap(one)(jnp.arange(len(m)), op["nbr"])
+        result = jnp.zeros_like(target).at[s].add(jnp.where(valid[..., None], jnp.stack(values, axis=-1), 0))
+        return transpose(result)
+
+    kernel = jax.jit(normal, static_argnames="paged")
+    with float64():
+        anchor, x, metric = jax.device_put((anchor, x, metric))
+        for layout, cap in ((system, 1024), (csr, 1024), (csr, 1)):
+            paged = cap == 1
+            plan = refmap._pair_plan(layout)
+            if plan:
+                op = refmap._arrays(layout, 2, cap)
+                assert ("load" in op) == paged
+                op["buckets"] = plan
+            elif layout is csr and not paged:
+                continue
+            else:
+                op = refmap._arrays(system)
+            m = jnp.tril(metric) if paged else metric
+            weight = m.swapaxes(1, 2) @ m if paged else m
+            want = refmap._stream(refmap._arrays(system), anchor, 2, x=x, metric=weight)
+            before = kernel._cache_size()
+            got = kernel(op, anchor, x, m, paged)
+            kernel(op, anchor, -x, m, paged).block_until_ready()
+            assert kernel._cache_size() == before + 1
+            hlo = kernel.lower(op, anchor, x, m, paged).compile().as_text()
+            record_property(f"projected_{before}_hlo_bytes", len(hlo))
+            assert len(hlo) < 1_500_000
+            np.testing.assert_allclose(got, want, **tol(np.max(np.abs(want)), n=4 * nbr.size))

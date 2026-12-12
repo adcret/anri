@@ -34,9 +34,17 @@ def _design(
     # D is row-major: row i of D affects only component i of the first moment.
     first = jnp.einsum("ij,...k->...ijk", jnp.eye(3, dtype=g.dtype), g / length[..., None])
     block = block.at[..., 1:4, 1:10].set(first.reshape(g.shape[:-1] + (3, 9)))
-    x, y, z = jnp.moveaxis(g / length[..., None], -1, 0)
-    metric = jnp.stack([x * x, y * y, z * z, 2 * y * z, 2 * x * z, 2 * x * y], axis=-1)
-    return block.at[..., 4, 10:].set(metric) * weight[..., None, None]
+    return block.at[..., 4, 10:].set(_dyad(g / length[..., None])) * weight[..., None, None]
+
+
+def _dyad(g: jax.Array) -> jax.Array:
+    """Coefficients of the packed quadratic form in the six metric coordinates."""
+    x, y, z = jnp.moveaxis(g, -1, 0)
+    return jnp.stack(_packed_dyad(x, y, z), axis=-1)
+
+
+def _packed_dyad(x: jax.Array, y: jax.Array, z: jax.Array) -> tuple:
+    return x * x, y * y, z * z, 2 * y * z, 2 * x * z, 2 * x * y
 
 
 def design(reference: ArrayLike, weight: ArrayLike, centre: ArrayLike) -> jax.Array:
