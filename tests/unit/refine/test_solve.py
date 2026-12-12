@@ -43,18 +43,20 @@ def test_pcg(singular):
     want = np.linalg.lstsq(a, b, rcond=None)[0]
     with float64():
         normal, rhs = jnp.asarray(a.T @ a), jnp.asarray(a.T @ b)
-        # With identity preconditioning and zero start every iterate is in the row space.
-        diagonal = jnp.diag(normal) if singular == "full" else 1
-        x, info = solve.pcg(lambda v: normal @ v, rhs, lambda v: v / diagonal, np.zeros(8), epsilon=1e-10)
-    x = np.asarray(x)
+        # In the mixed case the two exact nulls are rounded differently
+        # by the Gram and RHS. Leakage into those directions can even give
+        # negative curvature. Project onto the known six-dimensional row
+        # space in this fixture and check the whole minimum-norm solution.
+        if singular == "mixed":
+            rows = np.linalg.svd(a, full_matrices=False)[2][:6]
+            pre = jnp.asarray(rows.T @ rows)
+        elif singular == "full":
+            pre = jnp.diag(1 / jnp.diag(normal))
+        else:
+            pre = jnp.eye(8)
+        x, info = solve.pcg(lambda v: normal @ v, rhs, lambda v: pre @ v, np.zeros(8), epsilon=1e-10)
     assert info["converged"] and float(info["estimate_squared"]) <= 1e-20
-    if singular == "mixed":
-        # Forming this Gram and rhs separately rounds the exact dependencies differently.
-        # Only the identifiable projection can be compared after iterating on that rounded system.
-        rows = np.linalg.svd(a, full_matrices=False)[2][:6]
-        np.testing.assert_allclose(rows @ x, rows @ want, atol=1e-10, rtol=0)
-    else:
-        np.testing.assert_allclose(x, want, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(x, want, atol=1e-10, rtol=0)
 
 
 def test_pcg_stop():

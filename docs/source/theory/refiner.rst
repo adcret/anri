@@ -2482,6 +2482,18 @@ Lagrange's identity; :math:`\matr{\Sigma} - \lambda\matr{W}^{-1}` congruent to :
 :math:`\|\vec{e}_0\|_{\matr{A}}^2`, in exact rationals on a rank-deficient system; the quadratic form of the last
 relation; :math:`\operatorname{tr}(\matr{A}\matr{A}^+) = \operatorname{rank}\matr{A}`, exact; the numbers).
 
+**Floating point in the delayed test.** On a small system the remaining residual can be
+representable while its square underflows before the delay ends. A common binary scale
+:math:`s` on all three inner products in one step leaves both ratios unchanged.
+Indeed :math:`(s r)^T z=s(r^T z)` by distributivity, and the same holds for
+:math:`p^T A p` and :math:`r_{k+1}^T z_{k+1}`. Divide the scaled decrement by
+:math:`s` before storing it. Below :math:`r^Tz=2^{-512}` the code can shift
+the products up by 512 binary places. Scaling by a power of two is exact within
+the normal exponent range. This extends the range of the ratios without changing
+the curvature or delayed tests. It cannot recover an already underflowed vector.
+
+**Proof:** ``tests/theory/test_refiner.py::test_stop_scaling``.
+
 **The tail of the spectrum.** :eq:`rf-cg` bounds the iterations by the smallest eigenvalue. Where the spectrum runs
 on towards zero (a merged domain beyond its resolution, :eq:`rf-resolution`; the weak combinations,
 :eq:`rf-amplify`), what matters is how much of the start's error lies there. Write :math:`\matr{S} =

@@ -2585,6 +2585,17 @@ def test_block_precond():
     assert all(abs(sp.im(v)) < sp.Float("1e-25") for v in lam)
 
 
+def test_stop_scaling():
+    """rf-stop. Common scaling leaves the step, direction and physical decrement unchanged."""
+    r, z, p, ap, next_r, next_z = (sp.Matrix(sp.symbols(f"{v}0:3")) for v in ("r", "z", "p", "a", "u", "v"))
+    scale = sp.Symbol("s", positive=True)
+    alpha = r.dot(z) / p.dot(ap)
+    scaled = (scale * r).dot(z) / (scale * p).dot(ap)
+    assert sp.cancel(scaled - alpha) == 0
+    assert sp.cancel((scale * next_r).dot(next_z) / (scale * r).dot(z) - next_r.dot(next_z) / r.dot(z)) == 0
+    assert sp.cancel(scaled * (scale * r).dot(z) / scale - alpha * r.dot(z)) == 0
+
+
 def test_stop():
     """rf-stop. (1) chi^2(Y + e) - chi^2(Y) - e^T A e - 2 e^T G^T W (G Y - T) = 0 as a polynomial (G 4 x 2, W
     symmetric, all symbolic): the excess is |e|_A^2 wherever the normal equations hold, at any rank. (2) c = A w:

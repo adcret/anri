@@ -123,31 +123,37 @@ def pcg(
         # Re-sum a short ring each step: subtracting early, large decrements from a running
         # sum would lose the tiny decrements that actually decide convergence.
         hist = jnp.full((delay,), jnp.inf, x.dtype)
-        initial = (jnp.int32(0), x, r, z, rz, hist, jnp.where(zero, 0.0, jnp.inf), zero, ~zero & (rz > 0))
+        # rf-stop: a tiny residual can have a square below the exponent
+        # range before the delayed window fills. Scale the dots together.
+        shift = 2.0**512
+        scale = jnp.where(rz < 1 / shift, shift, 1.)
+        rz = jax.lax.cond(scale > 1, lambda: jnp.vdot(scale * r, z), lambda: rz)
+        initial = (jnp.int32(0), x, r, z, rz, scale, hist, jnp.where(zero, 0.0, jnp.inf), zero, ~zero & (rz > 0))
 
         def condition(state: tuple) -> jax.Array:
             it, *_, done, live = state
             return (it < max_iter) & live & ~done
 
         def step(state: tuple) -> tuple:
-            it, x, r, p, rz, hist, _, _, _ = state
+            it, x, r, p, rz, scale, hist, _, _, _ = state
             ap = apply_normal(p)
-            pap = jnp.vdot(p, ap)
+            pap = jnp.vdot(scale * p, ap)
             valid = (pap > 0) & jnp.isfinite(pap)
             alpha = jnp.where(valid, rz / jnp.where(valid, pap, 1), 0)
             x = x + alpha * p
             r = r - alpha * ap
             z = precondition(r)
-            new_rz = jnp.vdot(r, z)
-            hist = hist.at[it % delay].set(alpha * rz)
+            new_rz = jnp.vdot(scale * r, z)
+            hist = hist.at[it % delay].set(alpha * rz / scale)
             exact = jnp.all(r == 0)
             estimate = jnp.where(exact, 0.0, hist.sum())
             live = valid & jnp.isfinite(new_rz) & (new_rz > 0)
             done = valid & (exact | ((new_rz >= 0) & (estimate <= epsilon**2)))
-            return it + 1, x, r, z + (new_rz / rz) * p, new_rz, hist, estimate, done, live
+            adjust = jnp.where((scale == 1) & (new_rz < 1 / shift), shift, 1.)
+            return it + 1, x, r, z + (new_rz / rz) * p, new_rz * adjust, scale * adjust, hist, estimate, done, live
 
-        it, x, _, _, rz, _, estimate, done, _ = jax.lax.while_loop(condition, step, initial)
-        return x, {"iterations": it, "estimate_squared": estimate, "rz": rz, "converged": done & (it < max_iter)}
+        it, x, _, _, rz, scale, _, estimate, done, _ = jax.lax.while_loop(condition, step, initial)
+        return x, {"iterations": it, "estimate_squared": estimate, "rz": rz / scale, "converged": done & (it < max_iter)}
 
 
 def _mv(matrix: jax.Array, vector: jax.Array) -> jax.Array:
