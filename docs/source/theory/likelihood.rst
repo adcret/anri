@@ -323,6 +323,73 @@ are lit, each bin down-weighted by how many (voxel, orientation) pairs could exp
 
 **Code:** :func:`anri.index.occupancy.candidates`, :func:`anri.index.occupancy.fit_occupancy`.
 
+**The first pass as a projection.** The candidates' first pass, :math:`A\mathbf{1}`, is a sum over every (voxel,
+orientation, prediction), :math:`N_v N_q N_j` system entries, and costs as much as the second; but the voxel enters
+an entry in only two places. In :eq:`idx-weight` and :eq:`idx-bilinear`, a prediction :math:`(q, j)` of ring
+:math:`r_j` lands at :math:`(\eta_{qj}, \omega_{qj})` whatever the voxel (parallax is ignored), with the voxel-free
+weight :math:`g_{qj} = L P |F|^2 c` and the bilinear shares :math:`\beta_e(\eta_{qj})\, \beta_o(\omega_{qj})`; the
+voxel sets only the row weights :math:`\rho_k(v, \omega_{qj})` (two rows, or the beam profile) and, with absorption,
+the transmission :math:`T_v(\omega_{qj}, \eta_{qj}, r_j)` (:eq:`int-absorption`). With :math:`X_{ko}` the exposure of
+row :math:`k` in omega bin :math:`o`, and :math:`b = (r, e, o, k)`, exchanging the sums gives
+
+.. math::
+    :label: lik-ones-projection
+
+    (A\mathbf{1})_b = \sum_{q}\sum_{j:\, r_j = r} g_{qj}\, \beta_e(\eta_{qj})\, \beta_o(\omega_{qj})\, X_{ko}\;
+    \Pi_k(\omega_{qj}, \eta_{qj}, r_j),
+    \qquad
+    \Pi_k(\omega, \eta, r) = \sum_v T_v(\omega, \eta, r)\, \rho_k(v, \omega),
+
+exactly: :math:`\Pi_k` is the sample's projection onto row :math:`k`, each voxel weighted by its transmission. It
+holds for both row models; it does not hold as written for rows whose dty changes with the omega bin (``ddty``: fly
+and helical scans), where the row weight also depends on the bin the voxel's row is rounded to.
+
+**Proof:** ``tests/theory/test_likelihood.py::test_ones_projection``.
+
+**Code:** not yet (:func:`anri.index.occupancy.candidates` sums the entries).
+
+Evaluated at every prediction's own :math:`(\omega, \eta)`, :math:`\Pi` still costs :math:`N_v` per prediction, as
+before. It saves work only read from a table. Without absorption (:math:`T = 1`) it depends on :math:`\omega` alone,
+one table of :math:`N_\omega \times N_k` values, each a sum over the voxels, :math:`N_\omega N_v` operations against
+the pass's :math:`N_v N_q N_j` (on a layer of the 2026 ID11 Al data, :math:`N_q N_j = 131072 \times 676 \approx 9
+\times 10^7` against :math:`N_\omega \approx 10^5`). Read linearly between table points :math:`h` apart (radians), for the
+2-row model each voxel's share of :math:`\Pi_k` is wrong by at most
+
+.. math::
+    :label: lik-projection-table
+
+    |\tilde\rho_k - \rho_k| \le \frac{h\, a_v}{\Delta y}\left(\frac{1}{2} + \frac{h}{8}\right),
+    \qquad \text{if } \frac{h\, a_v}{\Delta y} < 1,
+
+with :math:`a_v` the amplitude of the voxel's dty sinusoid. By :eq:`dif-dty` the voxel's dty is affine in
+:math:`\vec o`, which is linear in :math:`(\cos\omega, \sin\omega)`, so its fractional row is :math:`f_v(\omega) =
+\alpha + (p_v\cos\omega + q_v\sin\omega)/\Delta y` and :math:`|f_v'|, |f_v''| \le a_v/\Delta y`, :math:`a_v =
+\sqrt{p_v^2 + q_v^2}` (the voxel's distance from the rotation axis, for a beam along :math:`x` and no tilts). The
+2-row weight is the hat :math:`\rho_k = \Lambda(f_v - k)`, :math:`\Lambda(x) = \max(0, 1 - |x|)`: linear between its
+kinks at :math:`x = -1, 0, 1`, where its slope jumps by 1, 2 and 1. Linear interpolation over :math:`[0, h]` is wrong
+at :math:`x` by :math:`\int_0^h G(x, t)\, \phi''(t)\, dt` (:eq:`idx-chord-table`'s Green's function, :math:`0 \le G
+\le h/4`, :math:`\int_0^h G = x(h - x)/2 \le h^2/8`), with :math:`\phi'' = \Lambda'(f)\, f''` between the kinks and a
+point mass :math:`J\, |f'|` at each kink the voxel crosses, :math:`J` its jump. While :math:`h\, a_v/\Delta y < 1` the
+row moves by less than 1 over the step, so at most one kink is crossed, :math:`J \le 2`, and :math:`|\Lambda'| \le 1`,
+which gives :eq:`lik-projection-table`. The first term is paid only by voxels crossing a kink within the step, a
+fraction of about :math:`3 h a_v/\Delta y` of those that reach the row; the second by every one, and is
+:math:`h/4` of the first.
+
+**Proof:** ``tests/theory/test_likelihood.py::test_projection_table_bound`` (the kink's interpolation error, the
+Green's function and its integral, the sinusoid's derivatives).
+
+**Code:** not yet.
+
+With absorption :math:`T_v` depends on :math:`(\omega, \eta)` and the ring's :math:`2\theta` too: a table of
+:math:`N_\omega N_\eta N_r N_k` values, each still a sum over the voxels, and an interpolation error in :math:`\eta`
+with no bound yet. :math:`T` is smooth and could be read on a coarser grid than :math:`\rho`, but it multiplies
+:math:`\rho` inside the sum over voxels, so the two grids cannot simply be separated; what such a table costs is not
+worked out. The candidates only choose the support: the fit is then MLEM with the exact
+:math:`A`, and the pricing certificate (:eq:`ls-kkt`) tests every orientation of the last level
+against it. A table without absorption would only change which orientations are tried first, by at most :math:`1 -
+\min T` of each bin's weight. That is a choice of method for the maintainer, not made here.
+
+
 **Coarse to fine**: the fit stage runs this fit level by level, the first on voxels sized to the orientations' error
 and with every orientation as a candidate, the later ones on finer voxels and orientations, each voxel over what its
 coarser neighbourhood held (:doc:`localsearch`).

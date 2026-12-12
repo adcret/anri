@@ -656,3 +656,97 @@ def test_candidates_background_code():
             nz = a > 0
             want = c * (a[nz] * d[nz] / (c * A1[nz] + bg[nz])).sum() / a[nz].sum()
             assert abs(f1[v, k] - want) <= (nz.sum() + 4) * 4 * e32 * abs(want)
+
+
+def test_ones_projection():
+    """lik-ones-projection: A 1 from idx-weight's entries, summed over voxels first, is the predictions' sum of Pi.
+
+    A small case with every factor a free symbol: 3 voxels, 2 orientations, 2 predictions each (rings 0 and 1), each
+    spread over 2 eta bins, 2 omega bins and 2 rows. A_{b, vq} is built from its definition, the sum over the
+    predictions j of ring r(b) of g beta_e beta_o X_ko T_v rho_k; A 1 sums it over (v, q). Pi_k sums T_v rho_k over
+    the voxels only. The two agree in every bin.
+    """
+    nv, nq, nj, rings = 3, 2, 2, (0, 1)
+    ring = {(q, j): rings[j] for q in range(nq) for j in range(nj)}
+    e0 = {(q, j): q + j for q in range(nq) for j in range(nj)}  # each prediction's first eta and omega bin
+    o0 = {(q, j): 2 * q + j for q in range(nq) for j in range(nj)}
+    g = {(q, j): sp.Symbol(f"g{q}{j}") for q in range(nq) for j in range(nj)}
+    be = {(q, j, i): sp.Symbol(f"be{q}{j}{i}") for q in range(nq) for j in range(nj) for i in range(2)}
+    bo = {(q, j, i): sp.Symbol(f"bo{q}{j}{i}") for q in range(nq) for j in range(nj) for i in range(2)}
+    T = {(v, q, j): sp.Symbol(f"T{v}{q}{j}") for v in range(nv) for q in range(nq) for j in range(nj)}
+    rho = {(v, q, j, k): sp.Symbol(f"rho{v}{q}{j}{k}") for v in range(nv) for q in range(nq) for j in range(nj)
+           for k in range(2)}  # fmt: skip
+    X = {(k, o): sp.Symbol(f"X{k}{o}") for k in range(2) for o in range(5)}
+
+    def entry(b, v, q):  # A_{b, vq}: idx-weight with idx-bilinear's shares, the rows' weights and exposure
+        r, e, o, k = b
+        return sum(g[q, j] * be[q, j, e - e0[q, j]] * bo[q, j, o - o0[q, j]] * X[k, o] * T[v, q, j] * rho[v, q, j, k]
+                   for j in range(nj)
+                   if ring[q, j] == r and 0 <= e - e0[q, j] < 2 and 0 <= o - o0[q, j] < 2)  # fmt: skip
+
+    def projected(b):  # lik-ones-projection
+        r, e, o, k = b
+        return sum(g[q, j] * be[q, j, e - e0[q, j]] * bo[q, j, o - o0[q, j]] * X[k, o]
+                   * sum(T[v, q, j] * rho[v, q, j, k] for v in range(nv))
+                   for q in range(nq) for j in range(nj)
+                   if ring[q, j] == r and 0 <= e - e0[q, j] < 2 and 0 <= o - o0[q, j] < 2)  # fmt: skip
+
+    bins = [(r, e, o, k) for r in rings for e in range(4) for o in range(5) for k in range(2)]
+    lit = 0
+    for b in bins:
+        ones = sum(entry(b, v, q) for v in range(nv) for q in range(nq))
+        assert is_zero(sp.expand(ones - projected(b)))
+        lit += ones != 0
+    assert lit == 2 * 2 * 2 * nq * nj  # every prediction's 8 corners, in distinct bins here
+
+
+def test_projection_table_bound():
+    """lik-projection-table: linear interpolation of a voxel's 2-row weight over an omega step h, from definitions.
+
+    1. A function linear but for one kink at s in (0, h), its slope jumping by J, is interpolated with error
+       J G(x, s), G(x, t) = t (h - x) / h for t <= x and x (h - t) / h after: at most J h / 4.
+    2. G >= 0, max G = h / 4, and its integral over t is x (h - x) / 2 <= h^2 / 8 (the smooth part's bound).
+    3. Along omega the kink of Lambda(f(t) - k) has jump J_x |f'|: the slopes of Lambda o f either side differ by
+       J_x |f'|, with J_x = 1, 2, 1 at x = -1, 0, 1; and between kinks (Lambda o f)'' = Lambda'(f) f''.
+    4. f = alpha + (p cos w + q sin w) / dy: f'^2 and f''^2 are at most (p^2 + q^2) / dy^2.
+    5. The bound: (h / 4) 2 a / dy + (h^2 / 8) a / dy = (h a / dy)(1 / 2 + h / 8).
+    """
+    x, t, s, h, J = sp.symbols("x t s h J", positive=True)
+    # 1. the kink's interpolation error, on each side of s
+    phi = lambda z, c0, m: c0 + m * z + J * sp.Max(0, z - s)
+    c0, m = sp.symbols("c0 m", real=True)
+    interp = phi(0, c0, m) * (h - x) / h + phi(h, c0, m) * x / h
+    green_left, green_right = s * (h - x) / h, x * (h - s) / h  # G(x, s) for s <= x and s >= x
+    left = (phi(x, c0, m) - interp).subs(sp.Max(0, x - s), x - s).subs(sp.Max(0, h - s), h - s)  # s <= x
+    right = (phi(x, c0, m) - interp).subs(sp.Max(0, x - s), 0).subs(sp.Max(0, h - s), h - s)  # x <= s
+    assert is_zero(left + J * green_left) and is_zero(right + J * green_right)  # error = -J G(x, s)
+    # its largest size, at x = s: J s (h - s) / h, and h / 4 - s (h - s) / h = (h - 2 s)^2 / (4 h) >= 0
+    assert is_zero(sp.simplify(green_left.subs(x, s) - s * (h - s) / h))
+    assert is_zero(sp.simplify(h / 4 - s * (h - s) / h - (h - 2 * s) ** 2 / (4 * h)))
+    # 2. G's integral over t in [0, h] at fixed x
+    integral = sp.integrate(t * (h - x) / h, (t, 0, x)) + sp.integrate(x * (h - t) / h, (t, x, h))
+    assert is_zero(sp.simplify(integral - x * (h - x) / 2))
+    assert is_zero(sp.simplify(h**2 / 8 - x * (h - x) / 2 - (h - 2 * x) ** 2 / 8))
+    # 3. Lambda o f near a kink x0 of Lambda = max(0, 1 - |z|), with f = x0 + f1 (t - s) (f1 > 0; f1 < 0 mirrors t):
+    # the slopes either side of t = s differ by J_x f1, J_x = 1, 2, 1 at x0 = -1, 0, 1
+    f1 = sp.symbols("f1", positive=True)
+    lam = lambda z: sp.Max(0, 1 - sp.Abs(z))
+    for x0, jump in ((-1, 1), (0, 2), (1, 1)):
+        along = lam(x0 + f1 * (t - s))
+        slope = lambda side: sp.simplify(along.diff(t).subs(t, s + side / (2 * f1)))  # noqa: B023
+        assert is_zero(sp.Abs(slope(1) - slope(-1)) - jump * f1)
+    # between kinks Lambda is linear, so (Lambda o f)'' = Lambda'(f) f'' with |Lambda'| <= 1
+    zz = sp.symbols("zz", real=True)
+    for z0 in (sp.Rational(-1, 2), sp.Rational(1, 2), sp.Rational(3, 2)):
+        assert abs(lam(zz).diff(zz).subs(zz, z0)) <= 1
+    # 4. the sinusoid's derivatives
+    p, q, w, dy = sp.symbols("p q w dy", real=True)
+    f = (p * sp.cos(w) + q * sp.sin(w)) / dy
+    for der in (f.diff(w), f.diff(w, 2)):
+        gap = (p**2 + q**2) / dy**2 - der**2
+        # Cauchy-Schwarz: the gap is the square of the other component
+        other = (p * sp.cos(w) + q * sp.sin(w)) / dy if der == f.diff(w) else (-p * sp.sin(w) + q * sp.cos(w)) / dy
+        assert is_zero(sp.simplify(gap - other**2))
+    # 5. the bound
+    a = sp.symbols("a", positive=True)
+    assert is_zero(sp.simplify((h / 4) * 2 * a / dy + (h**2 / 8) * a / dy - (h * a / dy) * (sp.Rational(1, 2) + h / 8)))
