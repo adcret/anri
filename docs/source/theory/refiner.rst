@@ -3754,6 +3754,37 @@ all five features, including at a slot started on the boundary.
 
 **Code:** :func:`anri.refine.solve._intensive_step`.
 
+**Checking a direction.** At the indexed identity and positive volume, split
+:math:`dD/V` into skew and symmetric parts. The former is a rotation
+tangent. Assign the latter the accompanying :math:`dE=dD+dD^T`,
+by differentiating :math:`V(F^TF-I)` at identity. The remaining six
+metric increments change the excess second moment independently. The
+intrinsic width supplied to the renderer stays fixed.
+
+Use the whitener :math:`B`, the complete prediction :math:`f`,
+the recorded statistics :math:`T` and their predicted deficit
+:math:`L`. Write :math:`\rho=B(T+L-f)` and
+:math:`G=B f'`. On a smooth piece of a trial with initial tangent
+:math:`d`, the model gain at fraction :math:`t` and the slope
+of the **rendered decrease** are
+
+.. math::
+    :label: rf-trial-gain
+
+    p(t)=2t\rho^T Gd-t^2\|Gd\|^2,\qquad
+    -(\chi^2)'(0)=p'(0)-2\rho^T B L'd .
+
+Expand the square of the residual, first with the deficit fixed and
+the prediction linear, then with both differentiated. For a strict
+cut of one and no grouping, the missing counts of a Poisson cell of
+mean :math:`\lambda` have expectation :math:`\lambda e^{-\lambda}`,
+so their slope is :math:`(1-\lambda)e^{-\lambda}`. Thus even at
+fixed patch the direction in :eq:`rf-response` is conditional on
+the deficit. Check it with that deficit held. A difference with the
+full trial can also include the patch jump in :eq:`rf-outer-patch`.
+
+**Proof:** ``tests/theory/test_refiner.py::test_trial_gain``.
+
 **Rebuilding a measurement.** Let :math:`N` denote the sparse cell counts, :math:`L`
 the linear reading in a particular catalogue (including the LP correction and feature
 weights), and :math:`\lambda(x)` the forward expectation in the cells. For each fixed

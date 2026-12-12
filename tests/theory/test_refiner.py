@@ -4595,3 +4595,22 @@ def test_pair_tangent_code():
     # Two inverse factors in the scatter derivative, a 3-pivot solve and contractions of up to nine terms.
     scale = np.linalg.cond(np.asarray(total.subs(t, 0), float)) ** 2 * np.max(abs(expected))
     np.testing.assert_allclose(got, expected, **tol(scale, n=64))
+
+
+def test_trial_gain():
+    """rf-trial-gain from integrated coordinates and the two squared residuals."""
+    v, dv, t, lam = sp.symbols("v dv t lambda", positive=True)
+    d = _mat("d")
+    volume = v + t * dv
+    f = sp.eye(3) + t * d / volume
+    assert is_zero((volume * (f.T * f - sp.eye(3))).diff(t).subs(t, 0) - d - d.T)
+    w = _mat("w")
+    obs, loss, pred, dl, df = [sp.Matrix(sp.symbols(f"{name}0:3")) for name in ("y", "l", "f", "dl", "df")]
+    rho = w * (obs + loss - pred)
+    linear = w * (obs + loss - (pred + t * df))
+    actual = w * (obs + loss + t * dl - (pred + t * df))
+    p = rho.dot(rho) - linear.dot(linear)
+    assert is_zero(p - 2 * t * rho.dot(w * df) + t**2 * (w * df).dot(w * df))
+    assert is_zero((actual.dot(actual) + p).diff(t).subs(t, 0) - 2 * rho.dot(w * dl))
+    lost = sum(i * sp.exp(-lam) * lam**i / sp.factorial(i) for i in range(2))
+    assert is_zero(lost.diff(lam) - (1 - lam) * sp.exp(-lam))
