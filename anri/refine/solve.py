@@ -26,6 +26,38 @@ def _whiten(var: jax.Array, stats: jax.Array, centre: jax.Array, wcov: jax.Array
     c0 = jnp.nanmedian(jnp.where(counts > 0, var[:, 0, 0] / jnp.where(counts > 0, counts, 1), jnp.nan))
     # With no recorded photons there is no empirical calibration of one count. Use unit count weight.
     c0 = jnp.where(jnp.isfinite(c0) & (c0 > 0), c0, 1.0)
+    if len(stats) <= _SLAB:
+        return _whiten_batch(var, centre, wcov, c0)
+
+    # The count floor and decision to apply QR are global. Revisit all
+    # batches only when a rank loss requires the projection everywhere.
+    def batches(project: bool) -> tuple:
+        def one(i: jax.Array) -> tuple:
+            part = tuple(jax.lax.dynamic_slice_in_dim(x, i, _SLAB) for x in (var, centre, wcov))
+            return _whiten_batch(*part, c0, project)
+
+        return _slabs(one, len(stats))
+
+    values = batches(False)
+    return jax.lax.cond(jnp.any(values[1]), lambda: batches(True), lambda: values)
+
+
+_SLAB = 32768
+
+
+def _slabs(one: Callable, n: int) -> tuple:
+    """Map over full slabs, overlapping the last one and discarding the overlap."""
+    starts = jnp.minimum(jnp.arange(0, n, _SLAB), n - _SLAB)
+    values = jax.lax.map(one, starts)
+
+    def join(x: jax.Array) -> jax.Array:
+        return jnp.concatenate((x[:-1].reshape(-1, *x.shape[2:]), x[-1, -((n - 1) % _SLAB + 1):]))
+
+    return tuple(map(join, values))
+
+
+def _whiten_batch(var: jax.Array, centre: jax.Array, wcov: jax.Array, c0: jax.Array,
+                  projection: bool | None = None) -> tuple:
     t = jnp.sqrt(wcov[:, 0, 0]) / jnp.linalg.norm(centre, axis=1)
     floor_sd = c0 * jnp.stack((jnp.ones_like(t), t, t, t, 2 * t**2), axis=1)
     idx = jnp.arange(5)
@@ -42,7 +74,8 @@ def _whiten(var: jax.Array, stats: jax.Array, centre: jax.Array, wcov: jax.Array
         q = q * keep[:, None, ::-1]
         return (w @ q) @ q.swapaxes(1, 2)
 
-    return jax.lax.cond(jnp.all(keep), lambda: w, project), (~keep).sum(axis=1), sigma[:, 0, 0]
+    result = jax.lax.cond(jnp.all(keep), lambda: w, project) if projection is None else project() if projection else w
+    return result, (~keep).sum(axis=1), sigma[:, 0, 0]
 
 
 def whiteners(var: ArrayLike, stats: ArrayLike, centre: ArrayLike, wcov: ArrayLike) -> jax.Array:
@@ -58,6 +91,11 @@ def whiteners(var: ArrayLike, stats: ArrayLike, centre: ArrayLike, wcov: ArrayLi
 @jax.jit
 def _noise_whitener(w: jax.Array, var: jax.Array) -> jax.Array:
     """Per-window U = (w V w^T)^(1/2) w, so that U^T U = W V W (:eq:`rf-sandwich-floor`)."""
+    if len(w) > _SLAB:
+        def one(i: jax.Array) -> tuple:
+            return (_noise_whitener(jax.lax.dynamic_slice_in_dim(w, i, _SLAB),
+                                    jax.lax.dynamic_slice_in_dim(var, i, _SLAB)),)
+        return _slabs(one, len(w))[0]
     c = w @ var @ w.swapaxes(1, 2)
     lam, u = jnp.linalg.eigh((c + c.swapaxes(1, 2)) * 0.5)
     return (u * jnp.sqrt(jnp.maximum(lam, 0))[:, None, :]) @ u.swapaxes(1, 2) @ w
@@ -441,12 +479,12 @@ def refine_map(
     initial_x = initial_mean = initial_metric = None
     while True:
         cells = cast(Callable[[], Iterable], chunks)() if callable(chunks) else chunks
-        fit, _ = _fit_catalogue(system, entries, scan, geom, stats, var, cells,
+        fit = _fit_catalogue(system, entries, scan, geom, stats, var, cells,
                                 begin=begin, report=report, reach=reach, epsilon=epsilon, tolerance=tolerance,
                                 batch=batch, chunk=chunk, block_size=block_size, delay=delay, max_iter=max_iter,
                                 max_outer=limit, initial_x=initial_x, initial_mean=initial_mean,
                                 initial_metric=initial_metric, cache_bytes=cache_bytes,
-                                response=response, return_linearisation=return_linearisation, probes=probes)
+                                response=response, return_linearisation=return_linearisation, probes=probes)[0]
         if not rebuild_after:
             break
         record = {k: fit[k] for k in ("changes_sd", "chi2", "trials", "damping", "accepted", "rejected")}
@@ -471,6 +509,7 @@ def refine_map(
         limit = remaining if same else min(rebuild_after, remaining)
         initial_x = fit["x"]
         initial_mean, initial_metric = fit["render_mean"], fit["template_metric"]
+        del fit, proposed
     if passes:
         fit.update(passes=passes, accepted=sum(p["accepted"] for p in passes), rejected=sum(p["rejected"] for p in passes))
     return fit
@@ -505,8 +544,9 @@ def _fit_catalogue(
     exact = response == "rendered"
     with float64():
         plan = _render_plan(system, omega, dty, batch)
-        sources = jax.device_put({k: system[k] for k in ("g0", "pop", "refl", "branch")})
         operator = refmap._arrays(system)
+        sources = {**jax.device_put({k: system[k] for k in ("refl", "branch")}),
+                   "g0": operator["g0"], "pop": operator["pop"]}
         ent, h, f = _phase_jax(entries, scan["hkls"], scan["f2"])
         geo = catalogue._geometry(geom)
         timings["catalogue"] = perf_counter() - begin
@@ -583,6 +623,18 @@ def _fit_catalogue(
         spent = [0.0]
         timings.update(render=[], inner=[])
 
+        rendered_keys = ("mass", "mean", "cov", "response")
+        if exact:
+            # From here all moments come from the trial, including the first one.
+            for key in rendered_keys[:3]:
+                del operator[key]
+
+        def render(u: jax.Array, tangent: bool, patch: jax.Array | None = None) -> dict:
+            support = u if (exact or polish) and support_ubi is None else support_ubi
+            values = _render_lit(plan, sources, {**ent, "ubi": u}, h, f, geo, window, shape,
+                                 support if patch is None else patch, exact and tangent)
+            return dict(zip(rendered_keys, values))
+
         def evaluate(z: jax.Array, mean_state: jax.Array, *, initial: bool = False, tangent: bool = True,
                      patch: jax.Array | None = None) -> tuple:
             nonlocal render_seconds
@@ -590,14 +642,10 @@ def _fit_catalogue(
             u, a = block._nodes(mean_state, identity, refs, group, share, n)
             op = dict(operator)
             if exact or not initial or initial_mean is not None or initial_x is not None:
-                support = u if (exact or polish) and support_ubi is None else support_ubi
-                if patch is not None:
-                    support = patch
-                values = _render_lit(plan, sources, {**ent, "ubi": u}, h, f, geo, window, shape, support, exact and tangent)
-                op.update(zip(("mass", "mean", "cov"), values[:3]))
+                op.update(render(u, tangent, patch))
                 if exact and tangent:
                     intensive_e = jnp.where(z[:, :1] > 0, z[:, 10:] / jnp.where(z[:, :1] > 0, z[:, :1], 1), template_metric)
-                    op.update(response=values[3], metric_offset=intensive_e - a[:, 9:], boundary=z[:, 0] == 0)
+                    op.update(metric_offset=intensive_e - a[:, 9:], boundary=z[:, 0] == 0)
             deficit, missing = loss, fraction
             if censored:
                 tick = perf_counter()
@@ -700,6 +748,11 @@ def _fit_catalogue(
             alpha = 1.0
             check_patch = exact and not censored and support_ubi is None
             testing_patch = False
+            if exact and trace is None:
+                # The step is on the host. No linear action remains until a
+                # trial is accepted. A trace alone needs both operators.
+                for key in rendered_keys:
+                    del operator[key]
             while True:
                 if deadline is not None and perf_counter() + render_seconds >= deadline:
                     status = "study time limit"
@@ -718,6 +771,7 @@ def _fit_catalogue(
                     tangent = censored or (alpha == 1 and not testing_patch)
                     candidate = evaluate(trial, next_state, tangent=tangent)
                     if exact and not tangent and candidate[-1] < old:
+                        del candidate
                         candidate = evaluate(trial, next_state)
                     value = candidate[-1]
                     if trace is not None and np.isfinite(value):
@@ -732,10 +786,13 @@ def _fit_catalogue(
                     x, state = trial, next_state
                     state_invalid = invalid
                     ubi, anchor, operator, loss, fraction, residual, objective = candidate
+                    del candidate
                     accepted += 1
                     if testing_patch:
                         report("Fixing the accepted raw integration cells after the moving patch lost descent")
                     break
+                if not invalid_trial or (not exact and not censored):
+                    del candidate
                 rejected += 1
                 if testing_patch:
                     support_ubi = None
@@ -755,6 +812,9 @@ def _fit_catalogue(
                     break
                 report(f"Outer {step} rejected fraction {alpha:g}, chi2 {value:.9g}")
                 alpha *= 0.5
+            if exact and "response" not in operator:
+                # A stationary or failed step can reject every trial.
+                operator.update(render(ubi, True))
             chi2.append(objective)
             elapsed = perf_counter() - begin
             timings["outer"].append(elapsed)

@@ -306,3 +306,30 @@ def test_paired_recording_fit(complete_bed, complete_fit, tmp_path, monkeypatch,
     record_property("paired_recording_rms", json.dumps(table))
     assert table["cut_corrected"]["all"][2] < table["cut_raw"]["all"][2]
     assert table["cut_corrected"]["all"][3] < table["cut_raw"]["all"][3]
+
+
+def test_whitening_slabs(monkeypatch):
+    # A loss of rank in only the last slab must trigger projection for every slab.
+    rng = np.random.default_rng(42)
+    cov = rng.normal(size=(11, 5, 5))
+    var = cov @ cov.swapaxes(1, 2)
+    var[-1] = 1e20
+    stats = np.ones((11, 5))
+    centre = rng.normal(size=(11, 3))
+    width = np.tile(np.eye(3) * .01, (11, 1, 1))
+    with float64():
+        args = tuple(map(jnp.asarray, (var, stats, centre, width)))
+        expected = solve._whiten(*args)
+        noise = solve._noise_whitener(expected[0], args[0])
+        assert expected[1][-1] > 0
+        monkeypatch.setattr(solve, "_SLAB", 4)
+        solve._whiten.clear_cache()
+        solve._noise_whitener.clear_cache()
+        try:
+            actual = solve._whiten(*args)
+            for x, y in zip(expected, actual):
+                np.testing.assert_array_equal(x, y)
+            np.testing.assert_array_equal(noise, solve._noise_whitener(actual[0], args[0]))
+        finally:
+            solve._whiten.clear_cache()
+            solve._noise_whitener.clear_cache()
