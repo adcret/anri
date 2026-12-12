@@ -3587,6 +3587,54 @@ and ``tests/theory/test_refiner.py::test_response_pair_code``.
 
 **Code:** :func:`anri.refine.solve._render_lit`, :func:`anri.refine.map._pairs`.
 
+**Factoring the frozen product.** For the catalogue's isotropic window
+:math:`W_i=hI`, set :math:`K=H^{-1}`, :math:`r=K\vec d` and :math:`e=w/m`
+(the exponential times the determinant ratio's square root, evaluated without
+dividing by mass). For one column :math:`(\dot m,\dot y,\dot S)` of the rendered
+mass, mean and covariance tangent, differentiation of :eq:`rf-map-operator` gives
+
+.. math::
+    :label: rf-pair-tangent
+
+    \dot s=h K(\dot y-\dot S r),\qquad
+    \operatorname{tr}\dot P=h^2\operatorname{tr}(K^2\dot S),\\
+    \dot w=e\dot m+w\left[\tfrac12(r^T\dot S r-\operatorname{tr}(K\dot S))-r^T\dot y\right],
+    \qquad
+    \dot\tau=\left(0,\frac{\dot s}{l},
+       \frac{2(\vec c_i+\vec s)^T\dot s+\operatorname{tr}\dot P}{l^2}\right).
+
+Indeed differentiating :math:`Hr=\vec d` and :math:`HK=I` gives the first identity
+and :math:`\dot K=-K\dot S K`. Use :math:`P=h(I-hK)` and cyclicity of trace.
+The linear coefficient in :math:`\det(I+tK\dot S)` is :math:`\operatorname{tr}(K\dot S)`.
+Together with symmetry of :math:`K` this gives the weight derivative, including the
+two equal mean terms in the exponent. The code uses symmetric elimination
+:math:`H=LDL^T` with positive pivots since :math:`h>0` and :math:`S` is a covariance.
+It uses the packed triangle of the rendered covariance, as for its tangent.
+
+Write :math:`u_*=(D/V)g_j`, :math:`q_*=q/V` for the **rendered** anchor.
+The free metric offset supplies :math:`b` in :eq:`rf-response`.
+Collect its three tangent columns as
+:math:`B_{\cdot t}=\dot w(\tau+p b)+w\dot\tau-2pw(g_j+u_*)_t/l^2`.
+Substitute :math:`V\,da=dDg_j-u_*dV` in :eq:`rf-response`.
+The two terms in :math:`pwb\,dV` cancel since the fitted metric projects to
+:math:`q_*+l^2b`. Thus the five source coordinates
+:math:`(dV,dDg_j,dq)` enter through columns
+:math:`[w\tau-Bu_*-pwq_*/l^2,B,pw/l^2]`.
+At zero volume only the template column :math:`w(\tau+p b)` remains.
+Sum all pairs of a window before applying its metric. By distributivity the
+transpose can accumulate in the same five source coordinates before applying
+the transposed source projection. Equivalently, on a memory-limited device
+apply that transpose to each pair first. Expanding the scalar product with
+:math:`(a,b,c)` gives :math:`(a,bg_j^T,c\,\mathrm{pack}(g_jg_j^T))` with
+doubled off-diagonal coefficients for the symmetric metric. Both orders retain
+all cross terms.
+
+**Proof:** ``tests/theory/test_refiner.py::test_pair_tangent``,
+``tests/theory/test_refiner.py::test_pair_tangent_code``.
+
+**Code:** :func:`anri.refine.map._projected_pair`.
+
+
 The three tangents of :math:`\theta` with respect to :math:`a` give all nine deformation
 columns, since :math:`\partial a_i/\partial F_{mn}=\delta_{im}(g_j)_n`.
 Choose each raw integration patch at the trial mean and hold its integer origins fixed in

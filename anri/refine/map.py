@@ -20,6 +20,77 @@ _PAGE = 2**23  # 32 MiB of int32 indices, plus one final window chunk
 _RESIDENT = 512 << 20
 
 
+def _dot(x: tuple, y: tuple) -> jax.Array:
+    return sum(a * b for a, b in zip(x, y))
+
+
+def _symmetric(packed: tuple) -> tuple:
+    x, y, z, yz, xz, xy = packed
+    return (x, xy, xz), (xy, y, yz), (xz, yz, z)
+
+
+def _projected_pair(
+    c: tuple,
+    h: jax.Array,
+    a: tuple,
+    u: tuple,
+    q: jax.Array,
+    offset: jax.Array,
+    theta: tuple,
+    response: tuple,
+    boundary: jax.Array,
+) -> tuple:
+    """Columns in five source coordinates (rf-pair-tangent).
+
+    Fixed tuples keep the three-coordinate algebra elementwise across pairs.
+    In a Pallas program each scalar is a lane vector, including each tangent.
+    """
+    mass, rest = theta[0], theta[1:]
+    delta = tuple(m - v for m, v in zip(rest[:3], c))
+    xx, yy, zz, yz, xz, xy = rest[3:]
+    # LDL^T of S + hI. Invert the unit lower triangle, then K = L^-T D^-1 L^-1.
+    d0 = xx + h
+    l10, l20 = xy / d0, xz / d0
+    d1 = yy + h - xy * l10
+    off = yz - xz * l10
+    l21 = off / d1
+    d2 = zz + h - xz * l20 - off * l21
+    t = l10 * l21 - l20
+    ix, iy, iz = 1 / d0, 1 / d1, 1 / d2
+    kxx = ix + l10 * l10 * iy + t * t * iz
+    kyy = iy + l21 * l21 * iz
+    kxy = -l10 * iy - t * l21 * iz
+    kxz, kyz = t * iz, -l21 * iz
+    k = _symmetric((kxx, kyy, iz, kyz, kxz, kxy))
+    r = tuple(_dot(row, delta) for row in k)
+    logdet = jnp.log(d0) + jnp.log(d1) + jnp.log(d2)
+    e = jnp.exp(0.5 * (3 * jnp.log(h) - logdet - _dot(delta, r)))
+    w = mass * e
+    s = tuple(h * v for v in r)
+    l2 = _dot(c, c)
+    length = jnp.sqrt(l2)
+    trace = (kxx, kyy, iz, 2 * kyz, 2 * kxz, 2 * kxy)
+    square = tuple((1 if i == j else 2) * _dot(k[i], k[j]) for i, j in zip(*_PACK))
+    radial = (_dot(s, tuple(2 * v + z for v, z in zip(c, s))) + h * _dot(trace, rest[3:])) / l2
+    first = tuple(v / length for v in s)
+    weight = jnp.where(boundary, 0.0, w)
+
+    def tangent(direction: tuple, da: jax.Array) -> tuple:
+        dm, dy, ds = direction[0], direction[1:4], direction[4:]
+        dr = tuple(_dot(row, r) for row in _symmetric(ds))
+        shift = tuple(h * _dot(row, tuple(v - z for v, z in zip(dy, dr))) for row in k)
+        dw = e * dm + w * (0.5 * (_dot(dr, r) - _dot(trace, ds)) - _dot(r, dy))
+        last = (2 * (_dot(tuple(v + z for v, z in zip(c, s)), shift) - da) + h * h * _dot(square, ds)) / l2
+        jac = (dw, *(v * dw + w * z / length for v, z in zip(first, shift)), (radial + offset / l2) * dw + w * last)
+        return tuple(jnp.where(boundary, 0.0, v) for v in jac)
+
+    jac = tuple(tangent(direction, da) for direction, da in zip(zip(*response), a))
+    col = (w, *(w * v for v in first), w * radial + w * jnp.where(boundary, offset, -q) / l2)
+    col = tuple(v - _dot(row, u) for v, row in zip(col, zip(*jac)))
+    zero = jnp.zeros_like(w)
+    return col, *jac, (zero, zero, zero, zero, weight / l2)
+
+
 def _pages(system: dict, chunk: int) -> dict:
     """Page a large host CSR list at complete chunk boundaries.
 

@@ -4496,3 +4496,81 @@ def test_outer_split():
     b = sp.Matrix(sp.symbols("b0:2", real=True))
     d = (h + mu * damp).inv() * b
     assert is_zero(-2 * (b.T * d)[0] + 2 * (d.T * (h + mu * damp) * d)[0])
+
+
+def test_pair_tangent():
+    """rf-pair-tangent. Differentiate the matrix identities at zero in an arbitrary direction."""
+    t, h, m, dm, e = sp.symbols("t h m dm e", positive=True)
+    k, ds = (_mat(n) for n in ("K", "S"))
+    k, ds = k + k.T, ds + ds.T
+    d, dy, c = vec("d"), vec("y"), vec("c")
+    # H(t) = H (I + t K dS). This first order inverse is unique by invertibility.
+    kt = (sp.eye(3) - t * k * ds) * k
+    assert is_zero(((sp.eye(3) + t * k * ds) * kt).diff(t).subs(t, 0))
+    det = (sp.eye(3) + t * k * ds).det()
+    r = k * d
+    delta = d + t * dy
+    shift = h * kt * delta
+    scatter = h * (sp.eye(3) - h * kt)
+    du = h * k * (dy - ds * r)
+    assert is_zero(shift.diff(t).subs(t, 0) - du)
+    radial = shift.dot(2 * c + shift) + scatter.trace()
+    assert is_zero(radial.diff(t).subs(t, 0) - 2 * (c + h * r).dot(du) - h**2 * (k**2 * ds).trace())
+    change = delta.dot(kt * delta) - d.dot(r)
+    weight = (m + t * dm) * e * sp.exp(-change / 2) / sp.sqrt(det)
+    assert is_zero(weight.diff(t).subs(t, 0) - e * (dm + m * ((r.dot(ds * r) - (k * ds).trace()) / 2 - r.dot(dy))))
+    # One component of rf-response, with arbitrary metric selector p and tangent row j.
+    p, b, w, tau, q, dq, dv, l = sp.symbols("p b w tau q dq dv l", nonzero=True)
+    u, du, j, g = vec("u"), vec("a"), vec("j"), vec("g")
+    vda = du - dv * u
+    value = w * (tau + p * b) * dv + j.dot(vda) + p * w * (dq - (q + l**2 * b) * dv - 2 * (g + u).dot(vda)) / l**2
+    row = j - 2 * p * w * (g + u) / l**2
+    col = w * tau - row.dot(u) - p * w * q / l**2
+    assert is_zero(value - col * dv - row.dot(du) - p * w * dq / l**2)
+    # Adjoint to the source projection, before or after a sum over windows.
+    deformation = _mat("D")
+    x, y, z, yz, xz, xy = sp.symbols("x y z yz xz xy")
+    metric = sp.Matrix([[x, xy, xz], [xy, y, yz], [xz, yz, z]])
+    gx, gy, gz = g
+    dyad = sp.Matrix([gx**2, gy**2, gz**2, 2 * gy * gz, 2 * gx * gz, 2 * gx * gy])
+    assert is_zero(j.dot(deformation * g) - ((j * g.T).T * deformation).trace())
+    assert is_zero(g.dot(metric * g) - dyad.dot(sp.Matrix([x, y, z, yz, xz, xy])))
+
+
+def test_pair_tangent_code():
+    """Differentiate the Gaussian statistic directly on rational data at a free metric offset."""
+    import jax
+    import jax.numpy as jnp
+
+    from anri.maths.utils import float64
+    from anri.refine.map import _projected_pair
+
+    t = sp.Symbol("t")
+    c, g = sp.Matrix([1, 2, -2]), sp.Matrix([2, 1, -1])
+    theta = sp.Matrix([16, 9, 14, -15, 5, 4, 6, 1, 2, -1]) / 8
+    tangent = sp.Matrix(10, 3, range(-12, 18)) / 32
+    u, q, offset = sp.Matrix([1, 0, -1]) / 8, sp.Rational(25, 32), sp.Rational(-1, 8)
+    h = sp.Rational(1, 2)
+    cols = []
+    for axis in range(3):
+        mass, x, y, z, a, b, d, yz, xz, xy = theta + t * tangent[:, axis]
+        cov = sp.Matrix([[a, xy, xz], [xy, b, yz], [xz, yz, d]])
+        total = cov + h * sp.eye(3)
+        delta = sp.Matrix([x, y, z]) - c
+        shift = h * total.inv() * delta
+        weight = mass * sp.sqrt(h**3 / total.det()) * sp.exp(-delta.dot(shift) / (2 * h))
+        fifth = (c + shift).dot(c + shift) - c.dot(c) + (h * total.inv() * cov).trace()
+        projected = (g + u + t * sp.eye(3)[:, axis]).dot(g + u + t * sp.eye(3)[:, axis])
+        fifth += q + offset - (projected - g.dot(g))
+        target = weight * sp.Matrix([1, *(shift / c.norm()), fifth / c.dot(c)])
+        cols.append(target.diff(t).subs(t, 0))
+    jac = sp.Matrix.hstack(*cols)
+    last = sp.eye(5)[:, 4] * weight.subs(t, 0) / c.dot(c)
+    column = target.subs(t, 0) - jac * u - last * (q + offset)
+    expected = np.asarray(sp.Matrix.hstack(column, jac, last).evalf(30), float)
+    with float64():
+        args = [jnp.asarray(np.asarray(a, float).squeeze()) for a in (c, h, g + u, u, q, offset, theta, tangent)]
+        got = np.asarray(jax.jit(_projected_pair)(*args, False)).T
+    # Two inverse factors in the scatter derivative, a 3-pivot solve and contractions of up to nine terms.
+    scale = np.linalg.cond(np.asarray(total.subs(t, 0), float)) ** 2 * np.max(abs(expected))
+    np.testing.assert_allclose(got, expected, **tol(scale, n=64))
