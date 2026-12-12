@@ -329,17 +329,23 @@ def _render_lit(plan: tuple, source: dict, entries: dict, hkls: jax.Array, f2: j
 def _starting_volume(op: dict, anchor: jax.Array, indices: tuple | None, stats: jax.Array, count_var: jax.Array,
                      epsilon: float, chunk: int, delay: int, max_iter: int) -> tuple:  # fmt: skip
     """Solve the count-only normal equations at the initial templates using row sums for scaling."""
-    cache = None if indices is None else refmap._pair_cache(op, anchor, *indices)
+    if indices is not None:
+        # Only the count-volume entry of each pair is needed here (rf-map-operator).
+        def pair(ids: tuple) -> tuple:
+            k, _, column, _, _ = refmap._pair_terms(op, anchor, *ids)
+            return k, column[:, 0]
+
+        pop, weight0 = jax.lax.map(pair, indices)
+        window = indices[0].ravel()
     one = jnp.ones(len(anchor))
 
     def counts(v: jax.Array) -> jax.Array:
-        if cache is None:
+        if indices is None:
             return refmap._forward(jnp.column_stack((v, jnp.zeros_like(anchor))), anchor, op, chunk)[:, 0]
-        k = cache["pop"][cache["source"]]
-        return jax.ops.segment_sum(cache["column"][:, 0] * v[k], cache["window"], len(stats))
+        return jax.ops.segment_sum((weight0 * v[pop]).ravel(), window, len(stats))
 
     def adjoint(z: jax.Array) -> jax.Array:
-        if cache is None:
+        if indices is None:
             return refmap.transpose(jnp.zeros_like(stats).at[:, 0].set(z), anchor, op, len(one), chunk)[:, 0]
         return jax.linear_transpose(counts, one)(z)[0]
 
@@ -657,8 +663,18 @@ def _fit_catalogue(
         if initial_mean is not None and initial_x is None:
             x = x.at[:, 1:].set(anchor)
         if exact and not censored and initial_x is None and initial_mean is None:
-            volumes, ok = _starting_volume(operator, anchor, pair_indices, data, count_var, epsilon,
+            count_indices = pair_indices
+            if bound_cut and pair_indices is None and pair_bytes:
+                # Reserve three int32 indices per pair (window, entry, population)
+                # beside the resident neighbours and one float64 weight in the cache.
+                available = pair_bytes - system["nbr"].nbytes
+                budget = min(cache_bytes, available // 12 * 8)
+                count_indices = refmap._pair_indices(system["nbr"], budget, 8192, 1, system.get("ptr"))
+                if count_indices is not None:
+                    report(f"Initial count solve caches {count_indices[0].size} padded scalar weights")
+            volumes, ok = _starting_volume(operator, anchor, count_indices, data, count_var, epsilon,
                                            chunk, delay, max_iter)
+            del count_indices
             x = x.at[:, 0].set(volumes)
             report("Starting volumes from the count windows" if bool(ok) else "Count solve incomplete; starting at unit volume")
         template_metric = anchor[:, 9:] if initial_metric is None else jnp.asarray(initial_metric)

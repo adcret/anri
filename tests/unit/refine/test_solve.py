@@ -347,3 +347,37 @@ def test_whitening_slabs(monkeypatch, record_property):
         finally:
             solve._whiten.clear_cache()
             solve._noise_batch.clear_cache()
+
+
+def test_count_cache(record_property):
+    """Count initialisation agrees across the streamed and padded scalar pair paths."""
+    with float64():
+        system = {
+            "g0": np.eye(3)[:2],
+            "centre": np.eye(3),
+            "wcov": np.tile(np.eye(3), (3, 1, 1)),
+            "mass": np.array([3., 1.]),
+            "mean": np.eye(3)[:2],
+            "cov": np.tile(np.eye(3), (2, 1, 1)),
+            "pop": np.arange(2),
+            "src": np.arange(2),
+            "nbr": np.array([0, 0, 1, 0, 1], np.int32),
+            "ptr": np.array([0, 1, 3, 5]),
+        }
+        op = refmap._arrays(system)
+        start = jnp.zeros((2, 15))
+        data = np.arange(1., 16.).reshape(3, 5)
+        args = (data, np.ones(3), 0.01, 2, 3, 20)
+        streamed, ok = solve._starting_volume(op, start, None, *args)
+        assert ok
+        indices = refmap._pair_indices(system["nbr"], 512, 4, 1, system["ptr"])
+        assert indices is not None
+        before = solve._starting_volume._cache_size()
+        for scale in (1., 2.):
+            cached, ok = solve._starting_volume(op, start, indices, data * scale, *args[1:])
+            assert ok
+            np.testing.assert_allclose(cached, streamed * scale)
+        assert solve._starting_volume._cache_size() - before <= 1
+        hlo = solve._starting_volume.lower(op, start, indices, *args).compile().as_text()
+    record_property("count_cache_hlo_bytes", len(hlo))
+    assert len(hlo) < 2_000_000

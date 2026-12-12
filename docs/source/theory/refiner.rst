@@ -3667,7 +3667,13 @@ normalisation use the measurement centre :math:`\vec c_i`. With corrected mass :
 
 Here :math:`J_{ij}` is the five by sixteen pair block and :math:`M_i` is a five by five window metric (identity by
 default). The sixteen by sixteen population block :math:`N_k` sums each pair separately. Two entries of one
-population in a window also give cross terms in that diagonal block of :math:`A^T M A`. No pair coefficients are stored.
+population in a window also give cross terms in that diagonal block of :math:`A^T M A`. The streaming product stores no
+pair coefficients. For the initial count solve only the first row and first column of
+each pair block are needed. Their intersection is exactly :math:`w_{ij}`, since the
+remaining term in the first component vanishes. The forward product adds
+:math:`w_{ij}V_k` to window :math:`i` and the adjoint adds :math:`w_{ij}r_i` to
+population :math:`k`. Thus this one scalar per pair can be cached independently
+of the full response, with the same count equations and stopping rule.
 
 **Proof:** ``tests/theory/test_refiner.py::test_map_operator``, ``tests/theory/test_refiner.py::test_map_operator_code``.
 
