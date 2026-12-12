@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 from anri.fwd.render import make_row, render_peaks
 from anri.io.imaged11 import geom_from_pars
 from anri.maths.utils import float64
-from anri.refine import catalogue, moments, rays
+from anri.refine import catalogue, moments, rays, solve
 from tests.gonio import nscope_pars
 
 
@@ -90,6 +90,21 @@ def test_fixed_render_shape(scan, record_property):
         hlo = catalogue._render_batches.lower(*calls[0].args).compile().as_text()
     record_property("catalogue_hlo_bytes", len(hlo))
     assert len(hlo) < 6_000_000
+
+
+def test_rendered_tangent_program(scan, record_property):
+    options, system, _, calls = scan
+    with float64():
+        plan = solve._render_plan(system, options["omega"], options["dty"], options["batch"])
+        source, entries, h, f, geom = calls[0].args[2:7]
+        args = plan, source, entries, h, f, geom, options["window"], options["det_shape"]
+        before = solve._render_lit._cache_size()
+        for ubi in (entries["ubi"], jax.numpy.asarray(options["reference_ubi"])):
+            jax.block_until_ready(solve._render_lit(*args, ubi, True))
+        assert solve._render_lit._cache_size() - before <= 1
+        hlo = solve._render_lit.lower(*args, entries["ubi"], True).compile().as_text()
+    record_property("tangent_hlo_bytes", len(hlo))
+    assert len(hlo) < 15_000_000
 
 
 @pytest.fixture(scope="module")

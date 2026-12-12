@@ -127,7 +127,7 @@ def test_zero_template_can_regain_volume():
     np.testing.assert_allclose(fitted, stats)
 
 
-def test_frozen_map_closure():
+def test_frozen_map_closure(record_property):
     with float64():
         bed = _map_inputs(0, 7, 400, (-180, 180), 0.25)
         # Two actual, adjacent bed positions and six independent 220 dyads. Give each population
@@ -152,7 +152,14 @@ def test_frozen_map_closure():
         operator = refmap._arrays(system)
         x0 = jnp.zeros_like(truth)
         rhs = solve._rhs(operator, anchor, weights, stats, x0, 16)
-        x, info = solve._solve_frozen(operator, anchor, weights, rhs, x0, inverse, 1e-10, 16, 10, 2000)
+        args = operator, anchor, weights, rhs, x0, inverse, 1e-10, 16, 10, 2000
+        before = solve._solve_frozen._cache_size()
+        x, info = solve._solve_frozen(*args)
+        solve._solve_frozen(*args)[0].block_until_ready()
+        assert solve._solve_frozen._cache_size() - before <= 1
+        hlo = solve._solve_frozen.lower(*args).compile().as_text()
+        record_property("pcg_hlo_bytes", len(hlo))
+        assert len(hlo) < 4_000_000
         # A dark population exercises a singular principal block and the padded group solve.
         n = len(x0) + 1
         indices = refmap._pair_indices(system["nbr"], 1 << 20, 16)
@@ -310,7 +317,7 @@ def test_paired_recording_fit(complete_bed, complete_fit, tmp_path, monkeypatch,
     assert table["cut_corrected"]["all"][3] < table["cut_raw"]["all"][3]
 
 
-def test_whitening_slabs(monkeypatch):
+def test_whitening_slabs(monkeypatch, record_property):
     # A loss of rank in only the last slab must trigger projection for every slab.
     rng = np.random.default_rng(42)
     cov = rng.normal(size=(11, 5, 5))
@@ -326,12 +333,17 @@ def test_whitening_slabs(monkeypatch):
         assert expected[1][-1] > 0
         monkeypatch.setattr(solve, "_SLAB", 4)
         solve._whiten.clear_cache()
-        solve._noise_whitener.clear_cache()
+        solve._noise_batch.clear_cache()
         try:
             actual = solve._whiten(*args)
+            solve._whiten(*args)[0].block_until_ready()
+            assert solve._whiten._cache_size() == 1
+            hlo = solve._whiten.lower(*args).compile().as_text()
+            record_property("whitening_hlo_bytes", len(hlo))
+            assert len(hlo) < 1_500_000
             for x, y in zip(expected, actual):
                 np.testing.assert_array_equal(x, y)
             np.testing.assert_array_equal(noise, solve._noise_whitener(actual[0], args[0]))
         finally:
             solve._whiten.clear_cache()
-            solve._noise_whitener.clear_cache()
+            solve._noise_batch.clear_cache()
