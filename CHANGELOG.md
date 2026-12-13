@@ -100,6 +100,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The indexer's refinement on the row-summed data (`anri.index.local.refine`) takes each orientation's children over
+  the ball of its worst case (theory: localsearch, `ls-children-ball`, proved; `anri.index.local.child_offsets`), not
+  the 3 x 3 x 3 cube: the filter can keep a neighbour of the grid point nearest a grain and drop the nearest, and the
+  cube then missed the truth. On the undeformed phantom one grain of eight was left 0.5-0.6 deg off in every voxel
+  (10% of the map); with the ball every grain's median error is 0.01-0.04 deg. 179 children per orientation instead
+  of 27 (the refinement took 10 s instead of 6 s); the voxel levels keep the cube.
 - `python -m anri.index histogram` (and the other dataset stages) passed the output path into the analysis-root
   argument and failed with "got multiple values for argument 'analysisroot'".
 

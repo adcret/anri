@@ -74,6 +74,68 @@ def test_children_code():
     agree(np.array(want), children, U[None], step, rtol=0, atol=16 * EPS)
 
 
+def test_children_ball():
+    """ls-children-ball. (1) The differential of r -> exp([r]x) is J(r) = I + (1 - cos t)/t^2 K + (t - sin t)/t^3 K^2
+    (left Jacobian, K = [r]x, t = |r|): J^T J has eigenvalue 1 along r and (2 sin(t/2)/t)^2 <= 1 across, so the
+    rotation distance is at most the rotation vectors' distance. (2) Rounding to a lattice of step c moves a point by at
+    most sqrt(3) c / 2. (3) 179 lattice points lie within 2 sqrt(3) steps."""
+    t = sp.symbols("t", positive=True)
+    # r along z (J commutes with rotations about r, so one direction stands for all)
+    K = sp.Matrix([[0, -t, 0], [t, 0, 0], [0, 0, 0]])
+    J = sp.eye(3) + (1 - sp.cos(t)) / t**2 * K + (t - sp.sin(t)) / t**3 * K * K
+    JtJ = (J.T * J).applyfunc(sp.simplify)
+    assert is_zero(JtJ[2, 2] - 1) and is_zero(JtJ[0, 1]) and is_zero(JtJ[0, 2]) and is_zero(JtJ[1, 2])
+    assert is_zero(JtJ[0, 0] - JtJ[1, 1])
+    across = 4 * sp.sin(t / 2) ** 2 / t**2
+    assert is_zero(JtJ[0, 0] - across)
+    # sin(x) <= x for x >= 0: (2 sin(t/2)/t)^2 <= 1
+    x = sp.symbols("x", nonnegative=True)
+    assert sp.diff(x - sp.sin(x), x) == 1 - sp.cos(x)  # >= 0, and x - sin x = 0 at x = 0
+    # J is the differential of exp: d/dr exp([r]x) = [J dr]x exp([r]x), checked symbolically along a perpendicular
+    # direction at r = t z: exp([t z + e y]x) = exp([e J(r) y]x) exp([r]x) + O(e^2)
+    e = sp.symbols("e", real=True)
+
+    def rodrigues(v):
+        th = sp.sqrt(v.dot(v))
+        k = sp.Matrix([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+        return sp.eye(3) + sp.sin(th) / th * k + (1 - sp.cos(th)) / th**2 * k * k
+
+    lhs = rodrigues(sp.Matrix([0, e, t]))
+    w = J * sp.Matrix([0, 1, 0])
+    rhs = (sp.eye(3) + e * sp.Matrix([[0, -w[2], w[1]], [w[2], 0, -w[0]], [-w[1], w[0], 0]])) * rodrigues(
+        sp.Matrix([0, 0, t]))
+    d1 = (sp.diff(lhs, e).subs(e, 0) - sp.diff(rhs, e).subs(e, 0)).applyfunc(sp.simplify)
+    assert all(is_zero(v) for v in d1)
+    # (2) |x - round(x)| <= c/2 per component, so the distance is at most sqrt(3) c / 2
+    c = sp.symbols("c", positive=True)
+    assert sp.sqrt(3 * (c / 2) ** 2) == sp.sqrt(3) * c / 2
+    # (3) the count from a cube's worst case: (w + h)/c = (3 + 1) sqrt(3)/2 = 2 sqrt(3) steps
+    assert sp.simplify((3 * sp.sqrt(3) / 2 + sp.sqrt(3) / 2) - 2 * sp.sqrt(3)) == 0
+    n = sum(1 for a in range(-4, 5) for b in range(-4, 5) for d in range(-4, 5) if a * a + b * b + d * d <= 12)
+    assert n == 179
+
+
+def test_children_ball_code():
+    """anri's child_offsets is ls-children-ball's lattice (exact integers times c), and children rotates by them."""
+    from anri.index.local import child_offsets, children
+    from anri.maths.rotation import quat_to_mat
+
+    step, worst = 3.0, 2.598076211353316
+    c = math.radians(step / 3)
+    want = [(a, b, d) for a in range(-4, 5) for b in range(-4, 5) for d in range(-4, 5) if a * a + b * b + d * d <= 12]
+    got = child_offsets(step, worst) / c
+    assert len(got) == 179
+    agree(np.array(want, float), lambda: np.round(got, 9), rtol=0, atol=0)  # integers: exact after rounding
+    assert np.allclose(got, np.round(got), rtol=0, atol=16 * EPS * 4)
+    # the cube is unchanged
+    assert len(child_offsets(step)) == 27
+    q = rng(6).normal(size=4)
+    U = quat_to_mat(q / np.linalg.norm(q))
+    ch = children(U[None], step, worst)
+    mid = len(want) // 2
+    agree(np.asarray(U, float), lambda: ch[mid], rtol=0, atol=16 * EPS)  # the zero rotation: the parent
+
+
 def test_level_rows_code():
     """anri's level_rows is ls-level-rows, the last level one row."""
     from anri.index.local import level_rows

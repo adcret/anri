@@ -57,10 +57,40 @@ with :math:`\matr{R}(\vec{r})` the exact rotation by the rotation vector :math:`
 middle child is :math:`\matr{U}` itself).
 
 **Definition:** the children; ``tests/theory/test_localsearch.py::test_children_code`` checks the code against it. The children are :math:`s/3` apart and their cells (approximately) tile the
-parent's. All of them are fitted to the histogram summed over the rows by the filter's orientation fit
+parent's. That is enough only if the kept parent is the grid point nearest the truth. The filter guarantees less: a
+kept orientation within the grid's worst case :math:`w` of the truth, and it may keep a neighbour of the nearest
+point and drop the nearest itself (on the undeformed phantom, one grain of eight: its nearest grid point, 1.97° away,
+was not kept, the one kept was 2.47° away with the truth 1.98° outside its cube along one axis, and every orientation
+refined from it stayed 0.51° away). So the rounds of refinement take the children over the ball the parent stands for:
+
+.. math::
+    :label: ls-children-ball
+
+    \matr{U}_{abc} = \matr{R}(c\,(a, b, c'))\,\matr{U}, \quad a, b, c' \in \mathbb{Z}, \quad
+    c\,|(a, b, c')| \le w + h, \qquad h = \frac{\sqrt{3}}{2}\,c, \qquad c = \frac{s}{3}
+    \ \Rightarrow\
+    d(\matr{R}(\vec{r})\matr{U}, \matr{U}_{abc}) \le h \text{ for some child, whenever } |\vec{r}| \le w.
+
+Rounding each component of :math:`\vec{r}` to the lattice moves it by at most :math:`c/2`, so by at most :math:`h`, and
+the rounded point lies within :math:`w + h` of the origin. The rotation distance is at most the distance of the
+rotation vectors, :math:`d(\matr{R}(\vec{a})\matr{U}, \matr{R}(\vec{b})\matr{U}) \le |\vec{a} - \vec{b}|`: the
+differential of :math:`\vec{r} \mapsto \matr{R}(\vec{r})` has singular values 1 (along :math:`\vec{r}`) and
+:math:`2\sin(\theta/2)/\theta \le 1` (across it, :math:`\theta = |\vec{r}|`), so the image of the segment from
+:math:`\vec{a}` to :math:`\vec{b}` is no longer than :math:`|\vec{a} - \vec{b}|`. The new worst case is :math:`h`,
+for any kept parent within :math:`w` of the truth, nearest or not. From a cube's own worst case
+(:math:`w = \sqrt{3}s/2`) the ball holds the 179 lattice points within :math:`2\sqrt{3}` steps, against 27 for the
+cube. :math:`h = w/3` then, as before, so the rounds and their worst cases are unchanged; only the cover is. The
+voxel levels (below) still use the 27 children of :eq:`ls-children`: their parents are every orientation a voxel
+holds above ``min_share``, not one kept per grain.
+
+**Proof:** ``tests/theory/test_localsearch.py::test_children_ball`` (the singular values of the differential, symbolic;
+the rounding bound; the count), ``tests/theory/test_localsearch.py::test_children_ball_code``.
+
+All the children are fitted to the histogram summed over the rows by the filter's orientation fit
 (:doc:`search`), and those with a likelihood ratio above the filter's ``min_lr`` are kept (at most ``keep``). Each round
 divides the worst case by 3; they stop at ``refine_to`` (0.3°, a third of the bins). On the phantom, a 3° grid took 2
-rounds and 6 s, and every true orientation was then within 0.06-0.27°.
+rounds and 6 s, and every true orientation was then within 0.06-0.27° with the cube's 27 children, except the grain
+above.
 
 **Code:** :func:`anri.index.local.children`, :func:`anri.index.local.refine`.
 

@@ -37,8 +37,37 @@ from .occupancy import MAX_ITER, RTOL
 N_CHILD = 27
 
 
-def children(U: ArrayLike, step: float) -> np.ndarray:
-    """Return the 27 rotations of a 3 x 3 x 3 grid around each orientation, step / 3 apart.
+def child_offsets(step: float, worst: float | None = None) -> np.ndarray:
+    """Return the children's rotation vectors (radians, sample axes).
+
+    The 3 x 3 x 3 cube (:eq:`ls-children`), or the lattice points step / 3 apart within worst + h of the origin,
+    h = sqrt(3) / 2 x step / 3 (:eq:`ls-children-ball`).
+
+    Parameters
+    ----------
+    step
+        Spacing of the grid the parents came from (deg)
+    worst
+        The parents' worst-case distance to the truth (deg); None: the cube
+
+    Returns
+    -------
+    np.ndarray
+        [n_children, 3]; the zero rotation (the parent itself) is the middle row
+    """
+    c = step / 3
+    if worst is None:
+        k, radius = 1, np.inf
+    else:
+        radius = (worst + np.sqrt(3) / 2 * c) / c  # in steps
+        k = int(np.floor(radius))
+    v = np.array(list(itertools.product(range(-k, k + 1), repeat=3)), float)
+    v = v[np.einsum("ij,ij->i", v, v) <= radius**2 * (1 + 1e-12)]  # the cube's 27 all lie within any radius >= sqrt 3
+    return np.radians(c) * v
+
+
+def children(U: ArrayLike, step: float, worst: float | None = None) -> np.ndarray:
+    """Return each orientation's children: exact rotations of it about sample axes by :func:`child_offsets`.
 
     Parameters
     ----------
@@ -46,15 +75,17 @@ def children(U: ArrayLike, step: float) -> np.ndarray:
         [Nq, 3, 3] orientations (sample from crystal)
     step
         Spacing of the grid U came from (deg)
+    worst
+        Their worst-case distance to the truth (deg): the children cover that ball (:eq:`ls-children-ball`); None:
+        the 27 of a 3 x 3 x 3 grid (:eq:`ls-children`)
 
     Returns
     -------
     np.ndarray
-        [Nq x 27, 3, 3]: orientation q's children are rows 27 q to 27 q + 26, rotated about sample axes by rotation
-        vectors in {-step / 3, 0, step / 3}^3 (the 14th, the zero rotation, is q itself)
+        [Nq x n, 3, 3]: orientation q's children are rows n q to n q + n - 1, n = len(child_offsets(step, worst)),
+        rotated by rotation vectors step / 3 apart (the middle one, the zero rotation, is q itself)
     """
-    s = np.radians(step / 3)
-    v = np.array(list(itertools.product((-s, 0.0, s), repeat=3)))
+    v = child_offsets(step, worst)
     t = np.linalg.norm(v, axis=1)
     rod = np.tan(t / 2)[:, None] * v / np.maximum(t, 1e-30)[:, None]  # Rodrigues vectors tan(t / 2) n
     with float64():  # exact rotations: the children are small steps from their parent
@@ -68,9 +99,11 @@ def refine(data: ArrayLike, U: np.ndarray, comp: np.ndarray, step: float, worst:
            bg: ArrayLike | None = None) -> tuple:  # fmt: skip
     """Refine orientations on the row-summed data until their worst-case error is at most refine_to.
 
-    Each round replaces every orientation by its 27 children, fits them all to the row-summed histogram
-    (:func:`anri.index.orientations.fit`, as the filter stage) and keeps those above min_lr
-    (:func:`anri.index.orientations.select_by_likelihood`). The worst case falls by 3 per round.
+    Each round replaces every orientation by its children over the ball of its worst case (:eq:`ls-children-ball`:
+    179 from a cube's worst case, so any kept orientation within the worst case of the truth leads on, the nearest or
+    not), fits them all to the row-summed histogram (:func:`anri.index.orientations.fit`, as the filter stage) and
+    keeps those above min_lr (:func:`anri.index.orientations.select_by_likelihood`). The worst case falls to
+    sqrt(3) / 2 x step / 3 per round, a third of a cube's.
 
     Parameters
     ----------
@@ -105,15 +138,16 @@ def refine(data: ArrayLike, U: np.ndarray, comp: np.ndarray, step: float, worst:
     while worst > refine_to:
         t0 = time.perf_counter()
         n_par = len(U)
-        U, comp = children(U, step), np.repeat(comp, N_CHILD)
-        step, worst = step / 3, worst / 3
+        n_child = len(child_offsets(step, worst))
+        U, comp = children(U, step, worst), np.repeat(comp, n_child)
+        step, worst = step / 3, np.sqrt(3) / 2 * step / 3
         msgs: list = []  # the fit's last message says how it ended (its per-iteration lines are not logged)
         _, lr = fit(
             data, U, B, rings, geom, bins, etacut, n_iter=n_iter, log=msgs.append, censor=censor, rtol=rtol, bg=bg
         )
         kept_ = select_by_likelihood(np.arange(len(U)), lr, min_lr, keep)
         U, comp = U[kept_], comp[kept_]
-        log(f"refine: {n_par} orientations -> {n_par * N_CHILD} children {step:.3g} deg apart (worst case "
+        log(f"refine: {n_par} orientations -> {n_par * n_child} children {step:.3g} deg apart (worst case "
             f"{worst:.3g} deg), row-summed fit: {len(U)} kept with likelihood ratio > {min_lr:g} "
             f"({time.perf_counter() - t0:.0f} s; {msgs[-1]})")  # fmt: skip
         if len(U) == 0:
