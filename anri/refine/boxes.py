@@ -267,7 +267,7 @@ def boxes(entries: dict, scan: dict, geom: dict, *, index_error: float, widen: f
     light = light + 0.5 * var_u[:, None] * n2 - kappa[:, None] * a_c
     return {
         "pop": pop, "hkl": hkl, "sign": sign, "centre": centre, "g0": g0, "S": S, "instrument": instrument,
-        "wcov": wcov, "omega": omega,
+        "wcov": wcov, "omega": omega, "omega_var": omega_var,
         "slow": slow, "fast": fast, "photons": photons, "branch": branch,
         "wbox": wbox, "wrow": wrow, "wbranch": branch[wbox], "wcentre": centre[wbox], "wwcov": wcov[wbox],
         "weight": weights[wbox, wrow], "dweight": dweight[wbox, wrow], "binning": binning, "light": light,
