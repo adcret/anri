@@ -10,7 +10,7 @@ solved by conjugate gradients, preconditioned by each population's own 16 x 16 b
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 
 import jax
@@ -234,3 +234,44 @@ def _diagonal_blocks(root: jax.Array, n_populations: int) -> jax.Array:
     """Return the diagonal 16 x 16 blocks of root root^T, population by population (lax.map, no full product)."""
     r = root.reshape(n_populations, model.N_UNKNOWNS, -1)
     return jax.lax.map(lambda q: q @ q.T, r)
+
+
+def _probe_values(chunks: Iterable[tuple], seed: int) -> Iterator[tuple]:
+    """Yield each chunk with its values replaced by z sqrt(count), z = +-1 independent per cell (:eq:`rf-probe-cells`)."""
+    rng = np.random.default_rng(seed)
+    for chunk in chunks:
+        count = np.asarray(chunk[-1], np.float64)
+        z = rng.choice([-1.0, 1.0], len(count))
+        yield (*chunk[:-1], z * np.sqrt(np.maximum(count, 0.0))), count
+
+
+def cell_probes(open_chunks: Callable[[], Iterable[tuple]], geom: dict, system: dict, n_rows: int, reach: float,
+                whitener: np.ndarray, x: np.ndarray, chunks: tuple, arrays: dict, normal_solve: Callable,
+                n_probes: int, seed: int = 0, log: Callable = lambda msg: None) -> np.ndarray:  # fmt: skip
+    """Return each population's 16 x 16 covariance block of the estimate under the cells' variances, by sign probes.
+
+    Each probe reads the cells with values z sqrt(count) (:func:`anri.refine.reading.map_statistics`, same windows),
+    weights them as the data are weighted, applies the model's transpose and ``normal_solve`` (the inverse of the
+    normal matrix G^T W G): its estimate has covariance A F diag(count) F^T A^T, every pair of windows sharing cells
+    included (:eq:`rf-probe-cells`). The mean of n_probes outer products gives each variance to a relative sd of
+    sqrt(2 / n_probes) at most. ``open_chunks`` starts a pass over the unscaled cells (slow, fast, omega, row, count).
+
+    Returns
+    -------
+    np.ndarray
+        [n_populations, 16, 16]
+    """
+    from . import reading
+
+    n = len(x)
+    W = jnp.asarray(np.einsum("wai,waj->wij", whitener, whitener))
+    acc = np.zeros((n, model.N_UNKNOWNS, model.N_UNKNOWNS))
+    for p in range(n_probes):
+        with float64():
+            t, _ = reading.map_statistics(_probe_values(open_chunks(), seed * 1_000_003 + p), geom, system, n_rows,
+                                          reach=reach)  # fmt: skip
+            g = model.transpose(jnp.einsum("wij,wj->wi", W, jnp.asarray(t)), jnp.asarray(x), chunks, arrays)
+        xp = np.asarray(normal_solve(np.asarray(g).ravel())).reshape(n, model.N_UNKNOWNS)
+        acc += xp[:, :, None] * xp[:, None, :]
+        log(f"cell probe {p + 1}/{n_probes}")
+    return acc / n_probes

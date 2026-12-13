@@ -1808,6 +1808,41 @@ of voxels), at one solve each. Which ones is the maintainer's choice.
 **Proof:** ``tests/theory/test_refiner.py::test_sign_probes`` (three blocks: the expectation and variance over the eight
 sign patterns; the bound).
 
+**Probes of the cells.** The block sandwich needs each block's residual, so a model of every (row, frame) block. The
+moments' model has none: a soft box's statistic sums its frames, and how a population's light divides between frames
+is its shape in omega, which the moments do not hold. Blocks the model can predict, connected components of
+overlapping windows in a row, are too few: on the undeformed phantom 12 823 of them for 20 112 unknowns, where the
+sandwich's leverage term dominates. The covariance the statistics actually have, :eq:`rf-box-cov`'s
+:math:`\matr{\Sigma} = \matr{F}\matr{C}\matr{F}^T`, can be probed instead, cell by cell. Read the cells with the
+values :math:`\zeta_p = z_p\sqrt{r_p}`, with signs :math:`z_p = \pm 1` independent of each other and of the data:
+
+.. math::
+    :label: rf-probe-cells
+
+    \operatorname{E}_z\big[\matr{A}\matr{F}\vec{\zeta}\,(\matr{A}\matr{F}\vec{\zeta})^T\big]
+    = \matr{A}\matr{F}\operatorname{diag}(\vec{r})\matr{F}^T\matr{A}^T, \qquad
+    \operatorname{E}\big[\operatorname{diag}(\vec{r})\big] = \operatorname{diag}\big(\operatorname{E}[\vec{r}]\big)
+    = \matr{C} \quad \text{(independent Poisson cells, no cut)},
+
+so the mean of :math:`n_p` probes' squared estimates is the estimate's covariance under :math:`\matr{C}`, every pair
+of windows that shares cells included, which the weights in use leave out. The relative sd of each variance is
+:math:`\sqrt{2/n_p}` at most, as for :eq:`rf-probe`, plus the plug-in's own noise. One probe is one reading of the
+cells and one solve. With the cut, :math:`\operatorname{Var}(r_p) - \operatorname{E}[r_p]` follows from
+:eq:`rec-expected` and vanishes for cells far above it, and the covariances of neighbours (:eq:`rec-cov-pair`), left
+out, are non-negative (:eq:`rf-harris`): the variances err small for the counts. It is a model of the noise, unlike
+the residual sandwich, and the residual's own test of it is :math:`\chi^2` (:eq:`rf-linear`). On the undeformed
+phantom (widen 2, the truth's start) the binomial split of the counts, which needs no model of the estimate, gives
+the noise one draw per voxel. **Measured:** with 100 probes, the rms of (split noise / probe sd) over the voxels is
+1.02-1.15 per component (1.09 for :math:`\matr{F}`, 1.12 for the metric; the weights' own sd were about 7 times too
+small), and 0.8% of the ratios exceed 3. Against the truth the rms of (error / probe sd) is 1.02-1.41 (1.21, 1.16): the
+excess over the noise, largest in the xy components, is the remainder's bias.
+
+**Proof:** ``tests/theory/test_refiner.py::test_probe_cells`` (the sign expectation over the patterns of three cells,
+symbolic; the Poisson plug-in's expectation).
+
+**Code:** :func:`anri.refine.solve.cell_probes`. It is a sampled statistic, so it has no level-2 check; it is checked
+against the binomial split above.
+
 Histograms
 ----------
 

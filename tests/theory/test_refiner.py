@@ -445,6 +445,25 @@ def test_sign_probes():
     assert is_zero(sp.sqrt(2 * S2**2 / n) / S2 - sp.sqrt(2 / n))
 
 
+def test_probe_cells():
+    """rf-probe-cells: for three cells read into two statistics by F (2 x 3, symbolic) and values zeta_p = z_p sqrt(r_p),
+    the mean over the 8 sign patterns of (F zeta)(F zeta)^T is F diag(r) F^T; and for a Poisson count the plug-in r has
+    expectation lambda, its variance."""
+    F = sp.Matrix(2, 3, sp.symbols("f0:6", real=True))
+    r = sp.symbols("r0:3", positive=True)
+    total = sp.zeros(2, 2)
+    for z in itertools.product((-1, 1), repeat=3):
+        zeta = sp.Matrix([z[i] * sp.sqrt(r[i]) for i in range(3)])
+        total += (F * zeta) * (F * zeta).T
+    assert all(is_zero(v) for v in (total / 8 - F * sp.diag(*r) * F.T))
+    lam = sp.Symbol("lambda", positive=True)
+    k = sp.Symbol("k", integer=True, nonnegative=True)
+    pmf = sp.exp(-lam) * lam**k / sp.factorial(k)
+    mean = sp.summation(k * pmf, (k, 0, sp.oo))
+    var = sp.summation(k**2 * pmf, (k, 0, sp.oo)) - mean**2
+    assert is_zero(sp.simplify(mean - lam)) and is_zero(sp.simplify(var - lam))
+
+
 def test_projected_estimator():
     """rf-project: keeping only the singular directions with s_i >= s_min, the bias is sum_kept <u_i, Delta> / s_i v_i,
     whose squared length sum_kept <u_i, Delta>^2 / s_i^2 <= |Delta|^2 / s_min^2 (orthonormal u_i, v_i; Bessel's
