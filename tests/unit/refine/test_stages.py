@@ -135,8 +135,20 @@ def test_check_and_source(files, tmp_path):
         stages.refine(pop, sparse, pop, **options)
 
 
-def test_stage_and_cli(files, tmp_path, monkeypatch, capsys):
+def test_linear_options():
+    args = cli.parse_args(["refine", "populations.h5", "counts.h5", "--response", "linear", "--max-iter", "30000"])
+    assert args.response == "linear" and args.max_iter == 30000
+    with pytest.raises(ValueError, match="fixed boxes"):
+        stages.refine("populations.h5", "counts.h5", rel_width=0.025, response="linear", rebuild_after=1)
+    with pytest.raises(ValueError, match="bound_cut"):
+        stages.refine("populations.h5", "counts.h5", rel_width=0.025, response="linear", cut=1)
+
+
+@pytest.mark.parametrize("response", ["unit", "linear"])
+def test_stage_and_cli(files, tmp_path, monkeypatch, capsys, response):
     pop, sparse, options = files
+    if response == "linear":
+        options = dict(options, response=response, max_iter=30000)
     path = stages.refine(pop, sparse, tmp_path / "python.h5", **options)
     # The test process already owns its two CPU devices.
     monkeypatch.setattr(cli.utils, "setup", lambda n: None)
@@ -178,7 +190,7 @@ def test_stage_and_cli(files, tmp_path, monkeypatch, capsys):
         assert np.isfinite(a["strain_sd"][:]).all()
     p = provenance.read_provenance(str(other))
     assert p["source_id"] == provenance.read_provenance(str(pop))["id"]
-    assert p["sources"]["rel_width"] == "file" and p["options"]["response"] == "unit"
+    assert p["sources"]["rel_width"] == "file" and p["options"]["response"] == response
     assert p["results"]["status"] and p["log"]
     cli.main(["show", str(other), "--log"])
     shown = capsys.readouterr().out

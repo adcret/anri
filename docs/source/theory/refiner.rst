@@ -3712,6 +3712,58 @@ and ``tests/theory/test_refiner.py::test_response_pair_code``.
 
 **Code:** :func:`anri.refine.solve._render_lit`, :func:`anri.refine.map._pairs`.
 
+**Fixed boxes and a moving beam.** The optional ``linear`` response keeps the indexed
+catalogue, including the row and branch of every neighbour. Let :math:`M_0,m_0,S_0` be one
+entry's corrected light per unit volume from the initial integration of the moving exposures.
+Write :math:`B(a)=w_{bk}(\omega_h(a))` for the voxel integral of :eq:`int-beam-weight`
+on this branch, using the row's dty path. Keep the ratio of integrated mass to beam
+weight, the read-vector offset and the covariance at their indexed values. On a
+differentiable part of the scan with a valid Ewald crossing and positive indexed weight,
+the resulting model and its differential are
+
+.. math::
+    :label: rf-linear-beam
+
+    \begin{aligned}
+    a &= g_j + Dg_j/V,\qquad
+    M=M_0 B(a)/B(g_j),\qquad m=m_0+a-g_j,\qquad S=S_0,\\
+    \nabla_a M &= \frac{M_0}{B(g_j)}\,w'_{bk}(\omega_h(a))\,\nabla_a\omega_h(a),
+    \qquad m_a=I,\quad S_a=0,\\
+    dw &= \phi_e\,dM - w (m-\vec c_i)^T H^{-1}da,\qquad
+    d\vec s=W_i H^{-1}da,\qquad dP=0 .
+    \end{aligned}
+
+The ratio divides out the indexed illumination exactly once. Differentiate the
+Ewald solution in the scan frame, including dty motion and rotation of the voxel
+in the beam integral. For a point the path term is :eq:`rf-beam-taylor`.
+The last line follows by differentiating the exponential in :eq:`rf-map-operator`
+with constant :math:`H=S_0+W_i`. Insert these three light derivatives in
+:eq:`rf-response`, including its independent metric residual. Thus each solve retains
+both parts of the weight gradient of :eq:`rf-window` and the pull derivative.
+The ``unit`` comparison freezes those derivatives as in :eq:`rf-window-block`
+and refreshes the rendered light between solves.
+
+The frozen corrections are an approximation away from the index. For a feature
+with exact rendered Gaussian value :math:`T` and translated value :math:`T_L`,
+the additional error is bounded on a smooth segment by
+:math:`\|a-g_j\|\sup\|\nabla(T-T_L)\|`, by integrating the difference from their
+common indexed value. Add the absolute jumps at any changes of integration support.
+This bound need not be small. In particular the frame response above can depart
+from unit slope. The spread remainder of :eq:`rf-mean-omega` still applies.
+
+Solve each undamped system to :eq:`rf-stop`, update the means by the fitted
+first moment and repeat until every valid mean component moves by at most
+epsilon times its local standard deviation (including volume covariance) and
+meets any absolute tolerance. Flag undefined means. Hold the observations fixed,
+using the cut bound for censored data. Neither the catalogue nor the raw patches
+are rebuilt. Test the doubled width in a separate fit.
+
+**Proof:** ``tests/theory/test_refiner.py::test_linear_beam`` (chain rule, window
+and bound) and ``tests/theory/test_refiner.py::test_linear_beam_code`` (voxel integral,
+Ewald slope and a moving row).
+
+**Code:** :func:`anri.refine.solve._beam_weights`, :func:`anri.refine.map._pairs`.
+
 **Factoring the frozen product.** For the catalogue's isotropic window
 :math:`W_i=hI`, set :math:`K=H^{-1}`, :math:`r=K\vec d` and :math:`e=w/m`
 (the exponential times the determinant ratio's square root, evaluated without

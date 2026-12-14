@@ -14,7 +14,10 @@ from jax.scipy.linalg import polar
 from jax.typing import ArrayLike
 from scipy import sparse
 
-from anri.fwd.render import _phase_jax, _row_arrays, window_origins
+from anri.diffract.scatter import omega_solns, scale_norm_k
+from anri.fwd.render import _dty_at, _phase_jax, _row_arrays, window_origins
+from anri.geom.beam import beam_weight
+from anri.geom.gonio import scan_to_lab
 from anri.maths.utils import float64
 from anri.refine import block, catalogue, rays, reading, recording
 from anri.refine import map as refmap
@@ -275,6 +278,32 @@ def _render_plan(system: dict, omega: np.ndarray, dty: np.ndarray, batch: int) -
     return jax.device_put((motors, omega, row_ids, sources, take))
 
 
+@jax.jit
+def _beam_weights(plan: tuple, source: dict, pos: jax.Array, geom: dict, state: jax.Array) -> tuple:
+    """Voxel weights, gradients in sample g and mean shifts on the fixed lit rows (rf-linear-beam)."""
+    rows, _, row_ids, ids, take = plan
+    frame = geom["frame"]
+    k = frame["R_L"].T @ scale_norm_k(geom["k_in_lab"], geom["wavelength"])
+    delta = state - jnp.eye(3, dtype=state.dtype)
+
+    def batch(args: tuple) -> tuple:
+        r, s = args
+        row = jax.tree_util.tree_map(lambda x: x[r], rows)
+
+        def weight(a: jax.Array, p: jax.Array, branch: jax.Array) -> jax.Array:
+            om, valid = omega_solns(frame["R_A"] @ a, 1 - 2 * branch, k)
+            lab = scan_to_lab(p, frame, om, _dty_at(om, row))
+            return jnp.where(valid, beam_weight(lab, om, geom), jnp.nan)
+
+        pop, g = source["pop"][s], source["g0"][s]
+        shift = _mv(delta[pop], g)
+        value, gradient = jax.vmap(jax.value_and_grad(weight))(g + shift, pos[pop], source["branch"][s])
+        return value, gradient, shift
+
+    values = jax.lax.map(batch, (row_ids, ids))
+    return tuple(v.reshape(-1, *v.shape[2:])[take] for v in values)
+
+
 @partial(jax.jit, static_argnames=("window", "det_shape", "derivative"))
 def _render_lit(plan: tuple, source: dict, entries: dict, hkls: jax.Array, f2: jax.Array,
                 geom: dict, window: tuple, det_shape: tuple, support_ubi: jax.Array | None = None,
@@ -429,6 +458,16 @@ def _same_measurement(old: dict, new: dict, epsilon: float) -> bool:
     return True
 
 
+def _check_response(response: str, rebuild_after: int, cut: float, pixels: int, bound_cut: bool) -> None:
+    if response not in ("unit", "rendered", "linear"):
+        raise ValueError("response must be rendered, unit or linear")
+    if response == "linear":
+        if rebuild_after:
+            raise ValueError("linear response requires fixed boxes (rebuild_after=0)")
+        if not bound_cut and (cut >= 1 or pixels > 1):
+            raise ValueError("linear response requires bound_cut=True for censored counts")
+
+
 def refine_map(
     stats: ArrayLike | None, var: ArrayLike | None, start: dict, scan: dict, geom: dict, *,
     rel_width: float, reach: float = 6, merge: float = 0.25, tolerance: float | None = None, epsilon: float = 0.1,
@@ -456,7 +495,9 @@ def refine_map(
     The default rendered response (:eq:`rf-response`) uses forward-mode derivatives at fixed integration
     origins, Levenberg damping and backtracking. It stops when the undamped Gauss-Newton step's predicted
     gain in chi2, plus the inner solve's estimate of its own remaining error, is at most epsilon squared
-    (:eq:`rf-outer-stop`). The unit response instead requires each change in a component of the mean
+    (:eq:`rf-outer-stop`). The linear response (:eq:`rf-linear-beam`) updates the beam and Gaussian
+    window weights and their derivatives without rendering again. Use fixed boxes and, for censored
+    counts, bound_cut. Set max_iter=30000 for long PCG solves. Both linear and unit require each change in the mean
     reciprocal deformation to be within epsilon times its local standard deviation under the weights.
     A supplied tolerance also caps its absolute change. In the default correction the direction conditions on the current deficit,
     and trial objectives include the new deficit. Select response="unit" for the previous undamped
@@ -491,6 +532,7 @@ def refine_map(
         raise ValueError("supply either stats and var, or a sparse cell iterable")
     if not isinstance(rebuild_after, (int, np.integer)) or rebuild_after < 0 or (rebuild_after and not callable(chunks)):
         raise ValueError("rebuild_after must be nonnegative and requires a fresh sparse cell reader")
+    _check_response(response, rebuild_after, scan.get("cut", 0), scan.get("pixels_in_spot", 1), bound_cut)
     refs = np.asarray(start["ubi"], np.float64)
     if not len(refs):
         raise ValueError("at least one indexed population is required")
@@ -586,9 +628,9 @@ def _fit_catalogue(
         raise ValueError("cache_bytes must be a nonnegative integer")
     if not isinstance(pair_bytes, (int, np.integer)) or pair_bytes < 0:
         raise ValueError("pair_bytes must be a nonnegative integer")
-    if response not in ("unit", "rendered"):
-        raise ValueError("response must be rendered or unit")
+    _check_response(response, 0, scan.get("cut", 0), scan.get("pixels_in_spot", 1), bound_cut)
     exact = response == "rendered"
+    linear_beam = response == "linear"
     with float64():
         plan = _render_plan(system, omega, dty, batch)
         operator = refmap._arrays(system, chunk, pair_bytes)
@@ -629,7 +671,7 @@ def _fit_catalogue(
         if not np.isfinite(cut) or cut < 0 or not isinstance(pixels, (int, np.integer)) or pixels > 3:
             raise ValueError("supply a finite nonnegative cut and an integer group size of at most 3")
         censored = not bound_cut and (cut >= 1 or pixels > 1)
-        polish = tolerance is not None and not censored
+        polish = tolerance is not None and not censored and not linear_beam
         recording_options = {k: scan[k] for k in ("min_value", "max_frames", "transmission", "monitor_scale", "mask")
                              if k in scan}
         loss = jnp.zeros_like(data)
@@ -638,7 +680,7 @@ def _fit_catalogue(
         timings["deficit"] = []
         status = "outer iteration limit"
         first_step = perf_counter()
-        coefficients = 21 if exact else 6
+        coefficients = 6 if response == "unit" else 21
         indices = refmap._pair_indices(system["nbr"], cache_bytes, chunk, coefficients, system.get("ptr"))
         domains = None if indices is None else _domain_plan(system, indices, n, cache_bytes, coefficients)
         if domains is not None:
@@ -687,6 +729,11 @@ def _fit_catalogue(
         timings.update(render=[], inner=[])
 
         rendered_keys = ("mass", "mean", "cov", "response")
+        beam0 = None
+        if linear_beam:
+            mass0, mean0 = operator["mass"], operator["mean"]
+            if initial_mean is not None or initial_x is not None:
+                beam0 = _beam_weights(plan, sources, ent["pos"], geo, identity)[0]
         if exact:
             # From here all moments come from the trial, including the first one.
             for key in rendered_keys[:3]:
@@ -700,15 +747,25 @@ def _fit_catalogue(
 
         def evaluate(z: jax.Array, mean_state: jax.Array, *, initial: bool = False, tangent: bool = True,
                      patch: jax.Array | None = None) -> tuple:
-            nonlocal render_seconds
+            nonlocal render_seconds, beam0
             render_start = perf_counter()
             u, a = block._nodes(mean_state, identity, refs, group, share, n)
             op = dict(operator)
-            if exact or not initial or initial_mean is not None or initial_x is not None:
+            if linear_beam:
+                beam, grad, shift = _beam_weights(plan, sources, ent["pos"], geo, mean_state)
+                if beam0 is None:
+                    beam0 = beam
+                if initial and not bool(jnp.all(beam0 > 0)):
+                    raise ValueError("linear response needs positive beam weight at each indexed crossing")
+                op.update(mass=mass0 * (beam / beam0), mean=mean0 + shift,
+                          mass_gradient=mass0[:, None] * (grad / beam0[:, None]))
+            elif exact or not initial or initial_mean is not None or initial_x is not None:
                 op.update(render(u, tangent, patch))
-                if exact and tangent:
-                    intensive_e = jnp.where(z[:, :1] > 0, z[:, 10:] / jnp.where(z[:, :1] > 0, z[:, :1], 1), template_metric)
-                    op.update(metric_offset=intensive_e - a[:, 9:], boundary=z[:, 0] == 0)
+            if linear_beam or (exact and tangent):
+                intensive_e = jnp.where(z[:, :1] > 0, z[:, 10:] / jnp.where(z[:, :1] > 0, z[:, :1], 1), template_metric)
+                op.update(metric_offset=intensive_e - a[:, 9:])
+                if exact:
+                    op.update(boundary=z[:, 0] == 0)
             deficit, missing = loss, fraction
             if censored:
                 tick = perf_counter()
@@ -719,7 +776,7 @@ def _fit_catalogue(
                 timings["deficit"].append(perf_counter() - tick)
             # At the rendered mean the D correction vanishes. Evaluate the true constant
             # and the free metric contribution without multiplying any tangent columns.
-            primal = {k: v for k, v in op.items() if k not in ("response", "metric_offset", "boundary")}
+            primal = {k: v for k, v in op.items() if k not in ("response", "mass_gradient", "metric_offset", "boundary")}
             prediction = refmap._rendered_value(z, a, primal, chunk) if exact else refmap.forward(z, a, primal, chunk)
             residual, chi = _misfit(w, prediction, data, deficit)
             objective = float(chi)
@@ -767,7 +824,7 @@ def _fit_catalogue(
                 proposal, info = _solve_frozen(operator, anchor, metric, rhs, x, pcg_inverse, inner, chunk, delay,
                                                max_iter, damping)
             else:
-                if (step == 1 or exact) and domains is not None:
+                if (step == 1 or exact or linear_beam) and domains is not None:
                     ids, row, col = triangle
                     lower, scale = _domain_factor(cache, metric, members, slots, tiles, damping)
                     factors = (row, col, _inverse_blocks(lower, scale, ids))

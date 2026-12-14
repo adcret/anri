@@ -3811,6 +3811,81 @@ def test_mean_omega():
     assert rounds_to(sp.pi / 180 * sp.Rational(1, 100) * 10**4, "1.7")
 
 
+def test_linear_beam():
+    """Differentiate the Gaussian product along an arbitrary line on one Ewald branch."""
+    t, mass, normalisation, b0 = sp.symbols("t M N B0", real=True)
+    a, da, g, m0, c = map(vec, ("a", "v", "g", "m", "c"))
+    h, window = _mat("H"), _mat("W")
+    inv = h + h.T  # arbitrary symmetric inverse of the sum of the two covariances
+    omega = sp.Function("omega")(t)
+    beam = sp.Function("B")
+    m = m0 + a + t * da - g
+    d = m - c
+    phi = normalisation * sp.exp(-d.dot(inv * d) / 2)
+    intensity = mass * beam(omega) / b0
+    angle = sp.Symbol("angle")
+    slope = beam(angle).diff(angle).subs(angle, omega) * omega.diff(t)
+    assert is_zero(intensity.diff(t) - mass * slope / b0)
+    assert is_zero((intensity * phi).diff(t) / phi - mass * slope / b0 + intensity * d.dot(inv * da))
+    assert is_zero((window * inv * d).diff(t) - window * inv * da)
+    # Integrate the directional error derivative from the common indexed value.
+    # Cauchy-Schwarz bounds the integrand by the segment length times the supremum gradient.
+    error = sp.Function("error")(t)
+    assert is_zero(sp.integrate(error.diff(t), (t, 0, 1)) - error.subs(t, 1) + error.subs(t, 0))
+    r = vec("r")
+    assert is_zero(r.dot(r) * da.dot(da) - r.dot(da)**2 - r.cross(da).dot(r.cross(da)))
+
+
+def test_linear_beam_code():
+    """An axis-aligned square on each branch, with a nonzero dty rate and a displaced box."""
+    import jax.numpy as jnp
+
+    from anri.maths.utils import float64
+    from anri.refine import map as refmap
+    from anri.refine import solve
+
+    frame = {"R_L": np.eye(3), "R_A": np.eye(3), "t_L": np.zeros(3), "t_A": np.zeros(3),
+             "d": np.array([0., 1., 0.])}
+    geom = {"frame": frame, "k_in_lab": np.array([1., 0., 0.]), "wavelength": 1.,
+            "voxel_size": 1., "sig_beam": 1., "width_beam": 0., "voxel_3d": False,
+            "sig_beam_v": 1., "width_beam_v": 0.}
+    omega = np.arange(-100., 101., 10.)[None]
+    g = np.array([[-1., 1., 0.], [-1., 1., 0.]])
+    F = np.array([[[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]]])
+    with float64():
+        src = {"pop": jnp.zeros(2, jnp.int32), "branch": jnp.arange(2), "g0": jnp.asarray(g)}
+        plan = solve._render_plan({"row": [0, 0], "src": np.arange(2)}, omega, 0.25 + omega / 360, 3)
+        pos = jnp.array([[0.5, 0.25, 0.]])
+        weight, grad, move = solve._beam_weights(plan, src, pos, geom, jnp.asarray(F))
+        # R a has x=-1 at omega=0,-pi/2 for a=(-1,-1,0). Implicit differentiation
+        # of |k+R a|²=1 gives d omega/da = (0,1,0), (-1,0,0) in radians.
+        # The chord's own angle derivative vanishes by reflection symmetry at each angle.
+        u = sp.Symbol("u")
+        integral = (sp.erf((u + sp.S.Half) / sp.sqrt(2)) - sp.erf((u - sp.S.Half) / sp.sqrt(2))) / 2
+        rate = 1 / (2 * sp.pi)
+        expected = [integral.subs(u, v) for v in (sp.S.Half, -sp.S.Half)]
+        slopes = [integral.diff(u).subs(u, v) * (z + rate)
+                  for v, z in ((sp.S.Half, sp.S.Half), (-sp.S.Half, sp.Rational(1, 4)))]
+        # Unit-sized operands through two rotations, Ewald trig, six-point chord and
+        # their derivatives. The moving-row slope divides by the 10 degree pitch.
+        np.testing.assert_allclose(weight, np.array(expected, float), **tol(1., n=128))
+        np.testing.assert_allclose(grad, np.array([[0, slopes[0], 0], [-slopes[1], 0, 0]], float),
+                                   **tol(1., n=128))
+        np.testing.assert_array_equal(move, [[0, -2, 0], [0, -2, 0]])
+        # First branch, H=I, W=I/2. With M0/B0=1 differentiate the count with
+        # respect to D_yy (g_y=1). Changing V at fixed D also moves a by -Dg/V².
+        op = dict(src, src=jnp.arange(2), mass=weight, mass_gradient=grad, mean=g + move,
+                  cov=jnp.tile(jnp.eye(3) / 2, (2, 1, 1)), metric_offset=jnp.zeros((1, 6)),
+                  centre=jnp.array([[-1., -0.5, 0.]]), wcov=jnp.eye(3)[None] / 2)
+        anchor = jnp.array([np.r_[(F[0] - np.eye(3)).ravel(), np.zeros(6)]])
+        _, pair = refmap._pairs(op, anchor, jnp.array([0]), jnp.array([0]))
+        phi = sp.exp(-sp.Rational(1, 8)) / sp.sqrt(8)
+        dw = phi * (slopes[0] + expected[0] / 2)
+        # The same unit scale plus elimination and the two terms in the volume column.
+        np.testing.assert_allclose(pair[0, 0, [0, 5]], np.array([phi * expected[0] + 2 * dw, dw], float),
+                                   **tol(1., n=192))
+
+
 def test_direct_anchor_code():
     """Compare two populated sources' windows against independent unnormalised discrete photon sums."""
     from anri.refine.rays import cell_blocks

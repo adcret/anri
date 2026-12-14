@@ -37,7 +37,7 @@ def _sizes(system: dict, n: int, window: tuple, batch: int, chunk: int, response
             live += np.count_nonzero(nbr[lo : lo + stride] >= 0)
     width = max(1, min(live, chunk))
     padded = ((live + width - 1) // width) * width
-    coefficients = 21 if response == "rendered" else 6
+    coefficients = 6 if response == "unit" else 21
     pair = 8 * (padded * coefficients + 2 * rows)
     # Cell-local frame, pixel, intensity, vector and corrected weight; the rendered
     # derivative has three further directions. XLA fusion/workspaces are device-specific.
@@ -249,7 +249,9 @@ def refine(
         Fit recorded statistics directly and report per-window cut bias bounds.
         The default adds a model estimate of missing light.
     response
-        Rendered tangent ("rendered") or unit-slope comparison ("unit").
+        Rendered tangent ("rendered"), unit-slope comparison ("unit") or fixed boxes
+        with a moving beam and window derivatives ("linear"). For linear use max_iter=30000,
+        rebuild_after=0 and bound_cut for censored counts.
     batch, chunk, block_size
         Sources per render batch, windows per operator chunk, cells per reading block.
     sparse_chunk
@@ -283,8 +285,7 @@ def refine(
         raise ValueError(
             "batch, chunk, block_size, sparse_chunk and probes must be positive and byte budgets nonnegative"
         )
-    if response not in ("unit", "rendered"):
-        raise ValueError("response must be rendered or unit")
+    solve._check_response(response, rebuild_after, cut, pixels_in_spot, bound_cut)
     if not isinstance(rebuild_after, (int, np.integer)) or rebuild_after < 0:
         raise ValueError("rebuild_after must be a nonnegative integer")
     populations, sparse = str(populations), str(sparse)
@@ -354,6 +355,9 @@ def refine(
         # prediction, correction, residuals, whitener and metric.
         rendered = response == "rendered"
         trial = (30 if rendered else 13) * 8 * sizes["lit_entries"]
+        if response == "linear":
+            # Indexed beam, old/new mass, mean and gradient, plus the moving beam and shift.
+            trial = (1 + 2 * 7 + 4) * 8 * sizes["lit_entries"]
         resident = catalogue_bytes
         paged = "ptr" in system and system["nbr"].nbytes > (pair_bytes or refmap._RESIDENT)
         if paged:

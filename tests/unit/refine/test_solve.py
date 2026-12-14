@@ -235,6 +235,39 @@ def complete_fit(complete_bed):
     return _fit_complete(complete_bed, 0.025, None)
 
 
+def test_linear_from_truth(tmp_path, record_property):
+    # Three rings span the metric. At fluence 8000 the strong 111 crossings
+    # give order 5e4 photons. The one-count floor still matters in the tails.
+    bed = small_map(tmp_path / "bright.h5", n=5, rings=3, fluence=8000, omega_range=(-90, 90))
+    chunks = stream_sparse(bed["path"], bed["ybinedges"], "rot_center", "dty", 4096, dtype=np.float64)
+    before = solve._beam_weights._cache_size()
+    beam = patch.object(solve, "_beam_weights", wraps=solve._beam_weights)
+    with beam as calls, patch.object(solve, "_render_lit", side_effect=AssertionError("re-rendered the catalogue")):
+        fit = solve.refine_map(
+            None, None, bed["entries"], bed, bed["geom"], chunks=chunks, response="linear",
+            rel_width=0.0125, batch=32, chunk=128, block_size=BLOCK, max_iter=30000, return_linearisation=True,
+        )
+    assert calls.call_count == len(fit["pcg"]) + 1 and calls.call_count >= 3
+    assert solve._beam_weights._cache_size() - before <= 1
+    with float64():
+        hlo = solve._beam_weights.lower(*calls.call_args.args).compile().as_text()
+    record_property("beam_hlo_bytes", len(hlo))
+    assert len(hlo) < 2_000_000
+    n = len(bed["pos"])
+    op = fit["linearisation"]["operator"]
+    assert fit["response"] == "linear" and fit["converged"], fit["status"]
+    assert not np.any(fit["flagged"])
+    assert fit["x"].shape == (n, 16) and fit["local_mean_sd"].shape == (n, 3, 3)
+    assert op["mass_gradient"].shape == (len(fit["src"]), 3)
+    assert fit["residual"].shape == (len(fit["wrow"]), 5)
+    assert fit["changes_sd"][-1] <= 0.1 and np.all(fit["damping"] == 0)
+    assert all(step["converged"] and step["estimate_squared"] <= 0.1**2 for step in fit["pcg"])
+    chi = fit["chi2"][-1] / fit["residual"].size
+    record_property("linear_chi2_per_value", chi)
+    print("linear chi2/value", chi, "steps in sd", fit["changes_sd"], "PCG", [p["iterations"] for p in fit["pcg"]])
+    assert 0.5 < chi < 5
+
+
 @pytest.mark.parametrize("width,tolerance", [(0.025, None), (0.050, None), (0.025, 1e-7)])
 def test_complete_counts(complete_bed, complete_fit, width, tolerance):
     truth = complete_bed["true_rotation"], complete_bed["true_strain"]

@@ -359,7 +359,7 @@ def _arrays(system: dict, chunk: int | None = None, pair_bytes: int = 0) -> dict
         data["nbr"] = jnp.asarray(system["nbr"], jnp.int32)
     if "ptr" in system:
         data["ptr"] = jnp.asarray(system["ptr"], jnp.int64)
-    for key in ("response", "metric_offset"):
+    for key in ("response", "mass_gradient", "metric_offset"):
         if key in system:
             data[key] = jnp.asarray(system[key], jnp.float64)
     if "boundary" in system:
@@ -407,8 +407,15 @@ def _pair_terms(system: dict, anchor: jax.Array, window: jax.Array, entries: jax
     cov = jnp.where(active[:, None, None], system["cov"][j], 0)
     g = system["g0"][s]
     args = g, c, W, jnp.where(active, mass, 0), mean, cov, anchor[k]
-    if "response" in system:
-        response = jnp.where(active[:, None, None], system["response"][j], 0)
+    if "response" in system or "mass_gradient" in system:
+        if "mass_gradient" in system:
+            # rf-linear-beam: translate the mean, hold the covariance. Expand
+            # these constant rows only in this tile, never for the whole scan.
+            response = jnp.zeros((len(j), 10, 3), g.dtype).at[:, 0].set(system["mass_gradient"][j])
+            response = response.at[:, 1:4].set(jnp.eye(3, dtype=g.dtype))
+        else:
+            response = system["response"][j]
+        response = jnp.where(active[:, None, None], response, 0)
         boundary = system["boundary"][k] if "boundary" in system else jnp.zeros_like(k, bool)
         column, jac, w = jax.vmap(_response_pair)(*args, system["metric_offset"][k], response, boundary)
         return k, g, column, jac, w
@@ -553,6 +560,7 @@ def forward(x: ArrayLike, anchor: ArrayLike, system: dict, chunk: int = 4096) ->
     covariance with respect to the deformed source vector. Multiplication by the indexed vector
     supplies the nine deformation columns. ``metric_offset[k]`` is the six-component difference
     between fitted and rendered intensive metrics at the linearisation (:eq:`rf-response`).
+    For :eq:`rf-linear-beam`, ``mass_gradient[j]`` replaces ``response[j]`` with just its mass row.
     Alternatively, ``ptr`` holds the offsets into a flat ``nbr`` without padding.
     Evaluate at most ``chunk`` windows at once, in tiles of at most 32768 pairs.
     """

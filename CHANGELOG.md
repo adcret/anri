@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional `--response linear` for map refinement keeps the indexed boxes and kernel corrections fixed,
+  updates the voxel beam weights at fitted Bragg angles and includes both beam and window derivatives.
+
 - Optional `--bound-cut` fits recorded map statistics directly and reports the absolute cut bias bound for each window and the separate group bound.
 
 - Optional `--pair-bytes` for map refinement sets the device residency limit for neighbour indices

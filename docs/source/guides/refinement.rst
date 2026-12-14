@@ -154,8 +154,12 @@ device buffers, the sparse reader, per-window weights and grouped preconditioner
        Calibrate the multiplier on the histogram's squared structure factors for absolute volumes.
    * - ``--response rendered``, ``--epsilon 0.1``, ``--tolerance none``
      - The rendered tangent follows the forward response. ``unit`` selects the unit-slope comparison.
-       The fit stops when the undamped step's predicted gain in chi2 is below epsilon squared
-       (:eq:`rf-outer-stop`); the inner solve runs to epsilon/2. ``unit`` keeps the old test in local SDs.
+       The rendered fit stops when the undamped step's predicted gain in chi2 is below epsilon squared
+       (:eq:`rf-outer-stop`) and its inner solve runs to epsilon/2.
+       Use ``--response linear --max-iter 30000`` to keep the indexed catalogue and kernel corrections
+       fixed while updating the beam and window weights and their derivatives (:eq:`rf-linear-beam`).
+       Leave ``--rebuild-after`` at zero and use ``--bound-cut`` for censored counts.
+       Both ``linear`` and ``unit`` test changes in local SDs and run PCG to epsilon.
        Tolerance adds an absolute cap on the change of a mean-deformation component.
        Inspect the objective, full-step changes and line-search history.
    * - ``--max-outer 50``, ``--delay 10``, ``--max-iter 2000``
