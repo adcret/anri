@@ -294,6 +294,43 @@ class TestOccupancy(unittest.TestCase):
         weak = np.array([f_v[(c_v == 1) | (c_v == 5)].sum() for f_v, c_v in zip(f_p, cand_p)])
         np.testing.assert_allclose(weak / f_p.sum(1), 0.15 / 1.15, atol=0.01)  # the weak one, or its duplicate
 
+    def test_active_set(self):
+        """The active set fits fewer columns and ends at the plain fit's maximum: the same deviance and occupancies, in
+        the same shapes, its dropped candidates all scoring at most 1 + eps (theory page, coarse to fine: ls-kkt)."""
+        c, B, _ = iron()
+        rings = ix.data.ring_table(*c, PARS["wavelength"], 2)
+        U = rotations(24, 5)
+        pred = ix.search.predictions(U, B, rings, geometry(), 0.2)
+        rng = np.random.default_rng(11)
+        nv = 8
+        pos = np.column_stack([rng.uniform(-2, 2, (nv, 2)), np.zeros(nv)]).astype(np.float32)
+        scan = {"y0": 0.0, "dty0": -3.0, "frame": nscope_frame(), "ystep": 1.0, "n_rows": 7, "om0": 0.0}
+        dims = (4.0, 4.0, 90, 45)
+        n_cells = 2 * 90 * 45 * 7
+        ring_j = jnp.asarray(rings["ring_j"])
+        cand_true = np.stack([rng.choice(24, 2, replace=False) for _ in range(nv)]).astype(np.int32)
+        f_true = np.tile(np.array([[1.0, 0.3]], np.float32), (nv, 1))
+        mu = ix.occupancy.forward(jnp.asarray(f_true), jnp.asarray(cand_true), pred, ring_j, jnp.asarray(pos), scan,
+                                  dims, n_cells, 8)  # fmt: skip
+        d = jnp.asarray(rng.poisson(50.0 * np.asarray(mu)), jnp.float32)  # counts: a maximum away from the truth
+
+        def fit(active: bool) -> tuple:
+            lines = []
+            f, cand, model = ix.occupancy.fit_occupancy(d, pred, ring_j, pos, scan, dims, k=16, n_iter=400,
+                                                        rtol=1e-9, qc=8, block_bytes=1e5, return_model=True,
+                                                        log=lines.append, active=active)  # fmt: skip
+            dense = np.zeros((nv, 24))
+            np.add.at(dense, (np.repeat(np.arange(nv), cand.shape[1]), np.asarray(cand).ravel()), np.asarray(f).ravel())
+            return dense, float(ix.occupancy.deviance(d, jnp.asarray(model), 0.0)), cand.shape, lines
+
+        plain, dev_plain, shape_plain, _ = fit(False)
+        act, dev_act, shape_act, lines = fit(True)
+        self.assertEqual(shape_act, shape_plain)
+        self.assertTrue(any("active set: 8 of 16" in m for m in lines))  # it shrank
+        self.assertTrue(any("0 dropped candidates score above" in m for m in lines))  # ls-kkt at the end
+        np.testing.assert_allclose(dev_act, dev_plain, rtol=1e-4)
+        np.testing.assert_allclose(act, plain, atol=2e-3 * plain.max())
+
     def test_intensity_model(self):
         """predict's factor besides |F|^2: Lorentz x polarisation by default, and as the histogram's intensity sets it."""
         from anri.crystal.lattice import U_B_to_UBI

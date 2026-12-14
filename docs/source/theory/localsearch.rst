@@ -259,6 +259,24 @@ the next round's scores, at the fit, no longer favour them.
 What remains: :math:`\mathcal{D}` itself is inherited (an orientation below ``min_share`` of every coarse voxel at the
 level before has no children in it), and the certificate is relative to :math:`\mathcal{D}`.
 
+**The active set.** **Definition:** an MLEM update pays for every candidate column, but drives the occupancy of a
+column the data do not want towards 0 without reaching it, and at a converged fit most of a voxel's candidates hold
+almost nothing. With ``--active``, every 4 SQUAREM iterations each voxel's candidates are sorted by occupancy and the
+fitted columns cut to the smallest power of two (at least 8) holding every voxel's columns with at least
+:math:`10^{-4}` of it; the cut columns are set aside. Once the fit converges, each set-aside column's score
+:math:`S_j` is computed at the fit, exactly as pricing does for a non-candidate. Those above :math:`1 + \epsilon` go
+back, each from :math:`10^{-4}` of its voxel, and the fit resumes (4 rounds at most). The set-aside columns are then
+non-candidates satisfying :eq:`ls-kkt`, so the fit is the maximum over the candidates given, to the certificate's
+:math:`2\epsilon` per photon: the active set changes the cost of an iteration, not the maximum. It can change the
+path, and so the split among columns the data cannot tell apart (:eq:`ls-start`), as any change of start does.
+The widths are powers of two so that each compiles once. The log reports each cut and each check's violators.
+
+**Proof:** ``tests/theory/test_localsearch.py::test_certificate`` (:eq:`ls-kkt` for any non-candidate column);
+``tests/unit/index/test_index.py::test_active_set`` checks that the fit with and without it reach the same deviance
+and occupancies.
+
+**Code:** :func:`anri.index.occupancy.fit_active`, :func:`anri.index.occupancy.fit_occupancy` (``active``).
+
 What is left out
 ----------------
 

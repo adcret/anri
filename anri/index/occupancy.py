@@ -1097,6 +1097,121 @@ def coarse_positions(pos: ArrayLike, step: float) -> np.ndarray:
     return grid[dist <= 0.75 * step]
 
 
+ACTIVE_CHUNK = 4  # SQUAREM iterations between the active set's shrinks
+ACTIVE_ROUNDS = 4  # rounds of putting back dropped candidates that violate ls-kkt, at most
+
+
+def _bucket(k: int, k_min: int) -> int:
+    """The smallest power of two at least k and k_min: the active set's widths, so each compiles once."""
+    return max(k_min, 1 << max(0, k - 1).bit_length())
+
+
+def _shrink(f: jax.Array, cand: jax.Array, ok: jax.Array, nv: int, k_min: int, drop: float) -> tuple:
+    """Sort each voxel's candidates by occupancy and keep the fewest columns (a power of two) that hold every voxel's
+    held ones (at least ``drop`` of its occupancy); return the kept and the dropped (f, cand, ok)."""
+    order = jnp.argsort(-f, 1)
+    f, cand, ok = (jnp.take_along_axis(a, order, 1) for a in (f, cand, ok))
+    held = f[:nv] >= drop * jnp.sum(f[:nv], 1, keepdims=True)
+    k_new = min(f.shape[1], _bucket(int(jnp.max(jnp.sum(held, 1))), k_min))
+    return (f[:, :k_new], cand[:, :k_new], ok[:, :k_new]), (f[:, k_new:], cand[:, k_new:], ok[:, k_new:])
+
+
+def fit_active(
+    d: jax.Array, cand: jax.Array, pred: tuple, ring_j: jax.Array, pos: jax.Array, scan: dict, dims: tuple,
+    f0: jax.Array, ok: jax.Array, nv: int, n_iter: int | None, vb: int, log: Callable = print, censor: float = 0.0,
+    callback: Callable | None = None, saturated: jax.Array | None = None, rtol: float = RTOL,
+    bg: jax.Array | None = None, eps: float = 1e-4, drop: float = PRICE_DROP, k_min: int = 8,
+) -> tuple[jax.Array, jax.Array, dict]:  # fmt: skip
+    """:func:`mlem` over each voxel's candidates, with an active set: the same maximum, at less cost per iteration.
+
+    MLEM drives the occupancy of a candidate the data do not want towards 0 but never to it, and each update pays for
+    every candidate. Every ACTIVE_CHUNK iterations the candidates are sorted by occupancy and the columns cut to the
+    smallest power of two holding every voxel's held ones (at least ``drop`` of it). Once converged, each dropped
+    candidate's score :math:`S_j` (:eq:`ls-kkt`) is computed at the fit; those above 1 + eps go back, from ``drop``
+    of their voxel, and the fit resumes (ACTIVE_ROUNDS times at most). So the fit is the maximum over the candidates
+    given, to the precision of pricing (theory page, coarse to fine: the active set).
+
+    Parameters
+    ----------
+    d, cand, pred, ring_j, pos, scan, dims, f0, n_iter, vb, log, censor, callback, saturated, rtol, bg
+        See :func:`mlem`
+    ok
+        [Nv, K] which slots hold a candidate (an empty slot is orientation 0 at zero occupancy)
+    nv
+        The voxels (the rest of the rows are blocks' padding)
+    eps
+        A dropped candidate scoring above 1 + eps goes back (as :func:`price`'s)
+    drop
+        A candidate holding less than this share of its voxel may be dropped
+    k_min
+        The fewest columns kept
+
+    Returns
+    -------
+    f, cand: jax.Array
+        [Nv, K] occupancies and orientation indices, as given in width (the dropped at 0 occupancy)
+    info: dict
+        How the last fit ended (:func:`squarem`), with "iterations" over all of them
+    """
+    k0, n_cells, done = cand.shape[1], d.shape[0], 0
+    dropped = (f0[:, :0], cand[:, :0], ok[:, :0])
+    f, info = f0, {"iterations": 0}
+
+    def run(f: jax.Array, cand: jax.Array, n: int | None) -> tuple:
+        cb = None if callback is None else (lambda it, x, dev: callback(done + it, x, dev))
+        return mlem(d, cand, pred, ring_j, pos, scan, dims, f, n, vb, log=log, censor=censor, callback=cb,
+                    saturated=saturated, rtol=rtol, bg=bg)  # fmt: skip
+
+    real = (jnp.arange(cand.shape[0]) < nv)[:, None]
+    for rnd in range(ACTIVE_ROUNDS + 1):
+        while True:  # fit a chunk, then shrink, while it pays (first round only); then fit to convergence
+            left = None if n_iter is None else n_iter - done
+            if left is not None and left <= 0:
+                break
+            shrinking = rnd == 0 and f.shape[1] > k_min
+            n = ACTIVE_CHUNK if shrinking and (left is None or left > ACTIVE_CHUNK) else left
+            f, info = run(f, cand, n)
+            done += info["iterations"]
+            if info["converged"] or not shrinking or n == left:
+                break
+            (f, cand, ok), (f_d, c_d, ok_d) = _shrink(f, cand, ok, nv, k_min, drop)
+            if f_d.shape[1]:
+                dropped = tuple(jnp.concatenate([a, b], 1) for a, b in zip(dropped, (jnp.zeros_like(f_d), c_d, ok_d)))
+                log(f"active set: {f.shape[1]} of {k0} candidate columns fitted")
+        if dropped[1].shape[1] == 0:
+            break
+        mu = forward(f, cand, pred, ring_j, pos, scan, dims, n_cells, vb)
+        mu = mu if bg is None else mu + bg
+        c_d, ok_d = dropped[1], dropped[2]
+        norm_d = backward(jnp.ones(n_cells, d.dtype), c_d, pred, ring_j, pos, scan, dims, vb)
+        score = backward(censored_ratio(d, mu, censor, saturated), c_d, pred, ring_j, pos, scan, dims, vb)
+        score = jnp.where(ok_d & (norm_d > 0), score / jnp.maximum(norm_d, 1e-30), 0.0)
+        back = (score > 1.0 + eps) & real
+        n_back = int(jnp.sum(back))
+        log(f"active set: {n_back} dropped candidates score above 1 + {eps:g} (largest score - 1: "
+            f"{float(jnp.max(score[:nv])) - 1.0:.3g})")  # fmt: skip
+        if n_back == 0 or rnd == ACTIVE_ROUNDS or (n_iter is not None and done >= n_iter):
+            break
+        # put the violators back, from drop x their voxel, the rest stay dropped
+        start = drop * jnp.sum(f, 1, keepdims=True)
+        order = jnp.argsort((~back).astype(jnp.int32), 1)  # each voxel's violators first
+        c_s, b_s = jnp.take_along_axis(c_d, order, 1), jnp.take_along_axis(back, order, 1)
+        w = min(back.shape[1], _bucket(int(jnp.max(jnp.sum(back, 1))), 1))
+        f = jnp.concatenate([f, jnp.where(b_s[:, :w], start, 0.0)], 1)
+        cand, ok = jnp.concatenate([cand, c_s[:, :w]], 1), jnp.concatenate([ok, b_s[:, :w]], 1)
+        dropped = (dropped[0], jnp.where(back, 0, c_d), ok_d & ~back)
+        info = {**info, "converged": False}
+    info = {**info, "iterations": done}
+    if f.shape[1] > k0:  # the held ones first; what is cut holds less than drop of its voxel
+        order = jnp.argsort(-f, 1)
+        f, cand = jnp.take_along_axis(f, order, 1)[:, :k0], jnp.take_along_axis(cand, order, 1)[:, :k0]
+    pad = k0 - f.shape[1]  # back to the width given: the stage's files and the levels keep their shapes
+    if pad > 0:
+        f = jnp.concatenate([f, jnp.zeros((f.shape[0], pad), f.dtype)], 1)
+        cand = jnp.concatenate([cand, jnp.zeros((cand.shape[0], pad), cand.dtype)], 1)
+    return f, cand, info
+
+
 def fit_occupancy(
     H: ArrayLike,
     pred: tuple,
@@ -1119,6 +1234,7 @@ def fit_occupancy(
     price_rounds: int | None = None,
     price_eps: float = 1e-4,
     bg: ArrayLike | None = None,
+    active: bool = False,
 ) -> tuple:
     """Fit sparse occupancies: candidates per voxel, then MLEM until it converges.
 
@@ -1175,6 +1291,9 @@ def fit_occupancy(
     price_eps
         The certificate's precision (:func:`price`): no orientation outside the candidates could lower the deviance by
         more than 2 price_eps per photon it explains
+    active
+        Fit with an active set (:func:`fit_active`): the same maximum over the candidates, each iteration paying
+        only for the columns still held, the dropped ones checked by their scores (ls-kkt) at the end
     log
         Progress messages
 
@@ -1225,8 +1344,14 @@ def fit_occupancy(
         f0, cand = candidates(H, pred, ring_j, pos_p, scan, dims, k, vb_all, qc=qc, log=log, bg=bg)
     log(f"candidates: {time.perf_counter() - t0:.1f} s")
     t0 = time.perf_counter()
-    f, info = mlem(H, cand, pred, ring_j, pos_p, scan, dims, f0, n_iter, vb, log=log, censor=censor,
-                   callback=callback, saturated=sat, rtol=rtol, bg=bg)  # fmt: skip
+    if active:
+        ok0 = jnp.asarray(cand_g >= 0) if given is not None else jnp.ones(cand.shape, bool)
+        f, cand, info = fit_active(H, cand, pred, ring_j, pos_p, scan, dims, f0, ok0, nv, n_iter, vb, log=log,
+                                   censor=censor, callback=callback, saturated=sat, rtol=rtol, bg=bg,
+                                   eps=price_eps)  # fmt: skip
+    else:
+        f, info = mlem(H, cand, pred, ring_j, pos_p, scan, dims, f0, n_iter, vb, log=log, censor=censor,
+                       callback=callback, saturated=sat, rtol=rtol, bg=bg)  # fmt: skip
     log(convergence_message("MLEM", info, rtol))
     log(f"MLEM {info['iterations']} iterations: {time.perf_counter() - t0:.1f} s")
     k_fit = cand.shape[1]

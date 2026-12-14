@@ -1470,7 +1470,7 @@ def stage_fit(
     cand: int = 128, max_iter: int | None = MAX_ITER, rtol: float = RTOL, price_rounds: int | None = 1, price_eps: float = 1e-4,
     refine_to: float = 0.3, levels: int = 1, min_share: float = 0.01, per_voxel: int = 16, beam: float = 0.0,
     mask: str | None = "disc", pad: float = 0.0, absorption: bool = True, mu: float | None = None,
-    block_gb: float = 1.0, censor: float | None = None, save_model: bool = False, command: str | None = None, origin: dict | None = None,
+    block_gb: float = 1.0, censor: float | None = None, save_model: bool = False, active: bool = False, command: str | None = None, origin: dict | None = None,
     log: Callable = print, callback: Callable | None = None,
 ) -> str:  # fmt: skip
     """Fit each voxel's occupancy of orientations, coarse to fine in orientation and space (:mod:`anri.index.local`).
@@ -1519,6 +1519,10 @@ def stage_fit(
     price_eps
         The certificate's precision: no orientation outside the candidates could lower the deviance by more than
         2 price_eps per photon it explains (:func:`anri.index.occupancy.price`)
+    active
+        Fit each level with an active set (:func:`anri.index.occupancy.fit_active`): the same maximum over the
+        candidates, each iteration paying only for the columns still held; the dropped are checked by their
+        scores (ls-kkt) at the end and put back if they would lower the deviance
     refine_to
         Worst-case orientation error (deg) to refine the filter's orientations to before any voxel is fitted; 0: not
         refined
@@ -1639,7 +1643,7 @@ def stage_fit(
                                            return_model=True, censor=censor, callback=callback if last else None,
                                            absorb=s["absorb"], saturated=sat, given=given, rtol=rtol,
                                            price_rounds=price_rounds if last else None,
-                                           price_eps=price_eps, bg=bg_k)  # fmt: skip
+                                           price_eps=price_eps, bg=bg_k, active=active)  # fmt: skip
         log(f"level {k}: {time.perf_counter() - t0:.0f} s")
         prev = (pos_k, f_m, cand_m)
     assert f_m is not None and cand_m is not None and model is not None  # at least one level
