@@ -43,6 +43,10 @@ PRESETS = {
     # 18% tensile Al: sub-voxel cells, a large intrinsic spread, strong bends (5 deg per 50 um).
     "heavy": {"n_grains": 8, "cell_size": 1.5, "cell_spread_deg": 0.3, "cell_walk_deg": 0.3, "cell_sig_deg": 0.5,
               "twin_grains": 0, "bend_grains": 2, "bend_deg": 5.0},
+    # an annealed, undeformed polycrystal like 0N: one orientation and one elastic strain per grain, sharp boundaries,
+    # no cells, no spread, no twins, no bends (grain strains of 1e-4 rms, about ImageD11's spread on 0N)
+    "undeformed": {"n_grains": 8, "cell_size": 1e4, "cell_spread_deg": 0.0, "cell_walk_deg": 0.0, "cell_sig_deg": 0.0,
+                   "twin_grains": 0, "bend_grains": 0, "strain_rms": 1e-4},
     "ladder": {"n_grains": 8, "cell_size": 3.0, "cell_spread_deg": 0.1, "cell_walk_deg": 0.1, "cell_sig_deg": 0.0,
                "twin_grains": 1, "twin_period": 5.0, "twin_thickness": 2.0, "bend_grains": 1, "bend_deg": 1.0},
 }
@@ -72,7 +76,7 @@ def log(msg):
 
 def options(preset, n):
     radius = (n - 1) * STEP / 2
-    o = {**PRESETS[preset], "strain_rms": 3e-4}
+    o = {"strain_rms": 3e-4, **PRESETS[preset]}
     if o.get("bend_grains"):
         o["bend_deg"] = o["bend_deg"] * radius / 50.0  # polycrystal's bend is per radius of distance
     return {"step": STEP, "material": "Al", "phantom_options": o, "scan": SCAN}
@@ -160,7 +164,7 @@ def peaks(preset, n, work):
     out.write_text(json.dumps(data, indent=1))
 
 
-def prepare(preset, n, work):
+def prepare(preset, n, work, cut=4, pixels_in_spot=3):
     from anri.geom.detector import detector_from_basis
     from anri.io import imaged11, params
     from anri.maths.utils import fwhm_to_sigma
@@ -169,11 +173,11 @@ def prepare(preset, n, work):
     from tests.unit.refine.study_index import clean
 
     sparse = work / "bed_sparse.h5"
-    log(f"Rendering {preset}, n={n}, {RINGS} rings, 0.05 deg frames over half a turn, cut 4, groups of 3")
+    log(f"Rendering {preset}, n={n}, {RINGS} rings, 0.05 deg frames over half a turn, cut {cut}, groups of {pixels_in_spot}")
     with float64():
         probe = _map_inputs(0, n, 400, (-90.0, 90.0), 0.05, rings=RINGS, dty_step=STEP, **options(preset, n))
         window, max_frames = support(probe)
-        bed = small_map(sparse, n=n, cut=4, pixels_in_spot=3, rings=RINGS, dty_step=STEP, ostep=0.05,
+        bed = small_map(sparse, n=n, cut=cut, pixels_in_spot=pixels_in_spot, rings=RINGS, dty_step=STEP, ostep=0.05,
                         omega_range=(-90.0, 90.0), window=window, max_frames=max_frames, min_capture=0.0,
                         frames_per_sweep=180,
                         **options(preset, n))
@@ -185,7 +189,8 @@ def prepare(preset, n, work):
     (work / "scan.json").write_text(json.dumps(clean({
         "preset": preset, "n": n, "rings": RINGS, "frame_deg": 0.05, "omega_range_deg": [-90.0, 90.0],
         "dty_step_um": STEP, "window": bed["window"], "photons": bed["photons"],
-        "captured_min": bed["stats"]["captured_min"].min(), "max_frames": max_frames, "cut": 4, "pixels_in_spot": 3})))
+        "captured_min": bed["stats"]["captured_min"].min(), "max_frames": max_frames, "cut": cut,
+        "pixels_in_spot": pixels_in_spot})))
     imaged11.write_dataset(str(sparse), str(work), "bed", "scan", y0=geo["y0"])
     det = detector_from_basis(geo["s_step_lab"], geo["f_step_lab"], geo["det_origin_lab"], bed["det_shape"])
     detector = params.detector_table(det, bed["det_shape"], "simulation")
@@ -212,6 +217,8 @@ if __name__ == "__main__":
     p.add_argument("preset", choices=tuple(PRESETS))
     p.add_argument("--work", type=Path, required=True)
     p.add_argument("--n", type=int, default=41, help="voxels across the disk (default 41: about 1,300 voxels)")
+    p.add_argument("--cut", type=float, default=4, help="segmentation threshold on raw counts (0N: 1)")
+    p.add_argument("--pixels-in-spot", type=int, default=3, help="smallest group kept (0N: 1)")
     args = p.parse_args()
     utils.setup(2)
     BEGIN = perf_counter()
@@ -219,4 +226,7 @@ if __name__ == "__main__":
 
     Thread(target=memory_guard, daemon=True).start()
     args.work.mkdir(parents=True, exist_ok=True)
-    (peaks if args.action == "peaks" else prepare)(args.preset, args.n, args.work)
+    if args.action == "peaks":
+        peaks(args.preset, args.n, args.work)
+    else:
+        prepare(args.preset, args.n, args.work, args.cut, args.pixels_in_spot)
