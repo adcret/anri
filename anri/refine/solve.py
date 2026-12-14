@@ -19,7 +19,7 @@ import numpy as np
 
 from anri.maths.utils import float64
 
-from . import model
+from . import boxes, model
 
 
 def whiteners(var: np.ndarray, stats: np.ndarray, centre: np.ndarray, wcov: np.ndarray) -> np.ndarray:
@@ -47,7 +47,7 @@ def _pair_jacobian(i: jax.Array, j: jax.Array, arrays: dict) -> jax.Array:
     def contribution(x: jax.Array) -> jax.Array:
         u = model.reduce_unknowns(x, arrays["g0"][j])
         return model._pair(u, arrays["centre"][i], arrays["prec"][i], arrays["light"][j], arrays["g0"][j],
-                           arrays["weight"][j], arrays["dweight"][j], arrays["f2"][j], arrays["kernel"][j])  # fmt: skip
+                           arrays["weight"][j], arrays["dweight"][j], arrays["f2"][j], arrays["kernel"][j], arrays["turn"][j])  # fmt: skip
 
     return jax.jacfwd(contribution)(jnp.zeros(model.N_UNKNOWNS, arrays["g0"].dtype))
 
@@ -83,11 +83,13 @@ def _normal(x: jax.Array, whitener: jax.Array, chunks: tuple, arrays: dict) -> j
 
 
 def solve(stats: np.ndarray, var: np.ndarray, windows: dict, chunks: tuple, arrays: dict, n_populations: int, *,
-          rtol: float = 1e-10, max_iter: int = 5000, check_every: int = 10, log: Callable = print) -> dict:  # fmt: skip
+          rtol: float = 1e-10, max_iter: int = 5000, check_every: int = 10, log: Callable = print,
+          callback: Callable | None = None) -> dict:  # fmt: skip
     """Solve the weighted normal equations G^T W G x = G^T W T by preconditioned conjugate gradients.
 
     Returns x [populations, 16], chi2, the whitened residual [windows, 5], the iterations, whether ``rtol`` was
-    reached, the whiteners and the inverse diagonal blocks.
+    reached, the whiteners and the inverse diagonal blocks. ``callback(iteration, x)`` is called at every check (one
+    transfer of x to the host each time).
     """
     n_windows = len(stats)
     with float64():
@@ -118,6 +120,8 @@ def solve(stats: np.ndarray, var: np.ndarray, windows: dict, chunks: tuple, arra
             if it % check_every == 0:
                 rel = float(jnp.sqrt(rz / rz0))
                 converged = rel <= rtol
+                if callback is not None:
+                    callback(it, np.asarray(x))
                 if it % (check_every * 10) == 0 or converged:
                     log(f"CG {it}: relative residual {rel:.3e}")
         residual = jnp.einsum("nab,nb->na", L, data - model.apply(x, chunks, arrays, n_windows))
@@ -275,3 +279,84 @@ def cell_probes(open_chunks: Callable[[], Iterable[tuple]], geom: dict, system: 
         acc += xp[:, :, None] * xp[:, None, :]
         log(f"cell probe {p + 1}/{n_probes}")
     return acc / n_probes
+
+
+def search_turns(x: np.ndarray, b: dict, pos: np.ndarray, scan: dict, geom: dict, stats: np.ndarray,
+                 whitener: np.ndarray, chunks: tuple, arrays: dict, error: np.ndarray, *, reach: float = 3.0,
+                 fine: int = 21, most: int = 161, log: Callable = lambda msg: None) -> dict:  # fmt: skip
+    """Search each population's turn about the rotation axis, the others held (:eq:`rf-turn-search`).
+
+    Parameters
+    ----------
+    x
+        The unknowns [n, 16] at the current means
+    b, arrays
+        The boxes (:func:`anri.refine.boxes.boxes`, at the current means, no mean error) and the model's arrays made
+        from them (:func:`anri.refine.model.setup`)
+    pos, scan, geom
+        The populations' positions, the scan and the geometry
+    stats, whitener, chunks
+        The windows' statistics [W, 5], their whiteners [W, 5, 5] (no binning spread) and the model's pair chunks
+    error
+        Each population's current error in its turn (sd, degrees): the coarse grid spans ``reach`` times it
+    fine, most
+        Points in the fine grid (over one coarse step either side of the least value), and at most in the coarse one
+
+    Returns
+    -------
+    dict
+        ``delta`` [n] (degrees, the turn of least chi^2), ``error`` [n] (the half-width of chi^2 <= least + 1),
+        ``gain`` [n] (the least change of chi^2, <= 0), ``edge`` [n] (least value at the coarse grid's end)
+    """
+    n = len(x)
+    wpop = b["pop"][b["wbox"]]
+    v_lo = b["omega_var"][b["wbox"]] + float(geom.get("sig_omega", 0.0)) ** 2
+    order = np.argsort(wpop, kind="stable")
+    starts = np.searchsorted(wpop[order], np.arange(n))
+    floor = np.sqrt(np.array([np.median(v_lo[order][a:z]) if z > a else np.inf
+                              for a, z in zip(starts, np.r_[starts[1:], len(order)])]))  # fmt: skip
+    half = reach * np.asarray(error, float)
+    ratio = np.percentile((2 * half / (0.5 * floor))[np.isfinite(floor)], 99)  # coarse steps of <= sqrt(v_lo) / 2
+    points = int(min(most, max(fine, 2 * np.ceil(ratio / 2) + 1)))
+    shared = model.shared_windows(chunks, wpop)
+    with float64():
+        L = jnp.asarray(whitener)
+        x0 = jnp.asarray(x)
+        residual = jnp.einsum("nab,nb->na", L, jnp.asarray(stats) - model.apply(x0, chunks, arrays, len(stats)))
+
+    def profile(offsets: np.ndarray) -> np.ndarray:
+        out = np.zeros(offsets.shape)
+        for k in range(offsets.shape[1]):
+            t = boxes.turned(b, offsets[:, k], pos, scan, geom)
+            with float64():
+                a1 = {**arrays, "light": jnp.asarray(t["light"]), "kernel": jnp.asarray(t["kernel"]),
+                      "turn": jnp.asarray(t["turn_fix"]), "g0": jnp.asarray(t["g0"]),
+                      "weight": jnp.asarray(t["weight"]), "dweight": jnp.asarray(t["dweight"])}  # fmt: skip
+                x1 = jnp.asarray(model.turn_unknowns(x, boxes.axis_turn(geom["frame"], offsets[:, k])))
+                out[:, k] = np.asarray(model.change(x0, x1, residual, L, chunks, shared, arrays, a1, n))
+        return out
+
+    grid = half[:, None] * np.linspace(-1.0, 1.0, points)[None, :]
+    coarse = profile(grid)
+    zero = coarse[:, points // 2]
+    best = np.argmin(coarse, axis=1)
+    step = 2 * half / (points - 1)
+    centre = grid[np.arange(n), best]
+    log(f"turn search: coarse {points} points, step median {np.median(step):.4f} deg (floor sd / 2 median "
+        f"{np.median(floor) / 2:.4f}); chi2 change at 0: max abs {np.max(np.abs(zero)):.2e}")
+    fine_grid = centre[:, None] + step[:, None] * np.linspace(-1.0, 1.0, fine)[None, :]
+    near = profile(fine_grid)
+    at = np.argmin(near, axis=1)
+    gain = near[np.arange(n), at]
+    delta = np.where(gain < 0, fine_grid[np.arange(n), at], 0.0)
+    gain = np.minimum(gain, 0.0)
+    inside = near <= gain[:, None] + 1
+    width = np.where(inside, fine_grid, np.nan)
+    err = 0.5 * (np.nanmax(width, axis=1) - np.nanmin(width, axis=1))
+    wide = inside[:, 0] | inside[:, -1]  # chi2 + 1 reaches past the fine grid: take the coarse grid's width
+    inside_c = coarse <= gain[:, None] + 1
+    width_c = np.where(inside_c, grid, np.nan)
+    err = np.where(wide, 0.5 * (np.nanmax(width_c, axis=1) - np.nanmin(width_c, axis=1)), err)
+    err = np.maximum(err, step / (fine - 1))
+    edge = (best == 0) | (best == points - 1)
+    return {"delta": delta, "error": err, "gain": gain, "edge": edge}

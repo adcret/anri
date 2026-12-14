@@ -127,6 +127,35 @@ def binning_moments(offset: np.ndarray, h: float, var: np.ndarray, mean_u: np.nd
     return np.maximum(second - np.asarray(mean_u) ** 2, 0.0), kappa
 
 
+def binning_spread(offset: np.ndarray, h: float, var: np.ndarray, mean_var: np.ndarray, terms: int = 24,
+                   chunk: int = 65536) -> np.ndarray:  # fmt: skip
+    """Return the binning offset's variance over the mean's error (:eq:`rf-omega-mean-error`).
+
+    The mean omega is off by a Gaussian of variance ``mean_var`` (deg^2); the light's floor is ``var`` (deg^2), the
+    frames h wide.
+
+    E[u](x + d) = sum b_k sin(k (theta + phi)), b_k = (h / pi) (-1)^(k + 1) e_k / k, phi = 2 pi d / h ~ N(0, s^2);
+    E sin(A + k phi) sin(B + l phi) = (cos(A - B) c_(k-l) - cos(A + B) c_(k+l)) / 2, c_m = exp(-m^2 s^2 / 2).
+    """
+    offset, var, mean_var = (np.broadcast_to(np.asarray(a, float), np.shape(offset)) for a in (offset, var, mean_var))
+    k = np.arange(1, terms + 1)
+    out = np.zeros(offset.shape)
+    for a in range(0, offset.size, chunk):
+        sl = slice(a, a + chunk)
+        b = (h / np.pi) * ((-1.0) ** (k + 1) / k) * np.exp(-2 * np.pi**2 * k**2 * var[sl, None] / h**2)
+        th = 2 * np.pi * offset[sl, None] / h
+        s2 = (2 * np.pi / h) ** 2 * mean_var[sl, None, None]
+        dk = k[:, None] - k[None, :]
+        sk = k[:, None] + k[None, :]
+        A = k[None, :] * th  # [w, K]
+        cdiff = np.cos(A[:, :, None] - A[:, None, :]) * np.exp(-(dk**2) * s2 / 2)
+        csum = np.cos(A[:, :, None] + A[:, None, :]) * np.exp(-(sk**2) * s2 / 2)
+        second = 0.5 * np.einsum("wk,wl,wkl->w", b, b, cdiff - csum)
+        mean = np.sum(b * np.exp(-(k**2) * s2[:, :, 0] / 2) * np.sin(A), axis=1)
+        out[sl] = np.maximum(second - mean**2, 0.0)
+    return out
+
+
 def _psf_variance(geom: dict) -> float:
     mix = geom.get("psf_mix")
     if mix:
@@ -134,8 +163,132 @@ def _psf_variance(geom: dict) -> float:
     return float(geom.get("sig_psf", 0.0)) ** 2
 
 
+
+def _binned(omega: np.ndarray, omega_var: np.ndarray, wrow: np.ndarray, omega_grid: np.ndarray, h: float,
+            e2: np.ndarray) -> tuple:  # fmt: skip
+    """Return each window's offset from its row's nearest frame centre and E[u] (:eq:`rf-omega-saw`), degrees.
+
+    A cell is read at its frame's centre, so the light of a narrow population is seen turned by E[u], the sawtooth of
+    its omega's offset, damped by the kernel's floor (and by the mean's error e2, :eq:`rf-omega-mean-error`).
+    """
+    binning, offset = np.zeros(len(omega)), np.zeros(len(omega))
+    for row in np.unique(wrow):
+        sel = np.flatnonzero(wrow == row)
+        centres = np.sort(omega_grid[row])
+        at = np.clip(np.searchsorted(centres, omega[sel]), 1, len(centres) - 1)
+        nearest = np.where(np.abs(centres[at] - omega[sel]) < np.abs(centres[at - 1] - omega[sel]),
+                           centres[at], centres[at - 1])  # fmt: skip
+        offset[sel] = omega[sel] - nearest
+        binning[sel] = sawtooth(offset[sel], h, omega_var[sel] + e2[sel])
+    return offset, binning
+
+
+def _read_light(slow: np.ndarray, fast: np.ndarray, omega: np.ndarray, omega_var: np.ndarray, offset: np.ndarray,
+                binning: np.ndarray, instrument: np.ndarray, n_vec: np.ndarray, coupling: np.ndarray, g0: np.ndarray,
+                h: float, geom: dict, e2: np.ndarray) -> tuple:  # fmt: skip
+    """Return where each window's light is read, its kernel, its slope term and its binning spread.
+
+    Per window: the spot's pixel and omega, the omega kernel's floor variance, the offset and E[u] of
+    :func:`_binned`, the instrument's covariance, the read Jacobian n = dg/d(omega read), the coupling c and g0.
+    Returns ``light`` [W, 3] (:eq:`rf-omega-saw`, :eq:`rf-bin-cov`), ``kernel`` [W, 3, 3] (:eq:`rf-kernel`),
+    ``turn_fix`` [W, 3, 3] (:eq:`rf-omega-slope`) and ``bin_spread`` [W] (:eq:`rf-omega-mean-error`; zero where e2 is).
+    """
+    with float64():
+        light = np.asarray(_read_many(jnp.asarray(slow), jnp.asarray(fast), jnp.asarray(omega - binning),
+                                      jax.device_put(geom)))  # fmt: skip
+    # rf-bin-cov: the recorded light's covariance about its binned mean, the instrument's kernel S_I of rf-kernel.
+    # Frames: S + Var(u) n n^T - kappa (c n^T + n c^T), S without the frames' binning; its mean moves by
+    # 1/2 Var(u) n2 - kappa A c, which keeps |g|. Pixels are a wide grid (h^2/12 stays, within rf-bin-cov's bound).
+    sig_omega2 = float(geom.get("sig_omega", 0.0)) ** 2
+    v = omega_var + sig_omega2
+    bin_spread = np.zeros(len(omega)) if not np.any(e2) else binning_spread(offset, h, v, e2)
+    v = v + e2
+    c_vec = coupling + n_vec * sig_omega2
+    var_u, kappa = binning_moments(offset, h, v, binning)
+    nn = np.einsum("wi,wj->wij", n_vec, n_vec)
+    kernel = (instrument - (h**2 / 12) * nn + var_u[:, None, None] * nn
+              - kappa[:, None, None] * (np.einsum("wi,wj->wij", c_vec, n_vec) + np.einsum("wi,wj->wij", n_vec, c_vec)))
+    rad = np.pi / 180
+    axis = rotation_axis(geom["frame"])
+    n2 = -rad**2 * np.c_[light[:, :2], np.zeros(len(light))]
+    a_c = -rad * np.cross(axis, c_vec)
+    light = light + 0.5 * var_u[:, None] * n2 - kappa[:, None] * a_c
+    # rf-omega-slope: E[u] moves with the mean, by kappa = dE[u]/dx (Stein: Cov(y, u) / v), along the turn about the
+    # axis; the recorded first moment follows the mean by 1 - kappa there (a staircase for light narrower than a frame)
+    t = np.cross(axis, g0)
+    proj = np.einsum("wi,wj->wij", t, t) / np.maximum(np.sum(t**2, axis=1), 1e-300)[:, None, None]
+    return light, kernel, np.eye(3) - kappa[:, None, None] * proj, bin_spread
+
+
+def rotation_axis(frame: dict) -> np.ndarray:
+    """Return the rotation axis in the sample frame, R_A^T z (:eq:`rf-turn-search`)."""
+    return np.asarray(frame["R_A"], float).T @ np.array([0.0, 0.0, 1.0])
+
+
+def axis_turn(frame: dict, delta: np.ndarray) -> np.ndarray:
+    """Return T = R_A^T R_z(delta) R_A [..., 3, 3], the turn by delta (degrees) about the rotation axis.
+
+    A population turned by T diffracts at omega - delta, at the same pixel (:eq:`rf-turn-search`).
+    """
+    ra = np.asarray(frame["R_A"], float)
+    d = np.radians(np.asarray(delta, float))
+    rz = np.zeros(d.shape + (3, 3))
+    rz[..., 0, 0] = rz[..., 1, 1] = np.cos(d)
+    rz[..., 1, 0] = np.sin(d)
+    rz[..., 0, 1] = -rz[..., 1, 0]
+    rz[..., 2, 2] = 1.0
+    return ra.T @ rz @ ra
+
+
+@partial(jax.jit, static_argnames="etasign")
+def _window_weights(g0: jax.Array, pos: jax.Array, etasign: float, dty: jax.Array, geom: dict) -> tuple:
+    """Return [windows] beam weights of each window's voxel at its row's dty, and their gradients in g [.., 3]."""
+    return jax.vmap(jax.value_and_grad(_beam), (0, 0, None, 0, None))(g0, pos, etasign, dty, geom)
+
+
+def turned(b: dict, delta: np.ndarray, pos: np.ndarray, scan: dict, geom: dict) -> dict:
+    """Return each window as its population turned by ``delta`` [populations] degrees about the axis would give it.
+
+    :eq:`rf-turn-search`: the spot diffracts at omega - delta on the same pixel; the read Jacobian, instrument
+    covariance, coupling and g0 turn by T; the binning offset, slope, read position and kernel are taken there from
+    the floor alone (no mean error), and the beam's weight and its gradient at the new omega. ``b`` from
+    :func:`boxes`, ``pos`` the populations' positions. Returns ``light``, ``kernel``, ``turn_fix``, ``g0``,
+    ``weight``, ``dweight``, per window.
+    """
+    wbox, wrow = b["wbox"], b["wrow"]
+    pop = b["pop"][wbox]
+    delta = np.asarray(delta, float)
+    T = axis_turn(geom["frame"], delta[pop])
+    rot = lambda a: np.einsum("wij,wj->wi", T, a)
+    omega_grid = np.asarray(scan["omega"], float)
+    h = float(np.median(np.abs(np.diff(omega_grid, axis=1))))
+    omega = b["omega"][wbox] - delta[pop]
+    zero = np.zeros(len(wbox))
+    offset, binning = _binned(omega, b["omega_var"][wbox], wrow, omega_grid, h, zero)
+    g0 = rot(b["g0"][wbox])
+    instrument = np.einsum("wij,wjk,wlk->wil", T, b["instrument"][wbox], T)
+    light, kernel, turn_fix, _ = _read_light(b["slow"][wbox], b["fast"][wbox], omega, b["omega_var"][wbox], offset,
+                                             binning, instrument, rot(b["turn"][wbox]), rot(b["coupling"][wbox]), g0,
+                                             h, geom, zero)  # fmt: skip
+    weight, dweight = np.zeros(len(wbox)), np.zeros((len(wbox), 3))
+    row_dty = np.median(np.asarray(scan["dty"], float), axis=1)
+    sign = b["sign"][wbox]
+    size = 1 << 18
+    with float64():
+        g = jax.device_put(geom)
+        for sgn in (1.0, -1.0):
+            sel = np.flatnonzero(sign == sgn)
+            for a in range(0, len(sel), size):
+                part = sel[a:a + size]
+                part = np.r_[part, np.full(size - len(part), part[-1])]  # one shape for every call
+                w, dw = _window_weights(jnp.asarray(g0[part]), jnp.asarray(pos[pop[part]]), sgn,
+                                        jnp.asarray(row_dty[wrow[part]]), g)  # fmt: skip
+                weight[part], dweight[part] = np.asarray(w), np.asarray(dw)
+    return {"light": light, "kernel": kernel, "turn_fix": turn_fix, "g0": g0, "weight": weight, "dweight": dweight}
+
+
 def boxes(entries: dict, scan: dict, geom: dict, *, index_error: float, widen: float = 1.0, rows_floor: float = 1e-3,
-          chunk: int = 64) -> dict:  # fmt: skip
+          chunk: int = 64, fixed: dict | None = None, mean_error: np.ndarray | None = None) -> dict:  # fmt: skip
     """Make the soft boxes of every population, and the (box, row) windows they are read in.
 
     Parameters
@@ -159,6 +312,16 @@ def boxes(entries: dict, scan: dict, geom: dict, *, index_error: float, widen: f
         its largest
     chunk
         Populations per compiled call (one compile for all chunks)
+    fixed
+        Boxes made before (by this function, for the same populations, hkls and scan). Their boxes and windows are
+        kept, where the indexer put them (centres, covariances, rows), and only what depends on each population's
+        current mean is recomputed from ``entries``: where its light is read, the kernel, the binning and the beam's
+        weights (:eq:`rf-mean-omega`'s outer step, entries at the current means). A box whose spot leaves the
+        scan keeps its old values.
+    mean_error
+        Each population's uncertainty in its mean omega, sd in degrees (:eq:`rf-omega-mean-error`): the binning
+        offset and its slope are averaged over it (the floor's variance plus its square), and ``bin_spread`` holds
+        what that leaves. None: the means are taken as known.
 
     Returns
     -------
@@ -229,47 +392,51 @@ def boxes(entries: dict, scan: dict, geom: dict, *, index_error: float, widen: f
         for part, w, dw in weights:
             weight[part], dweight[part] = w, dw
         weights = weight
-    lit = weights >= rows_floor * weights.max(axis=1, keepdims=True)
-    lit &= weights > 0
-    wbox, wrow = np.nonzero(lit)
-    order = np.lexsort((wbox, wrow))
-    wbox, wrow = wbox[order], wrow[order]
-    # rf-omega-saw: a cell is read at its frame's centre, so the light of a narrow population is seen turned by E[u],
-    # the sawtooth of its omega's offset from the frame centre in that row, damped by the kernel's floor.
-    binning = np.zeros(len(wbox))
-    offset = np.zeros(len(wbox))
-    for row in np.unique(wrow):
-        sel = np.flatnonzero(wrow == row)
-        centres = np.sort(omega_grid[row])
-        at = np.clip(np.searchsorted(centres, omega[wbox[sel]]), 1, len(centres) - 1)
-        nearest = np.where(np.abs(centres[at] - omega[wbox[sel]]) < np.abs(centres[at - 1] - omega[wbox[sel]]),
-                           centres[at], centres[at - 1])  # fmt: skip
-        binning[sel] = sawtooth(omega[wbox[sel]] - nearest, frame_width, omega_var[wbox[sel]])
-        offset[sel] = omega[wbox[sel]] - nearest
-    with float64():
-        light = np.asarray(_read_many(jnp.asarray(slow[wbox]), jnp.asarray(fast[wbox]),
-                                      jnp.asarray(omega[wbox] - binning), g))  # fmt: skip
-    # rf-bin-cov: the recorded light's covariance about its binned mean, the instrument's kernel S_I of rf-kernel.
-    # Frames: S + Var(u) n n^T - kappa (c n^T + n c^T), S without the frames' binning; its mean moves by
-    # 1/2 Var(u) n2 - kappa A c, which keeps |g|. Pixels are a wide grid (h^2/12 stays, within rf-bin-cov's bound).
-    sig_omega2 = float(geom.get("sig_omega", 0.0)) ** 2
-    v = omega_var[wbox] + sig_omega2
-    n_vec = turn[wbox]
-    c_vec = coupling[wbox] + n_vec * sig_omega2
-    var_u, kappa = binning_moments(offset, frame_width, v, binning)
-    free = instrument[wbox] - (frame_width**2 / 12) * np.einsum("wi,wj->wij", n_vec, n_vec)
-    kernel = (free + var_u[:, None, None] * np.einsum("wi,wj->wij", n_vec, n_vec)
-              - kappa[:, None, None] * (np.einsum("wi,wj->wij", c_vec, n_vec) + np.einsum("wi,wj->wij", n_vec, c_vec)))
-    rad = np.pi / 180
-    z = np.array([0.0, 0.0, 1.0])
-    n2 = -rad**2 * np.c_[light[:, :2], np.zeros(len(light))]
-    a_c = -rad * np.cross(z, c_vec)
-    light = light + 0.5 * var_u[:, None] * n2 - kappa[:, None] * a_c
+    if fixed is not None:
+        # Keep the old boxes: align the new spots to them by (population, reflection, sign).
+        key = lambda p_, h_, s_: (np.asarray(p_, np.int64) * m + np.asarray(h_)) * 2 + (np.asarray(s_) < 0)
+        new_key, old_key = key(pop, hkl, sign), key(fixed["pop"], fixed["hkl"], fixed["sign"])
+        order_new = np.argsort(new_key)
+        at = np.clip(np.searchsorted(new_key[order_new], old_key), 0, len(new_key) - 1)
+        found = new_key[order_new][at] == old_key
+        src = order_new[at]
+        n_box = len(old_key)
+
+        def take(new_arr: np.ndarray, old_arr: np.ndarray) -> np.ndarray:
+            out = np.array(old_arr, copy=True)
+            out[found] = new_arr[src[found]]
+            return out
+
+        omega, omega_var = take(omega, fixed["omega"]), take(omega_var, fixed["omega_var"])
+        slow, fast = take(slow, fixed["slow"]), take(fast, fixed["fast"])
+        instrument = take(instrument, fixed["instrument"])
+        turn = take(turn, fixed["turn"]) if "turn" in fixed else turn[src]
+        coupling = take(coupling, fixed["coupling"]) if "coupling" in fixed else coupling[src]
+        g0 = take(g0, fixed["g0"])
+        w_old = np.zeros((n_box, weights.shape[1]))
+        dw_old = np.zeros((n_box, weights.shape[1], 3))
+        w_old[fixed["wbox"], fixed["wrow"]] = fixed["weight"]
+        dw_old[fixed["wbox"], fixed["wrow"]] = fixed["dweight"]
+        weights, dweight = take(weights, w_old), take(dweight, dw_old)
+        pop, hkl, sign = fixed["pop"], fixed["hkl"], fixed["sign"]
+        centre, S, wcov, photons, branch = fixed["centre"], fixed["S"], fixed["wcov"], fixed["photons"], fixed["branch"]
+        wbox, wrow = fixed["wbox"], fixed["wrow"]
+    else:
+        lit = weights >= rows_floor * weights.max(axis=1, keepdims=True)
+        lit &= weights > 0
+        wbox, wrow = np.nonzero(lit)
+        order = np.lexsort((wbox, wrow))
+        wbox, wrow = wbox[order], wrow[order]
+    e2w = np.zeros(len(wbox)) if mean_error is None else np.asarray(mean_error, float)[pop[wbox]] ** 2
+    offset, binning = _binned(omega[wbox], omega_var[wbox], wrow, omega_grid, frame_width, e2w)
+    light, kernel, turn_fix, bin_spread = _read_light(slow[wbox], fast[wbox], omega[wbox], omega_var[wbox], offset,
+                                                      binning, instrument[wbox], turn[wbox], coupling[wbox], g0[wbox],
+                                                      frame_width, geom, e2w)  # fmt: skip
     return {
         "pop": pop, "hkl": hkl, "sign": sign, "centre": centre, "g0": g0, "S": S, "instrument": instrument,
-        "wcov": wcov, "omega": omega, "omega_var": omega_var,
+        "wcov": wcov, "omega": omega, "omega_var": omega_var, "turn": turn, "coupling": coupling,
         "slow": slow, "fast": fast, "photons": photons, "branch": branch,
         "wbox": wbox, "wrow": wrow, "wbranch": branch[wbox], "wcentre": centre[wbox], "wwcov": wcov[wbox],
         "weight": weights[wbox, wrow], "dweight": dweight[wbox, wrow], "binning": binning, "light": light,
-        "kernel": kernel,
+        "kernel": kernel, "turn_fix": turn_fix, "bin_spread": bin_spread,
     }  # fmt: skip

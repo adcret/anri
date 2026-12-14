@@ -10,7 +10,7 @@ import numpy as np
 import sympy as sp
 from sympy.polys.matrices import DomainMatrix
 
-from tests.theory.common import cayley, gauss_integral, is_zero, rounds_to, rz, skew, vec
+from tests.theory.common import agree, cayley, gauss_integral, is_zero, rounds_to, rz, skew, tol, vec
 
 
 def _mat(name: str) -> sp.Matrix:
@@ -3391,3 +3391,173 @@ def test_mean_omega():
     assert is_zero(sp.diff(P, u) + u * P / sg**2)
     assert is_zero(sp.diff(P, u, 2) - (u**2 - sg**2) * P / sg**4)
     assert rounds_to(sp.pi / 180 * sp.Rational(1, 100) * 10**4, "1.7")
+
+
+def test_omega_slope():
+    """rf-omega-slope. (1) Each term of rf-omega-saw's damped series differentiates to 2 (-1)^(k+1) e_k cos(2 pi k
+    xb / h). (2) Stein's identity for x ~ N(xb, v): Cov(x, sin(t x)) = v t E[cos(t x)], so Cov(x, u) / v (rf-bin-cov's
+    kappa) is that derivative, term by term. (3) The periodised Gaussian's Fourier coefficients: (1 / h) int phi_v(y -
+    h / 2) e^(-2 pi i k y / h) dy = (-1)^k e_k / h, so h sum_n phi_v(xb - (n + 1/2) h) = 1 + 2 sum (-1)^k e_k cos(2 pi
+    k xb / h) = 1 - kappa >= 0. (4) t = z x g0 is normal to g0, so P g0 = 0 for P = t t^T / |t|^2. (5) With V dg = y -
+    V g0 and dp = -kappa P dg: y + V (p + dp) = (I - kappa P) y + V p (symbolic in 3D)."""
+    h, v, t, xb = sp.symbols("h v t xb", positive=True)
+    k = sp.symbols("k", positive=True, integer=True)
+    ek = sp.exp(-2 * sp.pi**2 * k**2 * v / h**2)
+    term = h / sp.pi * (-1) ** (k + 1) / k * ek * sp.sin(2 * sp.pi * k * xb / h)
+    assert is_zero(sp.simplify(sp.diff(term, xb) - 2 * (-1) ** (k + 1) * ek * sp.cos(2 * sp.pi * k * xb / h)))
+    d = sp.symbols("d", real=True)
+    gauss = sp.exp(-(d**2) / (2 * v)) / sp.sqrt(2 * sp.pi * v)  # x = xb + d
+    i_dsin = sp.integrate(d * sp.sin(t * d) * gauss, (d, -sp.oo, sp.oo))
+    i_cos = sp.integrate(sp.cos(t * d) * gauss, (d, -sp.oo, sp.oo))
+    assert sp.integrate(d * sp.cos(t * d) * gauss, (d, -sp.oo, sp.oo)) == 0  # odd
+    assert sp.integrate(sp.sin(t * d) * gauss, (d, -sp.oo, sp.oo)) == 0  # odd
+    # sin(t (xb + d)) = sin(t xb) cos(t d) + cos(t xb) sin(t d): Cov(x, sin t x) = E[d sin(t (xb + d))]
+    cov = sp.cos(t * xb) * i_dsin
+    ecos = sp.cos(t * xb) * i_cos  # E cos(t (xb + d)), the odd part gone
+    assert is_zero(sp.simplify(cov - v * t * ecos))
+    esin = sp.sin(t * xb) * i_cos
+    assert is_zero(sp.simplify(sp.diff(esin, xb) - t * ecos))  # the derivative of E sin is t E cos: (1) = (2)
+    # the periodised Gaussian's k-th coefficient, y = h / 2 + d: exp(-i pi k) times the even integral of cos
+    coef = sp.exp(-sp.I * sp.pi * k) * sp.integrate(sp.cos(2 * sp.pi * k * d / h) * gauss, (d, -sp.oo, sp.oo)) / h
+    assert is_zero(sp.simplify(coef - (-1) ** k * ek / h))
+    # (-1)^k e_k paired with its -k twin gives 2 (-1)^k e_k cos; 1 + that sum is 1 - kappa
+    kappa_k = 2 * (-1) ** (k + 1) * ek * sp.cos(2 * sp.pi * k * xb / h)
+    assert is_zero(sp.simplify(2 * (-1) ** k * ek * sp.cos(2 * sp.pi * k * xb / h) + kappa_k))
+    g = sp.Matrix(sp.symbols("g1 g2 g3", real=True))
+    zz = sp.Matrix([0, 0, 1])
+    tt = zz.cross(g)
+    assert is_zero(sp.simplify(tt.dot(g)))
+    P = tt * tt.T / tt.dot(tt)
+    assert is_zero(sp.simplify(P * g))
+    yy = sp.Matrix(sp.symbols("y1 y2 y3", real=True))
+    pp = sp.Matrix(sp.symbols("p1 p2 p3", real=True))
+    V, kap = sp.symbols("V kappa", positive=True)
+    dg = (yy - V * g) / V
+    lhs = yy + V * (pp - kap * P * dg)
+    rhs = (sp.eye(3) - kap * P) * yy + V * pp
+    assert is_zero(sp.simplify(lhs - rhs))
+
+
+def test_omega_slope_code():
+    """rf-omega-slope: anri.refine.boxes.binning_moments' kappa against 1 - h sum_n phi_v(x - (n + 1/2) h), the
+    proved closed form (not the series the code sums), at 30 digits. Tolerance: the code sums 64 terms of size at most
+    2 e_k, each a cosine of 2 pi k x / h with k <= 64 and |x| <= h / 2, whose argument rounds by at most (pi 64 + 4) eps
+    and moves the term by twice that: 64 x 2 x (pi 64 + 4) < 27000 ulps of 1. The series is cut at k = 64, where
+    e_64 = exp(-2 pi^2 64^2 v / h^2) < 1e-50 for sd / h >= 0.04."""
+    from anri.refine.boxes import binning_moments
+
+    h = 0.05
+    pts = [(0.0, 0.002), (0.011, 0.003), (-0.024, 0.002), (0.0249, 0.005), (0.017, 0.012)]
+    off = np.array([p[0] for p in pts])
+    var = np.array([p[1] ** 2 for p in pts])
+    mpmath.mp.dps = 30
+    expected = []
+    for x, sd in pts:
+        dens = mpmath.fsum(mpmath.npdf(mpmath.mpf(x) - (n + mpmath.mpf(1) / 2) * h, 0, sd) for n in range(-40, 40))
+        expected.append(float(1 - h * dens))
+    agree(np.array(expected), lambda o, v: binning_moments(o, h, v, np.zeros_like(o))[1], off, var,
+          **tol(1.0, n=27000))
+
+
+def test_omega_mean_error():
+    """rf-omega-mean-error. (1) Product to sum: sin(A + k phi) sin(B + l phi) = (cos(A - B + (k - l) phi) - cos(A + B +
+    (k + l) phi)) / 2. (2) For phi ~ N(0, s^2): E cos(C + m phi) = cos(C) exp(-m^2 s^2 / 2) (the characteristic
+    function, symbolic). (3) So E over the mean's error of each sine of rf-omega-saw is damped by exp(-k^2 s^2 / 2) =
+    exp(-2 pi^2 k^2 e^2 / h^2) for phi = 2 pi d / h, d ~ N(0, e^2): the floor's variance plus e^2."""
+    A, B, phi, C = sp.symbols("A B phi C", real=True)
+    k, l, m = sp.symbols("k l m", integer=True)
+    s, h, e = sp.symbols("s h e", positive=True)
+    lhs = sp.sin(A + k * phi) * sp.sin(B + l * phi)
+    rhs = (sp.cos(A - B + (k - l) * phi) - sp.cos(A + B + (k + l) * phi)) / 2
+    assert is_zero(sp.simplify(sp.expand_trig(sp.expand(lhs - rhs))))
+    x = sp.symbols("x", real=True)
+    gauss = sp.exp(-(x**2) / (2 * s**2)) / sp.sqrt(2 * sp.pi * s**2)
+    ec = sp.integrate(sp.cos(C + m * x) * gauss, (x, -sp.oo, sp.oo))
+    assert is_zero(sp.simplify(ec - sp.cos(C) * sp.exp(-(m**2) * s**2 / 2)))
+    assert is_zero((k**2 * s**2 / 2).subs(s, 2 * sp.pi * e / h) - 2 * sp.pi**2 * k**2 * e**2 / h**2)
+
+
+def test_omega_mean_error_code():
+    """rf-omega-mean-error: anri.refine.boxes.binning_spread against the variance over d ~ N(0, e^2) of rf-omega-saw's
+    damped series, integrated by mpmath at 30 digits (not the code's double sum). Tolerance: the code's double sum has
+    24^2 terms of size at most (h / pi)^2, each with a cosine of argument up to 48 pi rounding by (48 pi + 4) eps: well
+    under 1e5 ulps of (h / pi)^2; and its series is cut at k = 24, where e_24 < 1e-50 for floor sd / h >= 0.13."""
+    from anri.refine.boxes import binning_spread
+
+    h = 0.05
+    pts = [(0.0, 0.0067, 0.01), (0.02, 0.0067, 0.01), (-0.011, 0.008, 0.003), (0.024, 0.0067, 0.05)]
+    mpmath.mp.dps = 30
+
+    def eu(x: mpmath.mpf, sd: float) -> mpmath.mpf:
+        return h / mpmath.pi * mpmath.fsum((-1) ** (q + 1) / mpmath.mpf(q) * mpmath.exp(-2 * mpmath.pi**2 * q**2 * sd**2 / h**2)
+                                           * mpmath.sin(2 * mpmath.pi * q * x / h) for q in range(1, 40))
+
+    expected = []
+    for x0, sd, e in pts:
+        def moment(power: int, x0: float = x0, sd: float = sd, e: float = e) -> mpmath.mpf:
+            return mpmath.quad(lambda d: eu(x0 + d, sd) ** power * mpmath.npdf(d, 0, e),
+                               [-12 * e, -h / 2, 0, h / 2, 12 * e])  # fmt: skip
+
+        m1, m2 = moment(1), moment(2)
+        expected.append(float(m2 - m1**2))
+    off = np.array([p[0] for p in pts])
+    var = np.array([p[1] ** 2 for p in pts])
+    mv = np.array([p[2] ** 2 for p in pts])
+    agree(np.array(expected), lambda o, v, w: binning_spread(o, h, v, w), off, var, mv, **tol((h / np.pi) ** 2, n=100000))
+
+
+def test_turn_search():
+    """rf-turn-search. (1) R(q) = R_L R_z(q) R_A: R(omega - delta) T_delta = R(omega) for T_delta = R_A^T R_z(delta)
+    R_A, any rotation R_A, so the turned population's reflection diffracts at omega - delta with the same lab vector.
+    (2) For any orthogonal T: (T Y1 T^T)(T g0) = T (Y1 g0) and (T g0)^T (T YC T^T)(T g0) = g0^T YC g0, YC symmetric.
+    (3) |r - L D|^2 - |r|^2 = (L D).(L D - 2 r): the change of chi^2, with D the window's summed change."""
+    om, de = sp.symbols("omega delta", real=True)
+    ra = cayley(sp.Matrix(sp.symbols("a1 a2 a3", real=True)))
+    rl = sp.Matrix(3, 3, sp.symbols("l0:9", real=True))
+    T = ra.T * rz(de) * ra
+    lhs = rl * rz(om - de) * ra * T
+    assert is_zero(sp.simplify(sp.expand_trig(lhs - rl * rz(om) * ra)))
+    t = cayley(sp.Matrix(sp.symbols("b1 b2 b3", real=True)))
+    assert is_zero(sp.simplify(t.T * t - sp.eye(3)))
+    y1 = sp.Matrix(3, 3, sp.symbols("y0:9", real=True))
+    c = sp.symbols("c0:6", real=True)
+    yc = sp.Matrix([[c[0], c[5], c[4]], [c[5], c[1], c[3]], [c[4], c[3], c[2]]])
+    g = sp.Matrix(sp.symbols("g1 g2 g3", real=True))
+    assert is_zero(sp.simplify(t * y1 * t.T * (t * g) - t * (y1 * g)))
+    assert is_zero(sp.simplify(((t * g).T * (t * yc * t.T) * (t * g))[0] - (g.T * yc * g)[0]))
+    r = sp.Matrix(sp.symbols("r0:5", real=True))
+    ld = sp.Matrix(sp.symbols("d0:5", real=True))
+    assert is_zero(sp.expand((r - ld).dot(r - ld) - r.dot(r) - ld.dot(ld - 2 * r)))
+
+
+def test_turn_search_code():
+    """rf-turn-search: anri.refine.boxes.axis_turn against the scan's rotation (anri.geom.gonio.scan_rotation), R(omega
+    - delta) T = R(omega), for a tilted stage; anri.refine.model.turn_unknowns against (V, T y, q) from the unknowns
+    (anri.refine.model.reduce_unknowns at T g0). Tolerance: chains of three or four 3 x 3 products of unit-sized
+    rotations (64 ulps of 1); the moments' chains scaled by their largest entry."""
+    from anri.geom.gonio import scan_rotation
+    from anri.refine.boxes import axis_turn
+    from anri.refine.model import reduce_unknowns, turn_unknowns
+
+    rng = np.random.default_rng(7)
+    from anri.maths.utils import float64
+
+    q = [np.linalg.qr(rng.normal(size=(3, 3)))[0] for _ in range(2)]
+    frame = {"R_L": q[0] * np.sign(np.linalg.det(q[0])), "R_A": q[1] * np.sign(np.linalg.det(q[1]))}
+    for om, de in ((31.0, 0.02), (-170.5, -0.37), (89.99, 3.0)):
+        with float64():
+            expected = np.asarray(scan_rotation(frame, np.float64(om)))
+        agree(expected, lambda o, d: np.asarray(scan_rotation(frame, np.float64(o - d))) @ axis_turn(frame, d),
+              om, de, **tol(1.0, n=64))
+    x = rng.normal(size=(4, 16))
+    T = axis_turn(frame, rng.normal(size=4))
+    g0 = rng.normal(size=(4, 3))
+    scale = float(np.max(np.abs(x))) * float(np.max(np.abs(g0))) ** 2
+    with float64():
+        expected = []
+        for k in range(4):
+            u = np.asarray(reduce_unknowns(x[k], g0[k]))
+            expected.append(np.r_[u[0], T[k] @ u[1:4], u[4]])
+    agree(np.array(expected), lambda xx, tt: np.stack([np.asarray(reduce_unknowns(r, tt[k] @ g0[k]))
+                                                      for k, r in enumerate(turn_unknowns(xx, tt))]),
+          x, T, **tol(scale, n=64))

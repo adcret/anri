@@ -64,11 +64,13 @@ def reduce_unknowns(x: jax.Array, g0: jax.Array) -> jax.Array:
 
 
 def _pair(u: jax.Array, ci: jax.Array, pi: jax.Array, cj: jax.Array, g0: jax.Array, w: jax.Array, dw: jax.Array,
-          f2: jax.Array, kernel: jax.Array) -> jax.Array:  # fmt: skip
+          f2: jax.Array, kernel: jax.Array, turn: jax.Array) -> jax.Array:  # fmt: skip
     """Return population j's contribution [5] to window i's statistics, linear in u = (V, y, q).
 
     cj is where j's light is read (its spot, turned by the frames' binning, :eq:`rf-omega-saw`); kernel [3, 3] is the
     instrument's covariance S_I of the recorded g about it, whose second-order terms (:eq:`rf-kernel`) enter on V.
+    turn [3, 3] is I - s P (:eq:`rf-omega-slope`): the binning offset's slope s along the turn about the axis, P its
+    projector, so the recorded first moment follows a move of the mean by 1 - s along it.
     """
     v, y, q = u[0], u[1:4], u[4]
     n2 = ci @ ci
@@ -78,7 +80,7 @@ def _pair(u: jax.Array, ci: jax.Array, pi: jax.Array, cj: jax.Array, g0: jax.Arr
     chi = phi * w
     grad = w * (-phi * (pi @ d)) + phi * dw
     p = cj - g0
-    moments = jnp.concatenate([v[None], (y + v * (p - ci)) / n, ((q + 2 * p @ y + v * (p @ p - n2)) / n2)[None]])
+    moments = jnp.concatenate([v[None], (turn @ y + v * (p - ci)) / n, ((q + 2 * p @ y + v * (p @ p - n2)) / n2)[None]])
     at_c = jnp.concatenate([jnp.ones(1, u.dtype), d / n, ((cj @ cj - n2) / n2)[None]])
     # rf-kernel at x = c_j: Delta_f for f = 1, x - c_i, |x|^2 - |c_i|^2, times w V (the beam's weight is not displaced)
     gphi = -phi * (pi @ d)
@@ -93,7 +95,7 @@ def _contributions(x: jax.Array, i: jax.Array, j: jax.Array, live: jax.Array, ar
     pop = arrays["pop"][j]
     u = jax.vmap(reduce_unknowns)(x[pop], arrays["g0"][j])
     terms = jax.vmap(_pair)(u, arrays["centre"][i], arrays["prec"][i], arrays["light"][j], arrays["g0"][j],
-                            arrays["weight"][j], arrays["dweight"][j], arrays["f2"][j], arrays["kernel"][j])  # fmt: skip
+                            arrays["weight"][j], arrays["dweight"][j], arrays["f2"][j], arrays["kernel"][j], arrays["turn"][j])  # fmt: skip
     return jnp.where(live[:, None], terms, 0.0)
 
 
@@ -112,6 +114,76 @@ def transpose(r: jax.Array, x_like: jax.Array, chunks: tuple, arrays: dict) -> j
     """Return G^T r [populations, 16]: the exact transpose of :func:`apply` (G is linear in x)."""
     (out,) = jax.linear_transpose(lambda x: apply(x, chunks, arrays, r.shape[0]), x_like)(r)
     return out
+
+
+def turn_unknowns(x: np.ndarray, T: np.ndarray) -> np.ndarray:
+    """Return the unknowns [n, 16] of populations turned by T [n, 3, 3].
+
+    Y1 -> T Y1 T^T and YC -> T YC T^T (:eq:`rf-turn-search`), so that with g0 -> T g0 each reflection sees
+    (V, T y, q).
+    """
+    x = np.asarray(x, float)
+    y1 = np.einsum("nij,njk,nlk->nil", T, x[:, 1:10].reshape(-1, 3, 3), T)
+    yc = np.zeros((len(x), 3, 3))
+    for k, (a, b) in enumerate(_SYM):
+        yc[:, a, b] = yc[:, b, a] = x[:, 10 + k]
+    yc = np.einsum("nij,njk,nlk->nil", T, yc, T)
+    return np.concatenate([x[:, :1], y1.reshape(-1, 9), np.stack([yc[:, a, b] for a, b in _SYM], axis=1)], axis=1)
+
+
+def shared_windows(chunks: tuple, pop: np.ndarray, size: int = 1 << 16) -> tuple:
+    """Return chunks (i, ja, jb, live) [c, size] of every two pairs (i, ja), (i, jb), ja != jb, of one population.
+
+    Two windows of one population reaching one window both enter its change (:eq:`rf-turn-search`), and their cross
+    term needs these. ``pop`` is each window's population. Fixed with the pairs.
+    """
+    i, j, live = (np.asarray(c).ravel() for c in chunks)
+    i, j = i[live], j[live]
+    key = i * (int(pop.max()) + 1) + pop[j]
+    order = np.argsort(key, kind="stable")
+    key = key[order]
+    out_i, out_a, out_b = [], [], []
+    for o in range(1, len(key)):
+        same = np.flatnonzero(key[:-o] == key[o:])
+        if not len(same):
+            break
+        out_i.append(i[order[same]])
+        out_a.append(j[order[same]])
+        out_b.append(j[order[same + o]])
+    ii, ja, jb = (np.concatenate(a) if a else np.zeros(0, np.int64) for a in (out_i, out_a, out_b))
+    total = max(size, -(-len(ii) // size) * size)
+    pad = total - len(ii)
+    flags = np.r_[np.ones(len(ii), bool), np.zeros(pad, bool)]
+    ii, ja, jb = (np.r_[a, np.zeros(pad, np.int64)].reshape(-1, size) for a in (ii, ja, jb))
+    with float64():
+        return tuple(jnp.asarray(a) for a in (ii, ja, jb, flags.reshape(-1, size)))
+
+
+@partial(jax.jit, static_argnames="n_populations")
+def change(x0: jax.Array, x1: jax.Array, residual: jax.Array, whitener: jax.Array, chunks: tuple, shared: tuple,
+           arrays0: dict, arrays1: dict, n_populations: int) -> jax.Array:  # fmt: skip
+    """Return each population's change of chi^2 [populations] when it alone goes from (x0, arrays0) to (x1, arrays1).
+
+    :eq:`rf-turn-search`'s Delta chi^2_k for every population k at once, each with the others held. ``residual``
+    [W, 5] is the whitened residual at (x0, arrays0), ``whitener`` [W, 5, 5] its L, ``shared`` from
+    :func:`shared_windows`.
+    """
+
+    def delta(i: jax.Array, j: jax.Array, live: jax.Array) -> jax.Array:
+        d = _contributions(x1, i, j, live, arrays1) - _contributions(x0, i, j, live, arrays0)
+        return jnp.einsum("pab,pb->pa", whitener[i], d)
+
+    def own(total: jax.Array, chunk: tuple) -> tuple:
+        i, j, live = chunk
+        ld = delta(i, j, live)
+        return total.at[arrays0["pop"][j]].add(jnp.sum(ld * (ld - 2 * residual[i]), axis=1)), None
+
+    def cross(total: jax.Array, chunk: tuple) -> tuple:
+        i, ja, jb, live = chunk
+        return total.at[arrays0["pop"][ja]].add(2 * jnp.sum(delta(i, ja, live) * delta(i, jb, live), axis=1)), None
+
+    total = jax.lax.scan(own, jnp.zeros(n_populations, x0.dtype), chunks)[0]
+    return jax.lax.scan(cross, total, shared)[0]
 
 
 def setup(windows: dict, n_populations: int, f2: np.ndarray, reach: float, size: int = 1 << 18) -> tuple:
@@ -136,5 +208,6 @@ def setup(windows: dict, n_populations: int, f2: np.ndarray, reach: float, size:
             "dweight": jnp.asarray(windows["dweight"]),
             "f2": jnp.asarray(np.asarray(f2, float)[np.asarray(windows["hkl"])[box]]),
             "kernel": jnp.asarray(windows["kernel"]),
+            "turn": jnp.asarray(windows["turn_fix"]),
         }
     return chunks, arrays, n

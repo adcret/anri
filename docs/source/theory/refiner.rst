@@ -646,6 +646,127 @@ and :math:`|e^{it} - 1| = 2|\sin(t/2)| \le |t|`; the rotation's second order; th
 :math:`\hat{\vec{z}}\times\vec{c}` fell from 110 to 24 with the binning offset at each source's true omega, against a
 counting noise of about 25, and nothing else changed; the offsets' rms was 0.0362°, :math:`h/\sqrt{12}` = 0.0361°.
 
+**The offset moves with the mean.** :eq:`rf-omega-saw` takes :math:`\bar x` at the current mean, and the model at
+that mean is linear in the moments. But :math:`\bar x` is itself the population's mean omega, which the fit moves, and
+:math:`\operatorname{E}[u]` changes with it at first order. With the floor's Gaussian alone (:math:`\chi_q = 1`), the
+recorded mean omega :math:`M(\bar x) = \bar x - \operatorname{E}[u](\bar x)` has slope
+
+.. math::
+    :label: rf-omega-slope
+
+    M'(\bar x) = 1 - \kappa(\bar x), \qquad
+    \kappa = \frac{d\operatorname{E}[u]}{d\bar x} = 2\sum_{k \ge 1}(-1)^{k+1}e^{-2\pi^2k^2v_{\text{lo}}/h^2}
+    \cos\frac{2\pi k\bar x}{h} = \frac{\operatorname{Cov}(\omega, u)}{v_{\text{lo}}}, \qquad
+    1 - \kappa = h\sum_n \varphi_{v_{\text{lo}}}\big(\bar x - (n + \tfrac{1}{2})h\big) \ge 0,
+
+:math:`\kappa` being :eq:`rf-bin-cov`'s, by Stein's identity. The slope is :math:`h` times the light's density at the
+frames' edges: 1 for light wider than a frame, nearly 0 for light narrower than a frame and away from an edge, where
+the recorded mean is the frame's centre wherever the mean sits in the frame. A move :math:`\delta\bar{\vec{g}}` of
+the mean turns the light about the axis by :math:`\matr{P}\delta\bar{\vec{g}}`, :math:`\matr{P} =
+\vec{t}\vec{t}^T/|\vec{t}|^2`, :math:`\vec{t} = \hat{\vec{a}}\times\bar{\vec{g}}` with :math:`\hat{\vec{a}} = \matr{R}_A^T\hat{\vec{z}}` the rotation axis in the sample frame (:eq:`frm-reduce`), and moves the read offset by
+:math:`\delta\vec{p} = -\kappa\matr{P}\delta\bar{\vec{g}}`. With :math:`V\delta\bar{\vec{g}} = \vec{y} -
+V\bar{\vec{g}}` and :math:`\matr{P}\bar{\vec{g}} = \vec{0}`, the first moment :math:`\vec{y} + V\vec{p}` becomes
+:math:`(\matr{I} - \kappa\matr{P})\vec{y} + V\vec{p}`: still linear, and the Gauss-Newton term of
+:eq:`rf-mean-omega`'s iteration for the offset. The beam's weight keeps :math:`\vec{y} - V\bar{\vec{g}}`: binning moves
+no photon across the ray. Without the term the model takes the slope as 1, so a reflection whose light sits inside a
+frame claims to see every turn of its mean about the axis, which its frames cannot show.
+
+The expansion holds while the mean is off by less than about :math:`\sqrt{v_{\text{lo}}}`, the scale on which
+:math:`\kappa` changes. The indexer's error is larger: from a start whose orientations were exact and whose lattice
+was off by :math:`10^{-4}` (the phantom's strain), the means were off by 0.0084° rms against a floor of 0.0067° and
+0.05° frames.
+
+**Measured:** on the undeformed phantom (widen 2), one solve from that start gave :math:`\chi^2` 410 per statistic
+and strain errors of 480-2200e-6 (37-114e-6 at the truth). With the binning offset, read position and kernel at the
+true omegas and nothing else changed: 1.215 and 67-135e-6. With :eq:`rf-omega-slope`'s term at the start's omegas: 115
+and 320-1450e-6.
+
+**Proof:** ``tests/theory/test_refiner.py::test_omega_slope`` (the series differentiated; Stein's identity for a
+Gaussian, symbolic; the periodised Gaussian's Fourier coefficients; :math:`\matr{P}\bar{\vec{g}} = \vec{0}`; the first
+moment's identity, symbolic in 3D), ``tests/theory/test_refiner.py::test_omega_slope_code`` (the code's
+:math:`\kappa` against the closed form).
+
+**Code:** :func:`anri.refine.boxes.binning_moments` (:math:`\kappa`), :func:`anri.refine.boxes.boxes` (``turn_fix``).
+
+**A mean known only to its error.** Beyond that scale the offset is not known, and the model should not claim it. Let
+the mean omega be off by :math:`\delta \sim N(0, e^2)`, with :math:`e` the current error of the population's mean
+(the indexer's at the start). By :eq:`rf-omega-saw`'s damping of each sine,
+
+.. math::
+    :label: rf-omega-mean-error
+
+    \operatorname{E}_\delta\operatorname{E}[u](\bar x + \delta) = \operatorname{E}[u]\big|_{v_{\text{lo}} + e^2}, \quad
+    \operatorname{E}_\delta\kappa = \kappa\big|_{v_{\text{lo}} + e^2}, \quad
+    \operatorname{Var}_\delta\operatorname{E}[u] = \sum_{k,l} \frac{b_kb_l}{2}\Big[\cos(k - l)\theta\,
+    c_{k-l} - \cos(k + l)\theta\, c_{k+l}\Big] - \big(\operatorname{E}_\delta\operatorname{E}[u]\big)^2,
+
+with :math:`b_k = (h/\pi)(-1)^{k+1}e^{-2\pi^2k^2v_{\text{lo}}/h^2}/k`, :math:`\theta = 2\pi\bar x/h` and
+:math:`c_m = e^{-2\pi^2m^2e^2/h^2}`. An uncertain mean is a wider light for the offset's mean and slope. What is left
+is noise on the first moment's turn about the axis, :math:`V\,\delta\operatorname{E}[u]\,\vec{t}`, added to that
+window's covariance: :math:`T_0^2\operatorname{Var}_\delta\operatorname{E}[u]\,\vec{t}\vec{t}^T/|\vec{c}|^2` in the first
+moments' features (radians), with :math:`T_0`, the window's own count, standing for its population's light there.
+With :math:`e` the indexer's error, many times the floor, the offset is averaged away and the turn about the axis is
+down-weighted where the light sits inside a frame. It is then measured where the light crosses frames, and from the
+sub-frame positions of many reflections (:math:`h/\sqrt{12M}`, as above). Each outer step sets :math:`e` from the
+step the mean just took, and as the means settle each window's sawtooth is modelled again. Nothing couples voxels:
+:math:`e` is each population's own.
+
+**Proof:** ``tests/theory/test_refiner.py::test_omega_mean_error`` (product to sum; a Gaussian's characteristic
+function, symbolic; the damping in :math:`e`), ``tests/theory/test_refiner.py::test_omega_mean_error_code`` (the code
+against the variance integrated at 30 digits).
+
+**Code:** :func:`anri.refine.boxes.binning_spread`, :func:`anri.refine.boxes.boxes` (``mean_error``).
+
+**The turn about the axis, searched.** With the offset averaged, a solve pins a population's turn about the axis only
+by the sub-frame positions of its reflections, :math:`h/\sqrt{12M}` at best, and the iteration then cannot bring the
+means within :math:`\sqrt{v_{\text{lo}}}`, where :eq:`rf-omega-slope` holds (measured below). That one unknown carries
+most of the error, and it can be searched exactly, one population at a time. Let :math:`\matr{R}(q) =
+\matr{R}_L\matr{R}_z(q)\matr{R}_A` turn the sample into the lab (:eq:`frm-reduce`), :math:`\hat{\vec{a}}` be the axis
+as above, and :math:`\matr{T}_\delta =
+\matr{R}_A^T\matr{R}_z(\delta)\matr{R}_A` the turn by :math:`\delta` about it. Turn population :math:`k` by
+:math:`\matr{T}_\delta` and hold every other unknown and population:
+
+.. math::
+    :label: rf-turn-search
+
+    \matr{R}(\omega - \delta)\,\matr{T}_\delta = \matr{R}(\omega), \qquad
+    \big(\matr{Y}^{(1)}, \matr{Y}^{(C)}, \vec{g}_0\big) \to
+    \big(\matr{T}_\delta\matr{Y}^{(1)}\matr{T}_\delta^T,\ \matr{T}_\delta\matr{Y}^{(C)}\matr{T}_\delta^T,\
+    \matr{T}_\delta\vec{g}_0\big) \ \Rightarrow\ (V, \vec{y}, q) \to (V, \matr{T}_\delta\vec{y}, q),
+
+    \Delta\chi^2_k(\delta) = \sum_i \Big|\vec{r}_i - \matr{L}_i\sum_{j \in k}\big[\vec{t}_{ij}(\delta) -
+    \vec{t}_{ij}(0)\big]\Big|^2 - |\vec{r}_i|^2.
+
+First, every reflection of the turned population diffracts at :math:`\omega - \delta` with the same scattering vector
+in the lab. So it lands on the same pixel, up to the voxel's own move :math:`|\vec{x}|\delta` between the two omegas
+(parallax, as in :eq:`rf-window`). Second, its light :math:`\matr{F}\vec{g}_0` turned is
+:math:`(\matr{T}_\delta\matr{F}\matr{T}_\delta^T)(\matr{T}_\delta\vec{g}_0)`, so its reflections see the same
+:math:`V` and :math:`q` and a turned :math:`\vec{y}`. Third, :math:`\vec{r}_i` is window :math:`i`'s whitened residual
+and :math:`\matr{L}_i` its whitener (:func:`anri.refine.solve.whiteners`, without :eq:`rf-omega-mean-error`'s spread).
+:math:`\vec{t}_{ij}(\delta)` is population :math:`k`'s contribution through its window :math:`j`
+(:func:`anri.refine.model.apply`'s pair term), with that window's binning offset, slope, read position and kernel
+taken at :math:`\omega - \delta` from :eq:`rf-omega-saw` at the floor alone (no :math:`e`), its beam weight at the new
+omega, and its read Jacobian, kernel and coupling turned by :math:`\matr{T}_\delta`. The sum over :math:`j` sits
+inside the norm, so two windows of :math:`k` reaching one window both count: :math:`\Delta\chi^2_k` is exactly the
+change of :math:`\chi^2`.
+
+:math:`\Delta\chi^2_k` is flat where the light sits inside its frames and steps over :math:`\sqrt{v_{\text{lo}}}`
+where it crosses an edge, so a gradient sees nothing on a plateau. It is evaluated on a grid over :math:`\pm 3e`
+(:math:`e` the probes' sd of the turn, :eq:`rf-probe-cells`) with a step of at most :math:`\sqrt{v_{\text{lo}}}/2`,
+then again ten times finer about the least value. The population moves to the least value, and its new :math:`e` is
+the half-width of :math:`\Delta\chi^2_k \le \min + 1`. With the others held, that half-width is smaller than the
+marginal error (measured below). The next solve fits all unknowns again from these means: the search only chooses
+where each population is expanded. It is not a prior, and nothing couples voxels: each population is searched alone,
+against the same :math:`\chi^2`, with the others at their current values.
+
+**Proof:** ``tests/theory/test_refiner.py::test_turn_search`` (the turn commutes with the scan's rotation, for any
+:math:`\matr{R}_A`; the moments' map, symbolic for any orthogonal :math:`\matr{T}`; the square's expansion),
+``tests/theory/test_refiner.py::test_turn_search_code`` (the code's :math:`\matr{T}_\delta` against the scan
+rotation, and its turned moments against :math:`(V, \matr{T}\vec{y}, q)`).
+
+**Code:** :func:`anri.refine.boxes.axis_turn`, :func:`anri.refine.boxes.turned`,
+:func:`anri.refine.model.turn_unknowns`, :func:`anri.refine.model.change`.
+
 **The three widths are determined by one Si rotation.** A peak narrower than a frame cannot show its own width in its
 own frames. What shows the kernel is many reflections whose predicted omegas fall at different places in their
 frames. Si's orientation is known after calibration far better than a frame, so each reflection's predicted position
