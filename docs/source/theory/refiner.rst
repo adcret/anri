@@ -4299,6 +4299,177 @@ centre would replace :math:`m^2` by about :math:`2\binom{p + 3}{3}m` terms, 35 p
 300` that saves a few times, at the price of a truncation bound that grows where :math:`|\cot\eta|` stretches the spots
 in omega. It is not used.
 
+A start from the shape of each window
+-------------------------------------
+
+**Filter:** optional study. A window with no recorded light has no
+measured shape. Keep its count equation with a finite weight. For the
+start use the four moments per unit count in other windows and a
+separate count residual. These ratios have sampling and selection bias,
+especially near a cut. A common loss of intensity within a window cancels
+from the ratios, but unequal losses across a profile do not. Use the
+recorded statistics with the bounds of :eq:`rf-box-cut` and report the
+group loss separately. Compare against fitting the original statistics.
+Damping a single step leaves weak contrasts close to the indexer.
+No result of this start alone certifies convergence or precision.
+
+Let the five predicted readings be :math:`(p,m)`, the measured readings
+:math:`(y,n)`, and :math:`r=m/p`. Use :eq:`rf-map-operator` at the
+indexed references for a first step, or :eq:`rf-response` for a rendered
+step. For positive counts,
+
+.. math::
+    :label: rf-conditional-start
+
+    p\,d(m/p) = dm-r\,dp,\qquad
+    B = \begin{pmatrix}1&0\\-r&I\end{pmatrix},\qquad
+    B\left[\binom{y}{yr+p(n/y-r)}-\binom{p}{m}\right]
+      = \binom{y-p}{p(n/y-r)}.
+
+**Proof:** ``tests/theory/test_conditional_start.py::test_shape``.
+Differentiating a ratio gives the first identity. A common scaling of
+all contributing volumes has :math:`(dp,dm)=(p,m)` per unit fractional
+change, so its shape derivative vanishes. The triangular matrix is
+invertible, preserving rank for positive counts. Relative volumes can
+still trade against shifts when several sources share a window.
+
+**Definition:** For a trial step use the right hand side above and
+the Jacobian premultiplied by :math:`B`. Weight the squared count
+residual by :math:`1/\max(p,y,c_0)`, and the four remaining squares
+by :math:`\min(p,y)/(\max(p,c_0)^2 s_j^2)`. Here :math:`c_0` is
+the one-count floor of the refiner, and :math:`s_j` is a working
+scale for a shift in the corresponding normalised feature. With either
+count zero set the shape rows to zero. This downweights windows with
+little light on either side. Freeze the weights during the solve.
+These are study weights, with no interpretation as inverse noise
+covariances. The integrated variables, per-population Levenberg penalty
+and intensive step are those of :eq:`rf-damping` and
+:eq:`rf-intensive-step`. A study can increase the volume penalty
+independently to resist loss of a source in the first step. Multiplying
+a quadratic penalty on an increment by a positive constant leaves its
+gradient zero at zero increment. All sixteen coordinates per population
+are free. Use the indexer's individual densities up to one positive
+overall factor fitted to counts alone. For the unscaled count prediction
+:math:`a\ne0`, differentiating :math:`\|y-\alpha a\|^2` gives
+:math:`2(\alpha a^T a-a^T y)`, strictly increasing. Use the root
+:math:`\alpha=a^T y/(a^T a)` only if finite and positive. Otherwise
+this start is unavailable.
+
+**Proof:** ``tests/theory/test_conditional_start.py::test_shape_code``
+checks the weighted linearised loss against the quotient rule.
+**Code:** ``tests/unit/refine/study_conditional.py::_conditional``.
+The step itself is an estimator, tested against the deformed phantom.
+
+**Filter:** an optional acceptance check for this study evaluates
+the nonlinear prediction on the fixed catalogue. Keep the integrated
+target and weights of :eq:`rf-conditional-start` at the indexer.
+Require separate decreases in the count and shape parts of that
+quadratic loss and in the original empirical loss. A rejected
+unit-response step can be retried from the same index with the
+rendered derivative, increased damping and the fractions of
+:eq:`rf-intensive-step`. If no trial passes, keep the index and
+report failure. This conservative check can reject a genuine change
+when one loss increases within noise. Even three decreases do not
+establish accuracy or justify a second step. Report the unchecked
+trial alongside it.
+
+
+A working weight for broad readings
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+In the same optional study let :math:`C` be the positive semidefinite
+plug-in Poisson block for the recorded statistics and
+:math:`D=\operatorname{diag}(s_j^2)`. For positive :math:`y,C_{00}`
+the first-order covariance of the ratio divided by the first-order
+relative count variance is
+
+.. math::
+    :label: rf-conditional-scatter
+
+    R=[-n/y,I],\qquad
+    S=\frac{\operatorname{Cov}_{\rm lin}(n/y)}{C_{00}/y^2}
+      =\frac{R C R^T}{C_{00}}.
+
+**Proof:** ``tests/theory/test_conditional_start.py::test_scatter``.
+The Jacobian of the ratio is :math:`R/y`. Its covariance is a
+congruence, hence positive semidefinite. Replacing :math:`D^{-1}` by
+:math:`(D+S)^{-1}` in the four shape weights of
+:eq:`rf-conditional-start` reduces the influence of broad directions.
+Indeed conjugating by :math:`D^{1/2}` gives eigenvalues
+:math:`1/(1+\lambda)` with :math:`\lambda\ge 0` from
+:math:`D^{-1/2}S D^{-1/2}`. Use zero scatter when either denominator
+vanishes. This is a working weight only. Light shared between windows,
+censoring and the group rule preclude interpreting it as a precision
+matrix for the fit.
+
+**Proof:** ``tests/theory/test_conditional_start.py::test_scatter_code``.
+**Code:** ``tests/unit/refine/study_conditional.py::_conditional``
+with the measured block supplied.
+
+A pooled start for narrow domains
+---------------------------------
+
+**Filter:** study only. For the undeformed phantom with zero intrinsic
+spread, group the indexed rotations around successive unused seeds within
+2 degrees modulo the Laue group. Align equivalents and use their projected
+mean. Use one rotation per group for the start only. This removes internal
+orientation contrast and can merge distinct variants. Keep all indexed
+positions. Use the phantom's known zero spread in the renderer. The final
+fit uses separate volume, mean and metric for every population, with no
+group restriction.
+
+Assign each recorded cell to the nearest predicted reciprocal vector of
+these groups, rejecting distances above 0.012 times that vector's length.
+Pool both branches and all rows. For each group take the cell readings
+:math:`y_i` and corrected counts :math:`w_i` of :eq:`rf-statistic` and
+the assigned crystal vectors :math:`b_i=B h_i`. Fit a common matrix
+:math:`A` by minimising :math:`\sum_i w_i\|y_i-A b_i\|^2`.
+Use its polar rotation as the unstrained reference. With fixed labels,
+
+.. math::
+    :label: rf-pooled-start
+
+    A G = \sum_i w_i y_i b_i^T,\qquad G = \sum_i w_i b_i b_i^T,
+    \qquad \delta^2 L[D,D] = 2\sum_i w_i\|D b_i\|^2 .
+
+**Proof:** ``tests/theory/test_pooled_start.py::test_normal`` (differentiate
+the squared cell residual). Thus positive-weight vectors spanning three
+dimensions suffice for uniqueness. In the ideal common-deformation case
+:math:`y_i=R S b_i` with positive symmetric stretch :math:`S`, the result
+is :math:`R S`, so its polar rotation is exactly :math:`R`.
+
+The study script ``tests/unit/refine/study_pooled.py`` implements an estimator.
+The gates are study choices. This is a statistic of recorded light, with
+no prediction of sub-frame positions. Frame rounding (:eq:`rf-omega-bound`),
+parallax, truncation, cell assignment, overlaps and variation within a
+group can bias it. Only the subsequent rendered fit models frame integration.
+
+Why avoid fitting volume at this stage? With the cut bounded and fixed
+means and intensive metrics, scaling all volumes scales all five predicted
+features. Let :math:`p` and :math:`y` be the stacked whitened predictions
+and readings. For nonzero :math:`p`, minimising :math:`\|v p-y\|^2` gives
+
+.. math::
+    :label: rf-start-scale
+
+    v_* = \max(0,p^T y / p^T p), \qquad
+    p=(1,b),\quad y=(1,0) \quad\Longrightarrow\quad v_* = 1/(1+b^2).
+
+**Proof:** ``tests/theory/test_pooled_start.py::test_profile`` (the derivative
+sums over coordinates, the second derivative is positive, and the volume
+scale is nonnegative). In the example a shift of two widths favours losing
+four fifths of the volume. A rotation can fix the shift, but the local
+derivative can badly mispredict the gain across frames (:eq:`rf-omega-saw`).
+
+**Measured:** on the 41 by 41 undeformed phantom, one main indexed population
+per occupied voxel, the median misorientation went from 0.1252 degrees
+to 0.0004 degrees after pooling. The free rendered fit after 50 steps
+(9 by 7 by 7 cells, relative window width 0.01, cut 1 bounded) gave
+0.0011 degrees and component rms strain errors of 7 to 30 microstrain.
+All 1257 true positions retained positive volume. The additional indexed
+position fitted zero volume. These are errors against truth at the iteration
+limit. The stopping test was still unmet and the covariance solve failed.
+
 Several slices
 --------------
 
