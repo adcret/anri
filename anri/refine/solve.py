@@ -16,16 +16,19 @@ from scipy import sparse
 
 from anri.fwd.render import _phase_jax, _row_arrays, window_origins
 from anri.maths.utils import float64
-from anri.refine import block, catalogue, rays, reading, recording
+from anri.refine import block, catalogue, precond, rays, reading, recording
 from anri.refine import map as refmap
 
 
-@jax.jit
-def _whiten(var: jax.Array, stats: jax.Array, centre: jax.Array, wcov: jax.Array) -> tuple:
+@partial(jax.jit, static_argnames="floor")
+def _whiten(var: jax.Array, stats: jax.Array, centre: jax.Array, wcov: jax.Array, floor: bool = True) -> tuple:
     counts = stats[:, 0]
     c0 = jnp.nanmedian(jnp.where(counts > 0, var[:, 0, 0] / jnp.where(counts > 0, counts, 1), jnp.nan))
     # With no recorded photons there is no empirical calibration of one count. Use unit count weight.
     c0 = jnp.where(jnp.isfinite(c0) & (c0 > 0), c0, 1.0)
+    if not floor:
+        # rf-box-cov's weights in use: no floor; a combination with no variance in the start's light gets weight zero.
+        c0 = jnp.zeros_like(c0)
     if len(stats) <= _SLAB:
         return _whiten_batch(var, centre, wcov, c0)
 
@@ -437,6 +440,7 @@ def refine_map(
     block_size: int = 4096, delay: int = 10, max_iter: int = 2000, chunks: Iterable | Callable[[], Iterable] | None = None,
     log: Callable | None = None, cache_bytes: int = 256 << 20, pair_bytes: int = 0, response: str = "rendered",
     return_linearisation: bool = False, rebuild_after: int = 0, probes: int = 0, bound_cut: bool = False,
+    preconditioner: str = "block",
 ) -> dict:  # fmt: skip
     """Refine one renderer node per indexed population against fixed window statistics.
 
@@ -522,7 +526,7 @@ def refine_map(
                                 max_outer=limit, initial_x=initial_x, initial_mean=initial_mean,
                                 initial_metric=initial_metric, cache_bytes=cache_bytes, pair_bytes=pair_bytes,
                                 response=response, return_linearisation=return_linearisation, probes=probes,
-                                bound_cut=bound_cut)[0]
+                                bound_cut=bound_cut, preconditioner=preconditioner)[0]
         if not rebuild_after:
             break
         record = {k: fit[k] for k in ("changes_sd", "chi2", "trials", "damping", "accepted", "rejected")}
@@ -566,7 +570,7 @@ def _fit_catalogue(
     initial_mean: ArrayLike | None = None, cache_bytes: int = 256 << 20, pair_bytes: int = 0, response: str = "rendered",
     deadline: float | None = None, return_linearisation: bool = False, initial_x: ArrayLike | None = None,
     initial_metric: ArrayLike | None = None, probes: int = 0, trace: Callable | None = None,
-    bound_cut: bool = False,
+    bound_cut: bool = False, preconditioner: str = "block", anneal: tuple = (), weights: str = "data",
 ) -> tuple:  # fmt: skip
     """Fit fixed windows. Also return the last linearisation for small-system uncertainty studies.
 
@@ -588,6 +592,8 @@ def _fit_catalogue(
         raise ValueError("pair_bytes must be a nonnegative integer")
     if response not in ("unit", "rendered"):
         raise ValueError("response must be rendered or unit")
+    if preconditioner not in ("block", "domain", "patch"):
+        raise ValueError("preconditioner must be block, domain or patch")
     exact = response == "rendered"
     with float64():
         plan = _render_plan(system, omega, dty, batch)
@@ -610,7 +616,29 @@ def _fit_catalogue(
         if stats is None or var is None or np.shape(stats) != (length, 5) or np.shape(var) != (length, 5, 5):
             raise ValueError("stats and var must match the fixed catalogue's windows")
         data = jnp.asarray(stats, jnp.float64)
-        w, feature_nulls, count_var = _whiten(jnp.asarray(var, jnp.float64), data, operator["centre"], operator["wcov"])
+        if weights not in ("data", "model"):
+            raise ValueError("weights must be 'data' or 'model'")
+        # base_var: the counting noise each stage's model terms are added to (the data's plug-in until the model's
+        # light replaces it below with weights="model").
+        base_var = raw_var = jnp.asarray(var, jnp.float64)
+
+        def model_variance(a: float, e: float) -> jax.Array:
+            # Experimental continuation through the weights: each window's model uncertainty from an orientation
+            # error a (rad) across the ring and a strain error e along it, for the first stages only.
+            t0 = data[:, 0]
+            ch = operator["centre"] / jnp.linalg.norm(operator["centre"], axis=1, keepdims=True)
+            radial = ch[:, :, None] * ch[:, None, :]
+            add = jnp.zeros_like(raw_var).at[:, 1:4, 1:4].set(
+                t0[:, None, None] ** 2 * (a**2 * (jnp.eye(3) - radial) + e**2 * radial))
+            cross = 2 * e**2 * t0[:, None] ** 2 * ch
+            return base_var + add.at[:, 4, 4].set(4 * e**2 * t0**2).at[:, 1:4, 4].set(cross).at[:, 4, 1:4].set(cross)
+
+        stage, stage_end = 0, 0
+        if anneal:
+            a0, e0, stage_end = anneal[0]
+            report(f"Weight continuation stage 1 of {len(anneal) + 1}: a {a0:g} rad, e {e0:g}, {stage_end} steps")
+            raw_var = model_variance(a0, e0)
+        w, feature_nulls, count_var = _whiten(raw_var, data, operator["centre"], operator["wcov"])
         metric = w.swapaxes(1, 2) @ w
         metric.block_until_ready()
         timings["reading"] = perf_counter() - begin
@@ -640,7 +668,8 @@ def _fit_catalogue(
         first_step = perf_counter()
         coefficients = 21 if exact else 6
         indices = refmap._pair_indices(system["nbr"], cache_bytes, chunk, coefficients, system.get("ptr"))
-        domains = None if indices is None else _domain_plan(system, indices, n, cache_bytes, coefficients)
+        domains = None if indices is None else _domain_plan(system, indices, n, cache_bytes, coefficients,
+                                                            np.asarray(entries["pos"]) if preconditioner == "patch" else None)
         if domains is not None:
             members, triangle, slots, tiles = domains
             members, triangle, tiles = jax.device_put((members, triangle, tiles))
@@ -677,6 +706,24 @@ def _fit_catalogue(
             del count_indices
             x = x.at[:, 0].set(volumes)
             report("Starting volumes from the count windows" if bool(ok) else "Count solve incomplete; starting at unit volume")
+        if weights == "model":
+            # rf-box-cov: the weights from the cells' expected light, the start's populations (indexed UBIs, starting
+            # volumes) rendered once at pixel level through the recording model, cut and group rule included, and
+            # fixed for the fit like the windows.
+            tick = perf_counter()
+            _, _, model_var = recording.deficit_statistics(
+                {**entries, "ubi": ubi, "density": x[:, 0]}, scan["hkls"], scan["f2"], omega, dty, geom,
+                shape, window, system, reach, cut, pixels, block_size=block_size, variance=True, **recording_options,
+            )
+            base_var = jnp.asarray(model_var, jnp.float64)
+            stage_var = base_var if not anneal else model_variance(*anneal[0][:2])
+            w, feature_nulls, count_var = _whiten(stage_var, data, operator["centre"], operator["wcov"], False)
+            metric = w.swapaxes(1, 2) @ w
+            dark = int(jnp.sum(base_var[:, 0, 0] <= 0))
+            ratio = np.nanmedian(np.where(np.asarray(var)[:, 0, 0] > 0, np.asarray(base_var[:, 0, 0])
+                                          / np.where(np.asarray(var)[:, 0, 0] > 0, np.asarray(var)[:, 0, 0], 1), np.nan))
+            report(f"Model weights from the start's light {perf_counter() - tick:.1f} s: {dark} of {length} windows "
+                   f"dark in the start (weight zero), median count variance model/data {ratio:.3g}")
         template_metric = anchor[:, 9:] if initial_metric is None else jnp.asarray(initial_metric)
         accepted, rejected = 0, 0
         chi2, trials, damping_history = [], [], []
@@ -727,6 +774,8 @@ def _fit_catalogue(
             spent[0] += render_seconds
             return u, a, op, deficit, missing, residual, objective
 
+        symbol: dict = {}
+
         def linearise(op: dict, a: jax.Array) -> tuple:
             if pair_indices is None:
                 cache = None
@@ -734,6 +783,12 @@ def _fit_catalogue(
             else:
                 cache = refmap._pair_cache(op, a, *pair_indices)
                 normal = refmap._cached_blocks(cache, metric, n, pair_indices[0].shape[1])
+                if preconditioner == "domain":
+                    # rf-domain-precond: rebuilt with each linearisation, since the blocks change with it.
+                    symbol["arrays"] = precond.plan(system, cache, metric, normal, pair_indices, {**ent, "ubi": refs},
+                                                    h, geo, log=report)
+            if preconditioner == "domain" and cache is None:
+                raise ValueError("the domain preconditioner needs the pair cache: raise cache_bytes")
             return cache, normal, *_preconditioner(normal, x)
 
         ubi, anchor, operator, loss, fraction, residual, objective = evaluate(x, state, initial=True)
@@ -744,6 +799,22 @@ def _fit_catalogue(
         mean_scale = jnp.zeros((n, 9), x.dtype)
         previous_strength = strength
         for step in range(1, max_outer + 1):
+            if anneal and stage < len(anneal) and step > stage_end:
+                stage += 1
+                if stage < len(anneal):
+                    a1, e1, length_ = anneal[stage]
+                    stage_end += length_
+                    stage_var = model_variance(a1, e1)
+                    report(f"Weight continuation stage {stage + 1} of {len(anneal) + 1}: a {a1:g} rad, e {e1:g}")
+                else:
+                    stage_var = base_var
+                    report(f"Weight continuation stage {stage + 1} of {len(anneal) + 1}: counting noise only")
+                w, feature_nulls, count_var = _whiten(stage_var, data, operator["centre"], operator["wcov"],
+                                                      weights == "data")
+                metric = w.swapaxes(1, 2) @ w
+                ubi, anchor, operator, loss, fraction, residual, objective = evaluate(x, state)
+                cache, normal, inverse, nulls, eigenvalues, weakest, mean_sd = linearise(operator, anchor)
+                strength, previous_strength, mean_scale = 0.01, 0.01, jnp.zeros((n, 9), x.dtype)
             damping_history.append(strength if exact else 0.)
             report(f"Outer {step} started at chi2 {objective:.9g}")
             begin = first_step if step == 1 else perf_counter()
@@ -767,12 +838,12 @@ def _fit_catalogue(
                 proposal, info = _solve_frozen(operator, anchor, metric, rhs, x, pcg_inverse, inner, chunk, delay,
                                                max_iter, damping)
             else:
-                if (step == 1 or exact) and domains is not None:
+                if (step == 1 or exact) and domains is not None and preconditioner != "domain":
                     ids, row, col = triangle
                     lower, scale = _domain_factor(cache, metric, members, slots, tiles, damping)
                     factors = (row, col, _inverse_blocks(lower, scale, ids))
                 proposal, info = _solve_cached(cache, metric, corrected, x, pcg_inverse, factors, inner, delay,
-                                               max_iter, damping)
+                                               max_iter, damping, symbol.get("arrays"))
             # rf-local-null: a population's locally undetermined directions are undetermined for the whole map,
             # carry no gain, and are moved only by the preconditioner. Keep each step in its own block's range.
             raw_direction = proposal - x
@@ -785,6 +856,15 @@ def _fit_catalogue(
             next_state, invalid, change, change_sd = _update_mean(proposal, state, inverse)
             if exact:
                 invalid &= proposal[:, 0] != 0
+                # Experimental: a population whose own step leaves the valid set (a tiny volume divides its
+                # intensive step) is held for this step, not allowed to void the whole map's step.
+                frozen = int(jax.device_get(invalid.sum()))
+                if frozen:
+                    direction = jnp.where(invalid[:, None], 0.0, direction)
+                    proposal = _intensive_step(x, direction, 1., template)
+                    next_state, invalid, change, change_sd = _update_mean(proposal, state, inverse)
+                    invalid &= proposal[:, 0] != 0
+                    report(f"Outer {step}: {frozen} populations held (their step leaves the valid set)")
             mean_step = next_state - state
             if censored or exact:
                 dv = jnp.abs(proposal[:, 0] - x[:, 0])
@@ -838,7 +918,8 @@ def _fit_catalogue(
                         candidate = evaluate(trial, next_state)
                     value = candidate[-1]
                     if trace is not None and np.isfinite(value):
-                        def linear(d: jax.Array, a: jax.Array = anchor, op: dict = operator, c: dict | None = cache) -> jax.Array:
+                        def linear(d: jax.Array, a: jax.Array = anchor, op: dict = operator, c: dict | None = cache,
+                                   w: jax.Array = w) -> jax.Array:
                             return _mv(w, refmap.forward(d, a, op, chunk) if c is None else refmap._cached_forward(d, c))
 
                         trace(_split_terms(trial, trial - x, raw_direction, direction, candidate, residual, objective, ubi,
@@ -890,6 +971,8 @@ def _fit_catalogue(
                 break
             # The returned operator and covariance use the accepted physical coordinates.
             cache, normal, inverse, nulls, eigenvalues, weakest, mean_sd = linearise(operator, anchor)
+            if small and anneal and stage < len(anneal):
+                small = False  # a continuation stage runs its steps; only the last stage may stop
             if small:
                 if not exact or strength == 0:
                     status = "converged"
@@ -964,7 +1047,8 @@ def _split_terms(trial: jax.Array, d: jax.Array, raw: jax.Array, projected: jax.
             "tried_step_G": float(jnp.linalg.norm(gd)), "x": np.asarray(trial), "objective": float(candidate[-1])}
 
 
-def _domain_plan(system: dict, indices: tuple, n: int, cap: int, coefficients: int = 6) -> tuple | None:
+def _domain_plan(system: dict, indices: tuple, n: int, cap: int, coefficients: int = 6,
+                 pos: np.ndarray | None = None) -> tuple | None:
     """Group populations joined by coincident catalogue windows, splitting large components for storage."""
     cap -= 8 * (coefficients * indices[0].size + 2 * len(system["centre"]))
     if cap < 8 * 32 * 33:  # smallest coupled factor and its column scales
@@ -984,7 +1068,14 @@ def _domain_plan(system: dict, indices: tuple, n: int, cap: int, coefficients: i
     # In a split component each population still gets its own 16 coordinates.
     first = np.r_[0, np.cumsum(sizes[:-1])]
     start = np.r_[0, np.cumsum(((sizes + width - 1) // width)[:-1])]
-    order = np.argsort(labels, kind="stable")
+    if pos is None:
+        order = np.argsort(labels, kind="stable")
+    else:
+        # Compact square patches of about `width` voxels each, in place of runs of consecutive populations.
+        side = max(1, int(np.sqrt(width)))
+        ij = np.stack([np.unique(np.round(pos[:, a], 6), return_inverse=True)[1] for a in (0, 1)], axis=1)
+        patch = (ij[:, 0] // side) * (ij[:, 1].max() // side + 1) + ij[:, 1] // side
+        order = np.lexsort((ij[:, 1] % side, ij[:, 0] % side, patch, labels))
     rank = np.empty(n, np.int32)
     rank[order] = np.arange(n) - first[labels[order]]
     group = start[labels] + rank // width
@@ -1090,6 +1181,7 @@ def _solve_cached(
     delay: int,
     max_iter: int,
     damping: tuple | None = None,
+    symbol: dict | None = None,
 ) -> tuple:
     def forward(v: jax.Array) -> jax.Array:
         return refmap._cached_forward(v, cache)
@@ -1103,6 +1195,8 @@ def _solve_cached(
     free = True if damping is None else (x[:, :1] > 0) | (rhs[:, :1] > 0)
 
     def precondition(r: jax.Array) -> jax.Array:
+        if symbol is not None:
+            return free * precond.apply(r, symbol)
         return free * (_mv(inverse, r) if factors is None else _apply_domains(r, factors))
 
     def normal(v: jax.Array) -> jax.Array:

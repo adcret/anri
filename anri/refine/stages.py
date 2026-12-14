@@ -210,7 +210,8 @@ def refine(
     populations: str, sparse: str, out: str | None = None, *, rel_width: float | None = None,
     reach: float = 6, merge: float = 0.25, tolerance: float | None = None, epsilon: float = 0.1,
     max_outer: int = 50, rebuild_after: int = 0, min_mass: float = 1e-7, etacut: float = 0.2, cut: float = 0,
-    pixels_in_spot: int = 1, bound_cut: bool = False, response: str = "rendered", batch: int = 1024, chunk: int = 256,
+    pixels_in_spot: int = 1, bound_cut: bool = False, response: str = "rendered", preconditioner: str = "block",
+    batch: int = 1024, chunk: int = 256,
     block_size: int = 4096, sparse_chunk: int = 32768, cache_bytes: int = 256 << 20, pair_bytes: int = 0,
     delay: int = 10, max_iter: int = 2000,
     window: tuple = (3, 7, 7), intensity_scale: float = 1.0, dense_bytes: int = 256 << 20,
@@ -250,6 +251,9 @@ def refine(
         The default adds a model estimate of missing light.
     response
         Rendered tangent ("rendered") or unit-slope comparison ("unit").
+    preconditioner
+        Conjugate-gradient preconditioner: one block per population or tile ("block"), or each domain's symbol
+        (:eq:`rf-domain-precond`, "domain"), which needs the pair cache. Either gives the same solution.
     batch, chunk, block_size
         Sources per render batch, windows per operator chunk, cells per reading block.
     sparse_chunk
@@ -409,6 +413,7 @@ def refine(
         pair_bytes=pair_bytes,
         response=response,
         bound_cut=bound_cut,
+        preconditioner=preconditioner,
         probes=probes,
         log=log,
         return_linearisation=True,

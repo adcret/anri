@@ -2490,6 +2490,121 @@ similarity, two blocks of 2, symbolic; the congruence to :math:`\operatorname{di
 \matr{K}^T\matr{K})` and the determinant identity, :math:`\matr{K}` 2 × 2 symbolic; the block Gershgorin bound on an
 exact rational example of three blocks).
 
+**The domain's symbol as a preconditioner.** What a block leaves, the tomography and the weak combinations, is the
+part of the normal operator that does not change from voxel to voxel within a domain, and that part is diagonal in
+frequency. In one domain (:eq:`rf-split`) on the voxel grid, of spacing :math:`\Delta x`, take every population to
+have the same reference and the same weights, population :math:`p` at :math:`\vec{x}_p`. In branch :math:`h` (one
+reflection at one omega), whose dty axis is the in-plane unit vector :math:`\hat{\vec{n}}_h`, row :math:`r` at
+:math:`y_r = r\,\Delta y` weights :math:`p`'s light by the beam :math:`a(y_r - \vec{x}_p\cdot\hat{\vec{n}}_h)`, so the
+branch couples :math:`p` and :math:`q` by :math:`\sum_r a(y_r - \vec{x}_p\cdot\hat{\vec{n}}_h)\,a(y_r -
+\vec{x}_q\cdot\hat{\vec{n}}_h)\,\tilde{\matr{G}}_h`. Averaged over where the rows fall (their phase, uniform over one
+step), that row sum is :math:`B(\vec{d}\cdot\hat{\vec{n}}_h)`, :math:`\vec{d} = \vec{x}_p - \vec{x}_q`, with
+:math:`B(\delta) = \Delta y^{-1}\int a(s)\,a(s + \delta)\,ds`. Write :math:`\matr{G}_h = B(0)\tilde{\matr{G}}_h`, the
+population's own block from branch :math:`h`, so that :math:`\matr{A}_{pp} = \sum_h\matr{G}_h`, and
+:math:`\matr{W}(\theta)` for their density per radian of the angle :math:`\theta` of :math:`\hat{\vec{n}}_h`, taken
+modulo :math:`\pi` (a ray and its reverse are one ray). With the sum over the domain's voxels replaced by an integral,
+:math:`\Delta x^2` per voxel,
+
+.. math::
+    :label: rf-domain-symbol
+
+    \matr{A}_{pq} = \sum_h \frac{B(\vec{d}\cdot\hat{\vec{n}}_h)}{B(0)}\,\matr{G}_h, \qquad
+    \matr{S}(\vec{k}) = \frac{1}{\Delta x^2}\int \matr{A}(\vec{d})\,e^{-i\vec{k}\cdot\vec{d}}\,d^2\vec{d}
+    = \frac{2\pi}{|\vec{k}|\,\Delta x^2}\,\frac{\hat{B}(|\vec{k}|)}{B(0)}\,\matr{W}(\theta_{\vec{k}}),
+    \qquad
+    \frac{\hat{B}(u)}{B(0)} = 2\sqrt{\pi}\,\sigma\,e^{-\sigma^2u^2},
+    \qquad
+    \frac{\Delta x^2}{4\pi^2}\int \matr{S}(\vec{k})\,d^2\vec{k} = \matr{A}_{pp},
+
+with :math:`\theta_{\vec{k}}` the direction of :math:`\vec{k}`, and the third for a Gaussian beam of SD :math:`\sigma`.
+A branch sees only the frequencies along its own dty axis (the Fourier slice): with :math:`\hat{\vec{t}} \perp
+\hat{\vec{n}}` along the ray, :math:`\int B(\vec{d}\cdot\hat{\vec{n}})\,e^{-i\vec{k}\cdot\vec{d}}\,d^2\vec{d} =
+\hat{B}(\vec{k}\cdot\hat{\vec{n}})\,2\pi\,\delta(\vec{k}\cdot\hat{\vec{t}})`, and :math:`\int_0^\pi
+f(\theta)\,\delta(|\vec{k}|\sin(\theta - \theta_{\vec{k}}))\,d\theta = f(\theta_{\vec{k}})/|\vec{k}|`. The last
+identity says that the symbol's mean over all frequencies is the population's own block: one operator, seen once per
+voxel and once per frequency. :eq:`rf-cost`'s :math:`T(k)^2/|\vec{k}|` is the scalar case, :math:`T(k)^2 =
+e^{-\sigma^2k^2}`. The weak combinations are in :math:`\matr{W}(\theta_{\vec{k}})`: its blocks along
+:math:`\hat{\vec{\xi}}`, the ray at :math:`\theta_{\vec{k}}`, carry :math:`\sin^2\theta` and :math:`\sin^4\theta`
+(:eq:`rf-split-precond`), and :math:`\matr{S}(\vec{k})^{-1}` divides them out at each frequency, together with the
+ramp.
+
+**Proof:** ``tests/theory/test_refiner.py::test_domain_symbol`` (the Fourier slice of one branch; the delta's
+reduction by substitution; :math:`B` and :math:`\hat{B}` for a Gaussian beam; the mean over frequencies, symbolic).
+
+**Measured:** the block preconditioner leaves these directions slow. On the undeformed phantom (41 × 41 voxels of
+1.9 µm, beam FWHM one dty step, 17 rings with :math:`\sin\theta` from 0.061 to 0.244), from the true map, with 45
+blocks of up to 32 populations, the Lanczos values of the preconditioned operator after 1500 conjugate-gradient steps
+span 1.7 × 10\ :sup:`-5` to 8.7, :math:`\kappa \ge 5 \times 10^5` and still rising, within :eq:`rf-cost`'s
+:math:`(n/2)\,T^{-2}\sin^{-4}\theta` estimate; 2000 steps did not reach :eq:`rf-stop`. The slowest Ritz vectors
+alternate from voxel to voxel (neighbouring voxels' values correlate by -0.45 to -0.57 in the volume, the first moments
+and the metric alike): the high frequencies, where :math:`T^2/|\vec{k}|` is smallest.
+
+So precondition each domain by its symbol's inverse, in the population blocks' units. With :math:`\bar{\matr{A}}` the
+domain's mean :math:`\matr{A}_{pp}`, :math:`\matr{P}` placing the domain's populations on a periodic grid of
+:math:`N \times N` voxels that holds the domain twice over in each direction, and :math:`\mathcal{F}` that grid's
+unitary discrete Fourier transform,
+
+.. math::
+    :label: rf-domain-precond
+
+    \matr{M} = \matr{A}_{\text{b}}^{-1/2}\bar{\matr{A}}^{1/2}\,\matr{P}^T\mathcal{F}^{*}\,\matr{S}^{-1}
+    \mathcal{F}\,\matr{P}\,\bar{\matr{A}}^{1/2}\matr{A}_{\text{b}}^{-1/2};
+    \qquad
+    \matr{A} = \matr{\Lambda}^T\mathcal{C}\matr{\Lambda},\ \
+    \matr{\Lambda}_p = \bar{\matr{A}}^{-1/2}\matr{A}_{pp}^{1/2},\ \ \matr{P} = \matr{I}
+    \ \Rightarrow\ \matr{M}\matr{A} = \matr{I};
+    \qquad
+    \matr{A} = \matr{\Lambda}^T(\mathcal{C} + \matr{E})\matr{\Lambda}
+    \ \Rightarrow\ \operatorname{eig}(\matr{M}\matr{A}) \subset [1 - \delta,\ 1 + \delta],\ \
+    \delta = \|\mathcal{C}^{-1/2}\matr{E}\,\mathcal{C}^{-1/2}\|,\ \ \kappa \le \frac{1 + \delta}{1 - \delta},
+
+with :math:`\mathcal{C} = \mathcal{F}^{*}\matr{S}\mathcal{F}` the circulant whose symbol is :math:`\matr{S}` at the
+grid's frequencies. :math:`\matr{M}` is symmetric positive definite: a congruence of :math:`\matr{S}^{-1}`, positive
+definite at every frequency, by an injective map (two populations of one voxel in one domain go to separate copies of
+the grid). Where :math:`\matr{S} = \bar{\matr{A}}` at every frequency, no coupling at all, :math:`\matr{M} =
+\matr{A}_{\text{b}}^{-1}`: :eq:`rf-block-precond` is this preconditioner without the domain. The first implication:
+:math:`\matr{\Lambda}_p^T\bar{\matr{A}}\matr{\Lambda}_p = \matr{A}_{pp}`, so each population's own scales and
+correlations still drop out, as in :eq:`rf-block-precond`, and what is left to the symbol is the coupling within the
+domain. The second: :math:`\matr{M}\matr{A}` is similar to :math:`\matr{I} + \mathcal{C}^{-1/2}\matr{E}\,
+\mathcal{C}^{-1/2}`.
+
+:math:`\matr{E}` holds everything the symbol leaves out: the domain's edges (:math:`\matr{P} \ne \matr{I}`: rays end
+at the grain's boundary, and the grid's period is not the sample's), the weights' variation beyond the scaling
+:math:`\matr{\Lambda}` (absorption, the cut, populations whose blocks differ in shape, not only in size), the discrete
+angles (:math:`\matr{W}` is a sum of point masses, not a density), light shared with other domains' boxes, the rows'
+phase, and orientation varying within the domain. :math:`\delta` is not bounded here in closed form; it is measured.
+A domain of width :math:`L` couples voxels at most :math:`L` apart, so its operator's symbol varies only over
+:math:`2\pi/L` in frequency (the transform of a function of support :math:`L`), and at radius :math:`|\vec{k}|` over
+angles :math:`2\pi/(L|\vec{k}|)`: :math:`\matr{W}` is pooled over that angle about :math:`\theta_{\vec{k}}` (over
+all angles at :math:`\vec{k} = 0`, where :math:`|\vec{k}|` is taken as half the first nonzero grid frequency). Pooled
+more finely, a bin holds too few branches to span the 16 unknowns, and the directions it misses are left to the
+ridge below: on the phantom, pooling over the grid's :math:`2\pi/(N\Delta x|\vec{k}|)` instead gave
+:math:`\lambda_{\max}(\matr{M}\matr{A}) = 5 \times 10^6`. A
+pooled :math:`\matr{W}` is a sum of positive semidefinite blocks; where it is singular (no branch near
+:math:`\theta_{\vec{k}}` sees a direction), :math:`10^{-6}\bar{\matr{A}}` is added, which keeps
+:math:`\matr{S}` positive definite. None of these choices changes the solution. :math:`\matr{M}` only sets how fast
+the iteration converges, and the solve still runs to :eq:`rf-stop`'s tolerance, so it is not a filter (:eq:`rf-cost`'s
+**Filter** paragraph). Any partition of the populations into domains gives a positive definite :math:`\matr{M}`;
+only :math:`\delta` depends on it. The partition used joins populations of neighbouring voxels whose reference
+orientations differ by less than a threshold (1°, without reducing by the crystal's symmetry, so that a population
+and a symmetric equivalent of it stay apart). It is not :eq:`rf-split`'s domain, which wide boxes join across grains.
+A domain whose orientation varies (a deformed grain) gets a larger :math:`\delta`. For the beam's profile (a flat top
+of width :math:`w`, blurred by a Gaussian of SD :math:`\sigma_b`, over the voxel's width :math:`\Delta x`), the
+symbol takes the Gaussian of the same variance, :math:`\sigma^2 = \sigma_b^2 + (w^2 + \Delta x^2)/12`; the
+difference is in :math:`\matr{E}`.
+
+One application costs, per domain, a Fourier transform and its inverse of 16 fields on :math:`N^2` voxels and a 16 ×
+16 product per frequency, and stores :math:`\matr{S}^{-1}`, 136 numbers per frequency. That is small beside one
+product with :math:`\matr{A}` while :math:`N` stays near twice the grain's width; a grain 300 voxels wide on
+:math:`N = 1024` stores :math:`1.4 \times 10^8` numbers.
+
+**Proof:** ``tests/theory/test_refiner.py::test_domain_precond`` (:math:`\matr{\Lambda}_p^T\bar{\matr{A}}
+\matr{\Lambda}_p = \matr{A}_{pp}`, and :math:`\matr{M}\matr{A} = \matr{I}`, with noncommuting symbols; the reduction to
+:math:`\matr{A}_{\text{b}}^{-1}`; the similarity to :math:`\matr{I} + \mathcal{C}^{-1/2}\matr{E}\mathcal{C}^{-1/2}`
+and the eigenvalue interval, 2 × 2 symbolic).
+
+**Code:** :func:`anri.refine.precond.domain_symbol`, :func:`anri.refine.precond.apply`.
+
 **When the solve has converged.** The solve minimises :math:`\chi^2(\vec{Y}) = (\matr{G}\vec{Y} -
 \vec{T})^T\matr{W}(\matr{G}\vec{Y} - \vec{T})` with symmetric positive definite weights :math:`\matr{W}`, by conjugate
 gradients on :math:`\matr{A}\vec{Y} = \matr{G}^T\matr{W}\vec{T}`, :math:`\matr{A} = \matr{G}^T\matr{W}\matr{G}` (the

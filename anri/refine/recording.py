@@ -103,36 +103,48 @@ def cut_bound(system: dict, scan: dict, geom: dict, reach: float) -> np.ndarray:
     return result
 
 
-@partial(jax.jit, static_argnames=("cut", "pixels_in_spot"))
+@partial(jax.jit, static_argnames=("cut", "pixels_in_spot", "variance"))
 def _read_losses(cells: jax.Array, light: jax.Array, geom: dict, grid: tuple, reach2: float,
-                 cut: float, pixels_in_spot: int) -> jax.Array:  # fmt: skip
-    """Accumulate the missing five features and complete model count in the same fixed windows."""
+                 cut: float, pixels_in_spot: int, variance: bool = False) -> jax.Array:  # fmt: skip
+    """Accumulate the missing five features and complete model count in the same fixed windows.
+
+    With ``variance``, also the 15 upper-triangle terms of each window's statistics' variance at this light,
+    sum_p F_kp F_lp Var(r_p) (:eq:`rf-box-cov` with C diagonal, Var(r_p) from :eq:`rec-expected`).
+    """
     coords, scale = cells[:3], cells[3]
     if "spatial" in geom:
         slow, fast = coords[:2].astype(jnp.int32)
         dx, dy = geom["spatial"]
         coords = coords.at[0].add(dy[slow, fast]).at[1].add(dx[slow, fast])
     lam = light[:, 2, 2]
-    recorded, _ = recorded_moments(light, cut, pixels_in_spot)
+    recorded, spread = recorded_moments(light, cut, pixels_in_spot)
     lost = reading._read_block(jnp.vstack((coords, (lam - recorded) * scale, lam)), geom, grid, reach2)
     full = reading._read_block(jnp.vstack((coords, lam * scale, lam)), geom, grid, reach2)
-    return jnp.column_stack((lost[:, :5], full[:, 0]))
+    columns = (lost[:, :5], full[:, 0:1])
+    if variance:
+        # One unit-count reading of sd * scale gives (phi * u * sd)^2 f f^T per cell: u^2 Var(r_p) in the window.
+        sd = jnp.sqrt(jnp.maximum(spread, 0))
+        noise = reading._read_block(jnp.vstack((coords, sd * scale, (sd > 0).astype(lam.dtype))), geom, grid, reach2)
+        columns += (noise[:, 5:20],)
+    return jnp.concatenate(columns, axis=1)
 
 
-@partial(jax.jit, static_argnames=("shape", "size", "cut", "pixels_in_spot"))
+@partial(jax.jit, static_argnames=("shape", "size", "cut", "pixels_in_spot", "variance"))
 def _read_slice(key: jax.Array, light: jax.Array, cells: jax.Array, start: jax.Array, geom: dict, grid: tuple,
-                reach2: float, shape: tuple, size: int, cut: float, pixels_in_spot: int) -> jax.Array:  # fmt: skip
+                reach2: float, shape: tuple, size: int, cut: float, pixels_in_spot: int,
+                variance: bool = False) -> jax.Array:  # fmt: skip
     """:func:`_read_losses` of the cells start to start + size of a chunk sorted by key, gathered on the device."""
     patches = sorted_neighbourhoods(key, light, start + jnp.arange(size), shape)
     coords = jax.lax.dynamic_slice(cells, (jnp.zeros_like(start), start), (cells.shape[0], size))
-    return _read_losses(coords, patches, geom, grid, reach2, cut, pixels_in_spot)
+    return _read_losses(coords, patches, geom, grid, reach2, cut, pixels_in_spot, variance)
 
 
-@partial(jax.jit, static_argnames="cut")
-def _single_pixels(block: jax.Array, geom: dict, grid: tuple, reach2: float, cut: float) -> jax.Array:
+@partial(jax.jit, static_argnames=("cut", "variance"))
+def _single_pixels(block: jax.Array, geom: dict, grid: tuple, reach2: float, cut: float,
+                   variance: bool = False) -> jax.Array:  # fmt: skip
     """Read a cut using only the central pixel."""
     light = jnp.broadcast_to(block[4, :, None, None], (block.shape[1], 5, 5))
-    return _read_losses(block[:4], light, geom, grid, reach2, cut, 1)
+    return _read_losses(block[:4], light, geom, grid, reach2, cut, 1, variance)
 
 
 def _chunk_arrays(frame: np.ndarray, pixel: np.ndarray, light: np.ndarray, cells: tuple, shape: tuple,
@@ -281,9 +293,13 @@ def deficit_statistics(
     geom: dict, det_shape: tuple[int, int], window: tuple[int, int, int], system: dict, reach: float = 6, cut: float = 0,
     pixels_in_spot: int = 1, *, batch: int = 2**14, block_size: int = 4096, min_value: float = 0.0,
     transmission: np.ndarray | None = None, monitor_scale: np.ndarray | None = None, mask: np.ndarray | None = None,
-    max_frames: int | None = None, frames_per_render: int | None = 240,
-) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
+    max_frames: int | None = None, frames_per_render: int | None = 240, variance: bool = False,
+) -> tuple:  # fmt: skip
     """Return expected missing statistics [windows, 5] and the missing fraction per window.
+
+    With ``variance`` a third output [windows, 5, 5] holds each window's statistics' variance at the rendered light,
+    the cells' recorded variances (:eq:`rec-expected`, cut and group rule included) summed with the windows' weights:
+    the per-box weights in use of :eq:`rf-box-cov`, evaluated at these entries' light rather than at the data.
 
     Add the first result to the recorded statistics before applying their whitener. The fraction
     uses the complete rendered light in the same truncated row/branch window, with zero returned
@@ -321,8 +337,10 @@ def deficit_statistics(
         raise ValueError("reach must be finite and nonnegative")
     deficit = np.zeros((len(rows), 5), np.float64)
     share = np.zeros(len(rows), np.float64)
-    if not len(rows) or (cut < 1 and pixels_in_spot == 1):
-        return deficit, share
+    var = np.zeros((len(rows), 5, 5), np.float64)
+    done = (deficit, share, var) if variance else (deficit, share)
+    if not len(rows) or (cut < 1 and pixels_in_spot == 1 and not variance):
+        return done
 
     if isinstance(entries, dict):
         phases = [(entries, hkls, f2)]
@@ -392,20 +410,24 @@ def deficit_statistics(
                 cells = (slow, fast, omega[r, frame], scale)
                 if pixels_in_spot == 1:
                     for part in reading._cell_blocks([(r, (*cells, lam))], size):
-                        reading._add_partial(stack, _single_pixels(part, geo, grid, reach**2, cut))
+                        reading._add_partial(stack, _single_pixels(part, geo, grid, reach**2, cut, variance))
                     continue
                 key, light, at = _chunk_arrays(frame, pixel, lam, cells, det_shape, size)
                 for start in range(0, len(lam), size):
                     reading._add_partial(stack, _read_slice(key, light, at, jnp.int32(start), geo, grid, reach**2,
-                                                            tuple(det_shape), size, cut, pixels_in_spot))  # fmt: skip
+                                                            tuple(det_shape), size, cut, pixels_in_spot,
+                                                            variance))  # fmt: skip
                 del frame, pixel, lam, slow, fast, cells, key, light, at
             if not stack:
                 return
             sums = np.asarray(reading._total(stack))[: b - a]
             deficit[a:b] = sums[:, :5]
             np.divide(sums[:, 0], sums[:, 5], out=share[a:b], where=sums[:, 5] > 0)
+            if variance:
+                i, j = reading._UPPER
+                var[a:b, i, j] = var[a:b, j, i] = sums[:, 6:21]
 
         for r, (a, b) in enumerate(zip(bounds[:-1], bounds[1:])):
             if a < b:
                 read_row(r, int(a), int(b))
-    return deficit, share
+    return done
