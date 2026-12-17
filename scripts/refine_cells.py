@@ -162,7 +162,7 @@ def _prepare(root: Path, n: int, command: str) -> None:
 
 
 _LIGHT = np.dtype([("frame", "i4"), ("pixel", "i4"), ("mean", "f8")])
-_BLOCK = 180
+_BLOCK = 18
 
 
 def _spool(p: dict, row: int, cap: int, folder: Path, log: Callable) -> dict:
@@ -251,8 +251,13 @@ def _render(root: Path, rows: str | None, command: str) -> None:
         dest = root / f"prepare_render_{row:04d}-{row:04d}.h5"
         if dest.exists():
             old = provenance.read_provenance(str(dest))
-            if old["source_id"] != p["prov"]["id"] or old["resolved"]["first_row"] != row:
-                raise ValueError(f"{dest} from another scan")
+            if (
+                old["stage"] != "render"
+                or old["source_id"] != p["prov"]["id"]
+                or old["resolved"] != {"first_row": row, "last_row": row}
+                or any(old["options"].get(k) != v for k, v in opts.items() if k != "record_block")
+            ):
+                raise ValueError(f"{dest} has a different source, row or recording model")
             _log(f"row {row} already written")
             continue
         log, lines = provenance.recorder(_log)
@@ -327,7 +332,7 @@ def _index(root: Path, command: str) -> None:
         per_voxel=16,
         max_iter=256,
         mask="disc",
-        beam=1.0,
+        beam=_PITCH,
         absorption=False,
         block_gb=0.4,
         censor=censor,

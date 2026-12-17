@@ -18,7 +18,10 @@ kernels, whole motion-integrated frames, the same merge and the same Poisson key
 the simulator. Sparse batches go to temporary files by frame before the readout, so all
 contributors to one pixel meet before counting and segmentation. A row is published
 only when complete. The second render command includes the other rows. Use a new directory
-when changing the input or settings.
+when changing the input or settings. Allow at least 40 GB of fast local scratch
+per concurrent render in addition to the scan. The central row alone spooled over
+35 GiB of light. Readout merges 18 frames at a time to limit host memory.
+Changing this block length leaves the absolute frame and photon keys unchanged.
 
 ## What to check
 

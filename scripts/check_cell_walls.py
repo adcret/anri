@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -180,4 +180,9 @@ def _run(simulation: str, estimates: str, destination: str) -> None:
 
 
 if __name__ == "__main__":
-    _run(*sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("simulation", help="reference truth.npz")
+    parser.add_argument("estimates", help="NPZ with grid and indexed or refined rotations")
+    parser.add_argument("destination", help="prefix for new JSON and NPZ score files")
+    args = parser.parse_args()
+    _run(args.simulation, args.estimates, args.destination)
