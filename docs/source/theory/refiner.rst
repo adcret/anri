@@ -13,7 +13,7 @@ or a bound computed from the geometry and the data. Where no bound can exist, th
 
 *Cell* means, as in :doc:`recording`, one pixel in one frame of one dty row.
 
-It builds on :doc:`robustness`, whose lemmas it uses: a wrong weight never biases a fit (:eq:`ref-bias`), symmetry
+It builds on :doc:`robustness`, whose lemmas it uses: a fixed weight leaves the linear fit unbiased at an exact mean (:eq:`ref-bias`, :eq:`rf-weight-score`), symmetry
 protects a separated location (:eq:`ref-symmetric`), a spread moves a mean at second order (:eq:`ref-spread-mean`),
 light beyond a region is bounded by its variance (:eq:`ref-tail`), and splitting merged light by shape is
 bias-dominated (:eq:`ref-split`), which is why this refiner never does it.
@@ -113,12 +113,42 @@ By (A2), for every reflection and whatever :math:`\mu_k`,
 **Proof:** ``tests/theory/test_refiner.py::test_photon_moments_linear`` (linearity of the integral; any number of
 sub-volumes, symbolic).
 
-These are the quantities a shape-free refiner determines: 1 + 9 + 6 numbers per population (45 more with the second
-moments). They are defined by the sample alone. The mean deformation is :math:`\matr{Y}^{(1)}/V`. The mean of
+The count, first moment and metric give :math:`1+9+6=16` unknowns per population. Including
+all observable second moments instead gives at most :math:`1+9+36=46`. Their definition needs
+only the sample. The mean deformation is :math:`\matr{Y}^{(1)}/V`. The mean of
 :math:`\matr{F}^T\matr{F}`, :math:`\matr{Y}^C/V`, is the population's mean metric: its strain, exactly, whatever its
 rotations (:eq:`rf-invariant`). The spread is :math:`\matr{Y}^{(2)}/V - (\matr{Y}^{(1)}/V)^{\otimes 2}`. Turning
 these into a mean rotation and a mean strain is a separate, exact step with its own second-order terms
 (:eq:`ref-spread-mean`); it is not part of the fit.
+
+**The rank of the second moments.** Write :math:`T_{ap,bq}=\int F_{ap}F_{bq}\,d\mu`,
+a symmetric matrix on the nine entries of :math:`\matr F`, with 45 independent entries.
+Each photon gives the same reflection on both sides of the outer product. For an ideal
+isolated population, let :math:`\mathcal P` take these moments to the six components of
+:math:`\int(\matr F\vec g_0)(\matr F\vec g_0)^T d\mu` for each available reflection.
+With :math:`r=\dim\operatorname{span}\{\vec g_0\vec g_0^T\}`,
+
+.. math::
+    :label: rf-second-rank
+
+    (\mathcal P T)_{ab}(\vec g_0)=\sum_{pq} S_{ab,pq}\,g_{0p}g_{0q},\qquad
+    S_{ab,pq}=\tfrac12(T_{ap,bq}+T_{aq,bp}),\qquad
+    \operatorname{rank}\mathcal P=6r,\quad Y^C_{pq}=\sum_a S_{aa,pq}.
+
+The product :math:`g_{0p}g_{0q}` is symmetric. Interchanging the two pairs in :math:`T`
+shows that :math:`S` is symmetric also in :math:`a,b`. Every such array occurs in the
+linear span by setting :math:`T_{ap,bq}=S_{ab,pq}`. Each of the six output components
+thus has a separate rank-:math:`r` design. For :math:`r=6`, the kernel consists exactly
+of arrays antisymmetric in both :math:`a,b` and :math:`p,q`. There are nine, one for
+each pair of unequal output axes and unequal input axes, independently exchanging the two
+products in a two-by-two minor. Even a positive definite covariance permits small
+perturbations in these directions. The trace recovers the six metric components, leaving
+only 30 further components. Replacing raw with central moments subtracts a known product
+at fixed count and mean. Beam overlap, the instrument and missing directions can reduce
+the rank further. This count gives no guarantee of resolution on a scan.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_second_rank`` (expand the measured
+products before integrating, exhibit the kernel and check the joint ranks over the rationals).
 
 The statistics
 --------------
@@ -645,6 +675,190 @@ and :math:`|e^{it} - 1| = 2|\sin(t/2)| \le |t|`; the rotation's second order; th
 **Measured:** on the cell bed (0.125° frames, an instrument-limited kernel), the truth's first-moment misfit along
 :math:`\hat{\vec{z}}\times\vec{c}` fell from 110 to 24 with the binning offset at each source's true omega, against a
 counting noise of about 25, and nothing else changed; the offsets' rms was 0.0362°, :math:`h/\sqrt{12}` = 0.0361°.
+
+**The offset moves with the mean.** :eq:`rf-omega-saw` takes :math:`\bar x` at the current mean, and the model at
+that mean is linear in the moments. But :math:`\bar x` is itself the population's mean omega, which the fit moves, and
+:math:`\operatorname{E}[u]` changes with it at first order. With the floor's Gaussian alone (:math:`\chi_q = 1`), the
+recorded mean omega :math:`M(\bar x) = \bar x - \operatorname{E}[u](\bar x)` has slope
+
+.. math::
+    :label: rf-omega-slope
+
+    M'(\bar x) = 1 - \kappa(\bar x), \qquad
+    \kappa = \frac{d\operatorname{E}[u]}{d\bar x} = 2\sum_{k \ge 1}(-1)^{k+1}e^{-2\pi^2k^2v_{\text{lo}}/h^2}
+    \cos\frac{2\pi k\bar x}{h} = \frac{\operatorname{Cov}(\omega, u)}{v_{\text{lo}}}, \qquad
+    1 - \kappa = h\sum_n \varphi_{v_{\text{lo}}}\big(\bar x - (n + \tfrac{1}{2})h\big) \ge 0,
+
+:math:`\kappa` being :eq:`rf-bin-cov`'s, by Stein's identity. The slope is :math:`h` times the light's density at the
+frames' edges: 1 for light wider than a frame, nearly 0 for light narrower than a frame and away from an edge, where
+the recorded mean is the frame's centre wherever the mean sits in the frame.
+
+**Proof:** ``tests/theory/test_refiner.py::test_omega_slope`` (differentiate the series, Stein's identity and the
+periodised Gaussian's Fourier coefficients), ``tests/theory/test_refiner.py::test_omega_slope_code`` (the series
+against the density at the edges).
+
+**Code:** :func:`anri.refine.boxes.binning_moments` (:math:`\kappa`).
+
+**Truncation of the frame series.** For :math:`\alpha=2\pi^2 v/h^2`, after :math:`K` harmonics put
+:math:`m=K+1`. The mean in units of :math:`h`, second moment in units of :math:`h^2`, slope and their
+first derivatives in :math:`\bar x/h,v/h^2` have tails bounded by :math:`4\pi^2` times
+
+.. math::
+    :label: rf-frame-tail
+
+    \sum_{j\ge m}j^2e^{-\alpha j^2}
+       \le \frac{m^2e^{-\alpha m^2}}{1-r},\qquad
+    r=(1+1/m)^2 e^{-\alpha(2m+1)}<1 .
+
+Successive terms have ratio at most :math:`r`. The private iteration uses :math:`K=64` and requires
+:math:`\alpha m^2\ge64` at each crossing, making the scaled tail smaller than a double precision ulp at
+one. The variance follows by subtracting the squared mean. The bound concerns truncation only.
+The Fourier series integrate over complete frames on a uniform grid. In this experiment dty is constant
+within each row and the beam is evaluated at the mean crossing as in :eq:`rf-mean-omega`. Moving rows
+and irregular frame widths are outside this iteration's domain.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_frame_tail`` (coefficient derivatives, geometric
+majorant and its value at the limiting floor).
+
+**Which moves change the offset.** Work in radians. At a simple Ewald crossing let :math:`\vec{a} =
+\matr{R}_A^T\hat{\vec{z}}`, :math:`\vec{t} = \vec{a}\times\vec{g}` and :math:`\vec{b} =
+\matr{R}(\omega)^T\vec{k}_{\rm in}+\vec{g}`, the outgoing wavevector in the sample frame. Differentiate
+:eq:`dif-ewald`, using :eq:`frm-reduce`. Both the vector and the angle move. Write :math:`T_u` for a turn about
+:math:`\vec{a}` by the mean offset :math:`u` of :eq:`rf-omega-saw`. Locally hold the unturned displacement
+:math:`\vec{p}` (parallax and the mean correction of :eq:`rf-bin-cov` in that frame) and kernel fixed. Then
+
+.. math::
+    :label: rf-omega-response
+
+    \vec{b}^T(d\vec{g}+\vec{t}\,d\omega)=0,\qquad
+    d\omega=-\frac{\vec{b}^T d\vec{g}}{\vec{b}^T\vec{t}},\qquad
+    \vec{l}=T_u(\vec{g}+\vec{p}),\qquad
+    d\vec{l}=\matr{J}\,d\vec{g},\quad
+    \matr{J}=T_u-\kappa\,(\vec{a}\times\vec{l})\frac{\vec{b}^T}{\vec{b}^T\vec{t}}.
+
+A pure turn :math:`d\vec{g}=\vec{t}\,d\alpha` gives :math:`d\omega=-d\alpha`. For a dilation
+:math:`d\vec{g}=\vec{g}\,ds`, :math:`\vec{b}^T\vec{g}=|\vec{g}|^2/2` by diffraction. The orthogonal projection
+onto :math:`\vec{t}` would miss this shift entirely. For zero displacement the determinant of :math:`\matr{J}`
+is :math:`1-\kappa`. At a plateau with zero slope the null space is precisely the turn, and the two directions
+perpendicular to :math:`\vec{b}` are carried through by :math:`T_u`. At a tangent crossing
+:math:`\vec{b}^T\vec{t}=0` there is no such derivative. The clipped edge of :eq:`dif-omega` is outside this model.
+
+**Proof:** ``tests/theory/test_refiner.py::test_omega_response`` (from the Ewald condition).
+
+For the local linear solve put :math:`\vec{m}=\vec{y}-V\vec{g}`, :math:`\vec{y}=\matr{Y}^{(1)}\vec{g}`,
+:math:`q=\vec{g}^T\matr{Y}^C\vec{g}` in the current reference. In :eq:`rf-window` use
+
+.. math::
+    :label: rf-read-response
+
+    \begin{aligned}
+    T[1]&=V,\qquad T[\vec{x}-\vec{c}]=V(\vec{l}-\vec{c})+\matr{J}\vec{m},\\
+    T[|\vec{x}|^2-|\vec{c}|^2]&=q-V|\vec{g}|^2+V(|\vec{l}|^2-|\vec{c}|^2)
+        +2(\vec{l}^T\matr{J}\vec{m}-\vec{g}^T\vec{m}),\\
+    d\chi[\vec{m}]&=w\,\nabla\phi(\vec{l})^T\matr{J}\vec{m}
+       +\phi(\vec{l})\,\nabla w(\vec{g})^T\vec{m}.
+    \end{aligned}
+
+Here :math:`T` denotes the population's unweighted feature integrals before :eq:`rf-round`'s scaling. In the
+metric the last term is exactly :math:`2\vec{p}^T\vec{m}` since :math:`\vec{l}^T(\vec{a}\times\vec{l})=0`.
+Thus binning cannot change the measured length. The window follows the recorded light, the beam the actual
+diffraction. The derivative acts on the **centred** moment even for strain. The kernel term in :eq:`rf-kernel`
+still enters on :math:`V`. These are local coefficients, with the variation of the kernel and displacement
+omitted in this linear solve. A step crossing a frame edge may have a large remainder. Re-evaluate the model
+at the fitted means before judging the change in misfit.
+
+**Proof:** ``tests/theory/test_refiner.py::test_omega_response`` (implicit differentiation, null space, window
+product and metric), ``tests/theory/test_refiner.py::test_omega_response_code`` (two branches, tilted scan and
+independent feature sums).
+
+**Code:** :func:`anri.refine.boxes._response`, :func:`anri.refine.model._pair`.
+
+**Measured:** on the undeformed phantom (widen 2), starting at exact orientations and a lattice off by
+:math:`10^{-4}`, the mean omegas were off by 0.0084° rms against a floor of 0.0067° and 0.05° frames. One solve
+without the slope gave :math:`\chi^2` 410 per statistic and strain errors of 480-2200e-6 (37-114e-6 at the
+truth). With the offset, read position and kernel at true omegas the values were 1.215 and 67-135e-6.
+The former orthogonal projection onto :math:`\vec{t}` gave 115 and 320-1450e-6.
+
+**A mean known only to its error.** Beyond that scale the offset is not known, and the model should not claim it. Let
+the mean omega be off by :math:`\delta \sim N(0, e^2)`, with :math:`e` the current error of the population's mean
+(the indexer's at the start). By :eq:`rf-omega-saw`'s damping of each sine,
+
+.. math::
+    :label: rf-omega-mean-error
+
+    \operatorname{E}_\delta\operatorname{E}[u](\bar x + \delta) = \operatorname{E}[u]\big|_{v_{\text{lo}} + e^2}, \quad
+    \operatorname{E}_\delta\kappa = \kappa\big|_{v_{\text{lo}} + e^2}, \quad
+    \operatorname{Var}_\delta\operatorname{E}[u] = \sum_{k,l} \frac{b_kb_l}{2}\Big[\cos(k - l)\theta\,
+    c_{k-l} - \cos(k + l)\theta\, c_{k+l}\Big] - \big(\operatorname{E}_\delta\operatorname{E}[u]\big)^2,
+
+with :math:`b_k = (h/\pi)(-1)^{k+1}e^{-2\pi^2k^2v_{\text{lo}}/h^2}/k`, :math:`\theta = 2\pi\bar x/h` and
+:math:`c_m = e^{-2\pi^2m^2e^2/h^2}`. An uncertain mean is a wider light for the offset's mean and slope. What is left
+is noise on the first moment's turn about the axis, :math:`V\,\delta\operatorname{E}[u]\,\vec{t}`, added to that
+window's covariance: :math:`T_0^2\operatorname{Var}_\delta\operatorname{E}[u]\,\vec{t}\vec{t}^T/|\vec{c}|^2` in the first
+moments' features (radians), with :math:`T_0`, the window's own count, standing for its population's light there.
+With :math:`e` the indexer's error, many times the floor, the offset is averaged away and the turn about the axis is
+down-weighted where the light sits inside a frame. It is then measured where the light crosses frames, and from the
+sub-frame positions of many reflections (:math:`h/\sqrt{12M}`, as above). Each outer step sets :math:`e` from the
+step the mean just took, and as the means settle each window's sawtooth is modelled again. Nothing couples voxels:
+:math:`e` is each population's own.
+
+**Proof:** ``tests/theory/test_refiner.py::test_omega_mean_error`` (product to sum; a Gaussian's characteristic
+function, symbolic; the damping in :math:`e`), ``tests/theory/test_refiner.py::test_omega_mean_error_code`` (the code
+against the variance integrated at 30 digits).
+
+**Code:** :func:`anri.refine.boxes.binning_spread`, :func:`anri.refine.boxes.boxes` (``mean_error``).
+
+**The turn about the axis, searched.** With the offset averaged, a solve pins a population's turn about the axis only
+by the sub-frame positions of its reflections, :math:`h/\sqrt{12M}` at best, and the iteration then cannot bring the
+means within :math:`\sqrt{v_{\text{lo}}}`, where :eq:`rf-omega-slope` holds (measured below). That one unknown carries
+most of the error, and it can be searched exactly, one population at a time. Let :math:`\matr{R}(q) =
+\matr{R}_L\matr{R}_z(q)\matr{R}_A` turn the sample into the lab (:eq:`frm-reduce`), :math:`\hat{\vec{a}}` be the axis
+as above, and :math:`\matr{T}_\delta =
+\matr{R}_A^T\matr{R}_z(\delta)\matr{R}_A` the turn by :math:`\delta` about it. Turn population :math:`k` by
+:math:`\matr{T}_\delta` and hold every other unknown and population:
+
+.. math::
+    :label: rf-turn-search
+
+    \matr{R}(\omega - \delta)\,\matr{T}_\delta = \matr{R}(\omega), \qquad
+    \big(\matr{Y}^{(1)}, \matr{Y}^{(C)}, \vec{g}_0\big) \to
+    \big(\matr{T}_\delta\matr{Y}^{(1)}\matr{T}_\delta^T,\ \matr{T}_\delta\matr{Y}^{(C)}\matr{T}_\delta^T,\
+    \matr{T}_\delta\vec{g}_0\big) \ \Rightarrow\ (V, \vec{y}, q) \to (V, \matr{T}_\delta\vec{y}, q),
+
+    \Delta\chi^2_k(\delta) = \sum_i \Big|\vec{r}_i - \matr{L}_i\sum_{j \in k}\big[\vec{t}_{ij}(\delta) -
+    \vec{t}_{ij}(0)\big]\Big|^2 - |\vec{r}_i|^2.
+
+First, every reflection of the turned population diffracts at :math:`\omega - \delta` with the same scattering vector
+in the lab. So it lands on the same pixel, up to the voxel's own move :math:`|\vec{x}|\delta` between the two omegas
+(parallax, as in :eq:`rf-window`). Second, its light :math:`\matr{F}\vec{g}_0` turned is
+:math:`(\matr{T}_\delta\matr{F}\matr{T}_\delta^T)(\matr{T}_\delta\vec{g}_0)`, so its reflections see the same
+:math:`V` and :math:`q` and a turned :math:`\vec{y}`. Third, :math:`\vec{r}_i` is window :math:`i`'s whitened residual
+and :math:`\matr{L}_i` its whitener (:func:`anri.refine.solve.whiteners`, without :eq:`rf-omega-mean-error`'s spread).
+:math:`\vec{t}_{ij}(\delta)` is population :math:`k`'s contribution through its window :math:`j`
+(:func:`anri.refine.model.apply`'s pair term), with that window's binning offset, slope, read position and kernel
+taken at :math:`\omega - \delta` from :eq:`rf-omega-saw` at the floor alone (no :math:`e`), its beam weight at the new
+omega, and its read Jacobian, kernel and coupling turned by :math:`\matr{T}_\delta`. The sum over :math:`j` sits
+inside the norm, so two windows of :math:`k` reaching one window both count: :math:`\Delta\chi^2_k` is exactly the
+change of :math:`\chi^2`.
+
+:math:`\Delta\chi^2_k` is flat where the light sits inside its frames and steps over :math:`\sqrt{v_{\text{lo}}}`
+where it crosses an edge, so a gradient sees nothing on a plateau. It is evaluated on a grid over :math:`\pm 3e`
+(:math:`e` the probes' sd of the turn, :eq:`rf-probe-cells`) with a step of at most :math:`\sqrt{v_{\text{lo}}}/2`,
+then again ten times finer about the least value. The population moves to the least value, and its new :math:`e` is
+half the span of the union of coarse and fine samples within one of the minimum, floored at half a fine
+step for grid resolution. This set contains its minimiser even when every coarse sample is outside. A set
+touching the search limit is flagged. This conditional width with the other populations held has no claim to
+marginal coverage. Changes for different populations sharing windows cannot be added without cross terms. The next solve fits all unknowns again from these means: the search only chooses
+where each population is expanded. It is not a prior, and nothing couples voxels: each population is searched alone,
+against the same :math:`\chi^2`, with the others at their current values.
+
+**Proof:** ``tests/theory/test_refiner.py::test_turn_search`` (the turn commutes with the scan's rotation, for any
+:math:`\matr{R}_A`; the moments' map, symbolic for any orthogonal :math:`\matr{T}`; the square's expansion),
+``tests/theory/test_refiner.py::test_turn_search_code`` (the code's :math:`\matr{T}_\delta` against the scan
+rotation, and its turned moments against :math:`(V, \matr{T}\vec{y}, q)`).
+
+**Code:** :func:`anri.refine.boxes.axis_turn`, :func:`anri.refine.boxes.turned`,
+:func:`anri.refine.model.turn_unknowns`, :func:`anri.refine.model.change`.
 
 **The three widths are determined by one Si rotation.** A peak narrower than a frame cannot show its own width in its
 own frames. What shows the kernel is many reflections whose predicted omegas fall at different places in their
@@ -1435,6 +1649,4934 @@ scale sets :math:`W_{\text{eff}}`, doubling :math:`W` leaves the remainder alone
 **Proof:** ``tests/theory/test_refiner.py::test_width_check`` (two left inverses of two systems with the same
 unknowns: the expectation of the difference, and its covariance from shared and separate noise, symbolic).
 
+Re-evaluating the joint step
+----------------------------
+
+The private iteration tests :eq:`rf-mean-omega` on fixed windows. It uses the same sixteen unknowns,
+in coordinates centred on each population's own mean. For :math:`V>0` put
+
+.. math::
+    :label: rf-central-moments
+
+    \matr{M}=\matr{Y}^{(1)}/V,\qquad
+    \matr{D}=\matr{Y}^{C}/V-\matr{M}^T\matr{M}
+      = V^{-1}\int(\matr{F}-\matr{M})^T(\matr{F}-\matr{M})\,d\mu,\qquad
+    \vec{g}=\matr{M}\vec{g}_0,\quad d=\vec{g}_0^T\matr{D}\vec{g}_0.
+
+Thus :math:`q=V(|\vec{g}|^2+d)`. The six components of :math:`\matr{D}` remain free in the fit.
+Imposing :math:`\matr{D}=0` would equate the metric of a mean with the mean metric even when orientations
+vary. No positivity projection is made on the noisy estimate of :math:`\matr{D}`. The change from
+:math:`(V,\matr{M},\matr{D})` to the three extensive moments has block triangular derivative with determinant
+:math:`V^{15}`. At zero light these intensive quantities have no meaning.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_central_moments`` (expand about the weighted mean,
+then differentiate the inverse change of coordinates).
+
+For window :math:`i`, let :math:`n=|\vec{c}_i|`, :math:`\vec{l}` be the reading including :eq:`rf-bin-cov`'s
+mean displacement and :math:`\matr{S}` the covariance there. Write :math:`\vec{f}_i(\vec{l})` for the five
+scaled features in :eq:`rf-round`, :math:`\vec{e}_5` for the last unit vector and :math:`\vec{\Delta}_i`
+for :eq:`rf-kernel` with the same scaling. Substituting :math:`\vec{m}=\vec{0}` in :eq:`rf-read-response`
+gives each pair's contribution and its differential
+
+.. math::
+    :label: rf-central-response
+
+    \begin{aligned}
+    \vec{p}_{ij} &= |F_h|^2\,V w\left[
+       \phi_i(\vec{l})\left(\vec{f}_i(\vec{l})+\frac{d}{n^2}\vec{e}_5\right)
+       +\vec{\Delta}_i(\vec{l},\matr{S})\right],\\
+    \delta\vec{p}_{ij} &=
+       \frac{\partial\vec{p}_{ij}}{\partial(V,\vec{g},d)}
+       \begin{pmatrix}\delta V\\ \delta\matr{M}\vec{g}_0\\ \vec{g}_0^T\delta\matr{D}\vec{g}_0\end{pmatrix}.
+    \end{aligned}
+
+The derivative in :math:`\vec{g}` includes the change in the beam weight, landing pixel, parallax, frame
+offset and instrument covariance. Compute these at each source once. The pair derivative only needs their
+values and first derivatives there. It differentiates the retained approximation, with the same physical
+remainders as :eq:`rf-window` and :eq:`rf-kernel`. No term depends on the previous estimate of another voxel.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_central_response`` (differentiate a weighted
+expectation of the three features and contract the six independent metric entries).
+
+**Instrument integral at the current mean.** Use the actual acquisition row's :math:`dty` in
+:eq:`rf-parallax-exact`. The pencil-beam crossing used to place the fixed window need not be the
+scattering origin for this row. A transverse error :math:`\Delta x` shifts the apparent angle by
+order :math:`\Delta x/D_{\rm det}`, hence the relative vector by order
+:math:`\Delta x/(2D_{\rm det}\sin\theta)`. Opposite shifts in adjacent rows can cancel for a single
+isolated voxel and still bias a difference of two voxels. Both the centroid and its derivatives in the
+wavelength and beam angles use the same origin as :func:`anri.fwd.peak.get_centroid`.
+
+In the nonlinear step replace the Taylor approximation to the instrument integrals in :eq:`rf-central-response`
+by :eq:`rf-kernel-exact`. Set :math:`\matr{P}=\matr{\Sigma}_W^{-1}`,
+:math:`\vec{b}=\vec{l}-\vec{c}`, :math:`\matr{B}=(\matr{I}+\matr{S}\matr{P})^{-1}` and
+:math:`\vec{y}=\matr{B}\vec{b}`. The instrument integral for the five scaled features becomes
+
+.. math::
+    :label: rf-central-gaussian
+
+    \vec{p}_{ij} = |F_h|^2\,Vw
+       \sqrt{\det\matr{B}}\,e^{-\vec{b}^T\matr{P}\vec{y}/2}
+       \begin{pmatrix}1\\ \vec{y}/n\\
+       \left[\vec{y}^T(2\vec{c}+\vec{y})+\operatorname{tr}(\matr{B}\matr{S})+d\right]/n^2
+       \end{pmatrix}.
+
+Indeed multiplying the completed square's precision by :math:`\matr{S}` on the left gives
+:math:`\matr{I}+\matr{S}\matr{P}`. The tilted mean relative to the window solves this system with
+right hand side :math:`\vec{b}`, the tilted covariance with right hand side :math:`\matr{S}`.
+Continuity extends this expression to singular instrument covariances. The form of the last row
+avoids subtracting large nearly equal squared lengths. Differentiate the *whole* expression including
+the determinant and pull in :eq:`rf-central-response`'s second line. The Gaussian here matches the
+instrument moments, with the non-Gaussian remainder in :eq:`rf-render-equiv`. It places no shape on
+the sample. Its :math:`d` enters with the same window mass as the other moments, still subject to the
+sample remainder in :eq:`rf-window`.
+
+**Proof:** ``tests/theory/test_refiner.py::test_kernel_exact`` (Gaussian integral),
+``tests/theory/test_refine_iteration.py::test_central_gaussian`` (normal equations and shifted metric),
+``tests/theory/test_refine_iteration.py::test_central_response_code`` (independent completion of the
+square and all sixteen columns), ``tests/theory/test_diffraction.py::test_centroid_code`` (ray trace).
+
+**Code:** :func:`anri.refine._iterate._pair`.
+
+**Reading a binned instrument kernel.** For the analytic check use the same single Gaussian
+centroid and covariance as :func:`anri.fwd.render._peak_shape`, in slow pixel, fast pixel and
+omega. This check is for a uniform pixel grid, one Gaussian point spread, stationary rows,
+unit transmission and complete cells away from the scan and detector edges. It uses no width
+of the sample in the instrument kernel. The fixed windows can still use the indexed spread to
+choose their extent. Keep the beam at the actual crossing, with the error of :eq:`rf-beam-taylor`.
+This is a test of the analytic approximation, not the renderer integral of :eq:`rf-render-equiv`.
+
+Let :math:`\vec{X}` have mean :math:`\vec{m}` and covariance :math:`\matr{C}` before rounding to
+the grid. Put :math:`u_i=X_i-X_{c,i}`, :math:`a_i=\operatorname{E}u_i`,
+:math:`\kappa_i=\partial_{m_i}a_i`, :math:`v_i=\operatorname{Var}u_i` and
+:math:`r_i=u_i-a_i-\kappa_i(X_i-m_i)`. By the Gaussian conditional mean and the derivative of the
+Gaussian density, :math:`\operatorname{Cov}(u_i,X_j)=\kappa_i C_{ij}`. Thus :math:`r_i` is
+orthogonal to every linear coordinate. With :math:`\matr{T}=\operatorname{diag}(1-\kappa_i)`,
+
+.. math::
+    :label: rf-rounded-coordinates
+
+    \operatorname{E}\vec{X}_c=\vec{m}-\vec{a},\qquad
+    \operatorname{Cov}(\vec{X}_c) = \matr{T}\matr{C}\matr{T}
+         +\operatorname{diag}(v_i-\kappa_i^2 C_{ii})+\matr{R},\qquad
+    R_{ii}=0,\quad |R_{ij}|=|\operatorname{E}r_i r_j|\le b_i b_j\quad(i\ne j).
+
+The analytic calculation omits :math:`\matr{R}`. One bound is :math:`b_i=\sqrt{v_i-\kappa_i^2 C_{ii}}`.
+A sharper one for the detector uses its independent Gaussian blur of variance :math:`s_i^2`. Condition on
+the light before independent blurs. The conditional mean of :math:`r_i` is the conditional mean of
+:math:`u_i` with its constant and linear projections removed. Its rms cannot increase on removing
+these projections. By :eq:`rf-omega-saw` the unprojected mean is at most
+:math:`(h_i/\pi)e^{-\alpha_i}/(1-e^{-3\alpha_i})` in absolute value with
+:math:`\alpha_i=2\pi^2s_i^2/h_i^2`, since successive coefficients have ratio at most
+:math:`e^{-3\alpha_i}`. Conditional independence and Cauchy-Schwarz therefore allow the smaller of
+the two bounds as :math:`b_i` when :math:`s_i>0`. Use :eq:`rf-frame-tail` separately on each axis.
+These statements apply to the measured phase. During initialisation :eq:`rf-phase-start` uses the
+phase average on the frame axis only.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_rounded_coordinates`` (projection,
+cross terms, Cauchy-Schwarz and blur bound), ``tests/theory/test_refine_iteration.py::test_rounded_coordinates_code``
+(correlated coordinates with different pitches).
+
+**Code:** :func:`anri.refine._iterate._rounded`.
+
+Let :math:`\vec{g}(\vec{x})` and :math:`v(\vec{x})=1/(LP)(\vec{x})` be the reading and the
+per-cell factor from :eq:`rf-statistic`. Evaluate them at the rounded mean. Write :math:`\matr{C}_c`
+for the covariance used in :eq:`rf-rounded-coordinates`, :math:`\matr{J}` for the reading's derivative
+and :math:`H_f:\matr{C}_c=\sum_{ij}\partial_{ij} f\,C_{c,ij}` componentwise. Through second order the
+mass multiplier, normalised mean and covariance are
+
+.. math::
+    :label: rf-read-curvature
+
+    q=\ell_0\left(v+\tfrac12 H_v:\matr{C}_c\right),\qquad
+    \vec{l}=\vec{g}+\tfrac12 H_{\vec{g}}:\matr{C}_c
+        +\matr{J}\matr{C}_c\nabla v/v,\qquad
+    \matr{S}=\matr{J}\matr{C}_c\matr{J}^T.
+
+Here :math:`\ell_0` is the forward model's Lorentz and polarisation factor at the true central
+ray. Multiply :math:`w` by :math:`q` in :eq:`rf-central-gaussian`. Expand the three unnormalised
+expectations of :math:`v`, :math:`v\vec{g}` and :math:`v\vec{g}\vec{g}^T` before taking the ratios.
+The Hessian term accounts for the curvature of the detector reading and of the rotation.
+The last term in the mean is :eq:`rf-kernel-lp` in detector coordinates. For each unnormalised
+integrand :math:`f`, the omitted covariance term is bounded by
+:math:`\sum_{i<j}|\partial_{ij}f|b_i b_j`, and Taylor's remainder by
+:math:`\operatorname{E}[\sup_{0\le t\le1}|D^3 f(\operatorname{E}\vec{X}_c+t\vec{z})[\vec{z},\vec{z},\vec{z}]|]/6`
+with :math:`\vec{z}=\vec{X}_c-\operatorname{E}\vec{X}_c`. This bound requires a smooth branch
+along those segments. There is no such guarantee at a Lorentz singularity. For angular error
+of order :math:`s` a relative shift of order :math:`s^2/\sin^2(2\theta)` can remain even
+with a centred source, by the radial derivative in :eq:`rf-kernel-lp`.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_read_curvature`` (expand the weighted
+expectations, including the normalisation), ``tests/theory/test_refine_iteration.py::test_read_curvature_code``
+(independently expanded mixed derivatives and correlations).
+
+**Code:** :func:`anri.refine._iterate._weighted_reading`.
+
+**Working weights for the small experiment.** Let :math:`\matr{C}_i` be the plug-in covariance
+from each window's own cells, including the squared monitor and Lorentz corrections. Hold it fixed
+during the solve. For a finite weight even on empty windows, set :math:`c_0` to the median
+:math:`C_{i,00}/T_{i,0}` over positive counts. If no count is positive take unit scale only to
+define a weight. Put :math:`t_i=\sqrt{\lambda_{\max}(\matr{\Sigma}_{W,i})}/|\vec{c}_i|` and use
+
+.. math::
+    :label: rf-working-weight
+
+    \matr{K}_i=\matr{C}_i+c_0^2\operatorname{diag}(1,t_i,t_i,t_i,2t_i^2)^2,\quad
+    \matr{L}_i^T\matr{L}_i=\matr{K}_i^{-1},\qquad W_{ii}=1/K_{i,00}.
+
+The one-count floor uses the scales of :eq:`rf-round`. Its diagonal is strictly positive.
+It changes efficiency, and can affect bias when the model has a remainder or the weights
+depend on the counts. It supplies neither observations nor a covariance for the fitted
+parameters. Within each window invert all five modes by diagonal scaling and a symmetric
+eigendecomposition. A nonpositive eigenvalue is a numerical failure. For uncertainties
+use shared cell perturbations as in :eq:`rf-probe-cells`.
+
+**Definition:** working weights for this validation, distinct from expected-light weighting.
+**Proof:** ``tests/theory/test_refine_iteration.py::test_working_weight`` (positive form and inverse),
+``tests/theory/test_refine_iteration.py::test_working_weight_code`` (scaled correlated windows).
+
+**Code:** :func:`anri.refine.solve.whiteners`.
+
+**A diagnostic for weighting by the observed light.** In an uncensored Poisson control let
+:math:`\vec a_p` be one photon's contribution to a window, including monitor correction.
+Fix the positive floor :math:`\matr{K}_0` independently of the counts for this argument.
+Let :math:`\matr{K}=\matr{K}_0+\sum_p N_p\vec a_p\vec a_p^T`,
+:math:`\matr{W}=\matr{K}^{-1}`, and :math:`l_p=\vec a_p^T\matr{W}\vec a_p`.
+Even with an exact mean, a fixed design and a fixed Jacobian :math:`\matr{J}`, the score at
+the truth need not have zero expectation. With :math:`N_p` independent and
+:math:`\operatorname E N_p=\lambda_p`,
+
+.. math::
+    :label: rf-weight-score
+
+    \operatorname{E}\left[\matr J^T\matr W\sum_p\vec a_p(N_p-\lambda_p)\right]
+      =-\sum_p \lambda_p \matr J^T\operatorname E
+           \left[\matr W\vec a_p\,\frac{l_p}{1+l_p}\right].
+
+Indeed :math:`n\,{\Pr}(N_p=n)=\lambda_p{\Pr}(N_p=n-1)`, so weighting the first term by
+:math:`N_p` amounts to adding one photon in the inverse, then multiplying by :math:`\lambda_p`.
+Multiplying :math:`\matr W\vec a_p/(1+l_p)` by the updated covariance gives :math:`\vec a_p`.
+This is a per-window identity. Linearity adds it over overlapping windows. It predicts the largest
+fractional change in the inverse along a photon's feature vector when that photon is influential,
+as can occur in weak tails. The measured median in :eq:`rf-working-weight` adds another
+dependence. The identity gives neither the sign of a strain error nor a bias correction for a
+nonlinear estimate.
+
+Use :eq:`rf-box-cov` with a **fixed** expected-light map to isolate the effect. For uncensored
+Poisson counts accumulate :math:`\sum_p\hat\lambda_p\vec a_p\vec a_p^T` with the same reader,
+using the rendered expected counts in place of observed counts in *both* the data and variance
+inputs of :eq:`rf-working-weight`. Only the resulting weight is used. Keep the actual data on
+the right hand side. For an independent weight the left side of :eq:`rf-weight-score` is
+zero by centring, for any fixed map, including a misspecified one. Compare the simulated mean
+(a diagnostic available only on a phantom) and the prediction rendered from the index
+(the usable estimate). This independence is conditional on a separate index in a repeated-noise
+control. It does not hold in general for an index from the same observation. This argument
+does not extend to cells subject to a cut.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_weight_score`` (Poisson shift,
+inverse update and score), :eq:`rf-box-cov` (expected-light covariance).
+
+**A geometric isolation check for a subset of a simulation.** A fit of one region
+against the original multi-grain scan omits light from other indexed regions. Check how
+the results change if a window is used only when every point in its doubled support is
+closer to its own nominal reciprocal vector :math:`u` than to any indexed vector :math:`v`
+outside the region. Use the fixed windows in the same frame as the readings. Let
+:math:`c` be a window centre, :math:`W` its original covariance, and :math:`r` the numerical
+reach. With :math:`d=v-u` and :math:`z^T W^{-1} z\le(2r)^2`,
+
+.. math::
+    :label: rf-isolate
+
+    \min_z\big(\|c+z-v\|^2-\|c+z-u\|^2\big)
+       = d^T(v+u-2c)-4r\sqrt{d^T W d} .
+
+Subtract the squares. The variable part is :math:`-2d^Tz`, minimised at
+:math:`z=2r Wd/\sqrt{d^TWd}` by Cauchy-Schwarz, with value zero when :math:`d=0`.
+It suffices to check points within
+:math:`\|u-c\|+4r\sqrt{\lambda_{\max}(W)}` of :math:`c` by two triangle inequalities.
+A positive minimum tests geometric separation of the selected index. It cannot certify
+the origin of an observed count. In particular a missing candidate or a long tail can cross
+this bisector.
+
+**Filter (diagnostic only).** Excluding the failing windows removes information and
+may alter the sensitivity to model error. Apply the same decision at both widths before
+fitting. Zero the complete residual block and its tangent for such a window, retaining
+all sources of the fitted region in every remaining equation. Test rank again. Also
+report the fit using all windows, including failures. Do not equate any lattice parameters
+within the selected set or infer isolation from agreement alone.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_isolate`` (support function and
+search radius), ``tests/theory/test_refine_iteration.py::test_isolate_code`` (anisotropic
+support, ties, multiple centres).
+
+**Code:** :func:`anri.refine._iterate._isolated`.
+
+**Testing the effect of censoring with an indexed start.** This is a diagnostic on a specified
+expected-light field. Let :math:`\matr F` be the fixed reading matrix of :eq:`rf-box-cov`, including
+the inverse monitor multiplier. Use the full expected count :math:`\lambda_p` in raw photons at
+pixel and frame :math:`p`. All contributors are added before the cut and grouping. For a field
+:math:`\vec l` define :math:`D_p(\vec l)=l_p-\operatorname E_{\vec l}r_p` and
+:math:`v_p(\vec l)=\operatorname{Var}_{\vec l} r_p` by :eq:`rec-expected`. A nonnegative
+fixed prediction :math:`\vec l` can be computed by the same renderer as the observations, with
+the positions, intensities and spreads of the index. Then
+
+.. math::
+    :label: rf-frozen-loss
+
+    \tilde{\vec T}=\matr F(\vec r+\vec D(\vec l)),\qquad
+    \operatorname E_{\vec\lambda}\tilde{\vec T}-\matr F\vec\lambda
+       =\matr F\left(\vec D(\vec l)-\vec D(\vec\lambda)\right),\qquad
+    \operatorname{Cov}_{\vec\lambda}\tilde{\vec T}=\matr F\matr C(\vec\lambda)\matr F^T.
+
+Subtract the complete-light expectation and centre the result. A fixed translation of the
+statistics has zero variance. Do not divide a missing pixel among contributors or assume that
+its count was zero. Keep the separately predicted deficit so the sensitivity to this
+translation can be checked. For a pure cut with no grouping, the absolute residual per cell is
+at most :math:`\kappa_c` of :eq:`rf-cut-bound` since both deficits are in the same interval.
+For :math:`c=1` the residual is
+:math:`l_p e^{-l_p}-\lambda_p e^{-\lambda_p}`. Even a perfectly known cut leaves a
+bias if the predicted field misplaces the tails. For a group rule the pure-cut bound no longer
+applies. The fixed-field expectation formula requires independence from the measurement, which
+is exact in repeated measurements of a phantom with one separately computed index. If the
+same counts were indexed, the dependence of both terms on the data is additional uncertainty.
+
+For one column :math:`\vec a_p` of :math:`\matr F`, a single pass through the predicted cells
+accumulates complete light :math:`l_p\vec a_p`, the deficit :math:`D_p(\vec l)\vec a_p`,
+the diagonal-cell contribution :math:`v_p(\vec l)\vec a_p\vec a_p^T` to each window's working
+covariance and, optionally, :math:`z_p\sqrt{v_p(\vec l)}\vec a_p` to the probes. At :math:`l_p=0`
+all four terms vanish. At a positive :math:`l_p` the implementation reuses the full light
+reading with multipliers :math:`D_p/l_p`, :math:`v_p/l_p^2` and :math:`z_p\sqrt{v_p}/l_p`.
+Floating-point cancellation in :eq:`rec-expected` near an empty group can give a negative
+variance or a mean outside :math:`[0,l_p]`. Projecting those two numbers onto their known
+intervals cannot enlarge their absolute errors, since the true values lie inside.
+With independent cells and a correct fixed field these probes estimate the same covariance
+as in :eq:`rf-frozen-loss`, including overlap between windows. With grouping they omit
+:math:`C_{pq}` for :math:`p\ne q`, so are only a scale. Do not use this scale to certify
+a width comparison. With no cut or grouping, :eq:`rf-probe-cells` needs no predicted field.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_frozen_loss`` (residual and covariance,
+Poisson loss and shared signs), ``tests/theory/test_refine_iteration.py::test_frozen_loss_code``
+(measured and monitored readings), :eq:`rec-expected` (cut and grouping).
+
+**Code:** :func:`anri.refine.reading._read_block`. The off-diagonal terms within a group are
+outside this calculation.
+
+**Cost in faint tails of the predicted field.** The grouped pilot needs a
+five-by-five set of Poisson probabilities for every predicted cell, even where a
+cell's contribution to the recorded moments is negligible. For :math:`c\ge1`
+let :math:`\epsilon=2^{-52}` and
+:math:`a=2^{-\lceil52/c\rceil}`. Evaluate the grouping probabilities on the
+sublist with :math:`l_p>a`. Retain every original :math:`l_p` in the complete
+statistics, including the deficit. On the complement take the predicted
+recorded moments to be zero. For :math:`c=0` omit only zero light. This
+approximation is restricted to *predictions*. It never removes observed cells.
+With hats denoting the approximation and :math:`\rho=24a\epsilon/(c+1)!`,
+
+.. math::
+    :label: rf-pilot-tail
+
+    \begin{array}{c|cc}
+     & |\widehat D_p-D_p|&|\widehat v_p-v_p|\\ \hline
+     l_p\le a & l_p\epsilon/c! & (c+1)l_p\epsilon/c!\\
+     l_p>a & l_p\rho & (l_p+3l_p^2)\rho
+    \end{array}
+    \quad\text{(upper bounds).}
+
+For a Poisson variable of mean :math:`l`, counting unordered subsets of
+:math:`j` photons gives :math:`P(N\ge j)\le\operatorname E\binom Nj=l^j/j!`.
+For the first line bound the first and second raw recorded moments before
+grouping by :math:`l P(N\ge c)` and
+:math:`l P(N\ge c)+l^2 P(N\ge c-1)`.
+For the second, couple both predictions with the same counts, erasing the
+omitted neighbours only in the approximate recording. By :eq:`rec-reach` a
+change requires an above-cut count on at least one of at most 24 omitted
+neighbours. Its probability is bounded by the union bound :math:`\rho`,
+independently of the centre count. Thus the raw first and second moments change
+by at most :math:`l_p\rho` and :math:`(l_p+l_p^2)\rho`. The two means lie
+in :math:`[0,l_p]`. Their squares therefore differ by at most
+:math:`2l_p^2\rho`. Pre-multiplying the bounds by the absolute reading
+coefficients (their squared products for the covariance) bounds a sum, without
+a relative error claim on a cancellation. These are truncation bounds before
+floating-point rounding. They give no bound on a wrong pilot.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_pilot_tail``
+(Poisson factorial moments, shifted counts and variance),
+``tests/theory/test_refine_iteration.py::test_pilot_tail_code``
+(threshold, isolated triples and retained light).
+
+**Code:** :func:`anri.refine.reading._recording_chunks`.
+
+**How much light supports an indexed population?** A diagnostic at *fixed* reciprocal means
+can include all the indexer's populations, even if some have no separate signal. Use only the
+window counts for this test. By :eq:`rf-central-gaussian` their predictions are exactly
+:math:`\matr{P}\vec{V}` at fixed means and do not depend on :math:`\matr{D}`. Column :math:`j`
+adds every mass coefficient of population :math:`j`. For count weights :math:`\matr{W}>0` fixed
+during this test, let :math:`\matr{N}=\matr{P}^T\matr{W}\matr{P}` and
+:math:`\vec{b}=\matr{P}^T\matr{W}\vec{T}_0`. Report the signed solution where determined.
+The physically nonnegative solution of the same quadratic obeys
+
+.. math::
+    :label: rf-conditional-volume
+
+    \ker\matr{N}=\ker\matr{P},\qquad
+    \vec{V}\ge0,\quad\vec{z}=\matr{N}\vec{V}-\vec{b}\ge0,\quad V_i z_i=0,\qquad
+    F(\vec{V}+\vec{u})-F(\vec{V}) =
+    \vec{z}^T\vec{u}+\tfrac12\vec{u}^T\matr{N}\vec{u},
+
+where :math:`F=\|\matr{W}^{1/2}(\matr{P}\vec{V}-\vec{T}_0)\|^2/2`. At a minimum, feasible
+positive coordinate perturbations give nonnegative derivatives, and a negative perturbation is
+also possible on a positive coordinate, giving zero there. Conversely, for any feasible displacement
+the linear term is nonnegative by these conditions. The quadratic term is strictly positive in every
+nonzero direction when the columns are independent. Check the smallest eigenvalue of the column
+correlation before solving, as in :eq:`rf-joint-rank`. For :math:`\matr{N}=\matr{L}\matr{L}^T`
+the same quadratic up to a constant is
+:math:`|\matr{L}^T\vec{V}-\matr{L}^{-1}\vec{b}|^2/2`.
+
+At zero volume all fifteen deformation columns vanish. Report the conditional volume and its
+derivative at the boundary, with no inferred orientation or strain there. A boundary at the
+indexed means cannot certify absence at other orientations. A small positive fit cannot establish
+a resolved extra population either. This diagnostic never changes the list of populations.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_conditional_volume`` (quadratic differences,
+joint null space, triangular reduction and zero-volume columns).
+
+**Code:** :func:`anri.refine._iterate._volumes` is a fit, checked at the software and validation levels.
+
+**Joint rank.** For one isolated source with nonzero weight, drop the instrument correction temporarily.
+Divide the last four statistics by the first. They give :math:`\vec{l}` and :math:`d` directly.
+The count then determines :math:`V` if the reading has nonsingular derivative in :math:`\vec{g}`.
+Without parallax, :eq:`rf-omega-response` gives determinant :math:`1-\kappa` at a simple crossing.
+These five rows measure precisely the five projections in :eq:`rf-central-response`. The required spans
+for all sixteen columns are therefore those of :eq:`rf-identify`. For the actual instrument or overlapping
+windows use the full Jacobian. Let :math:`\matr{J}_i` be the sum of the pair derivatives in their population
+columns and :math:`\matr{L}_i` the fixed whitener of this solve. Then
+
+.. math::
+    :label: rf-joint-rank
+
+    \matr{H}=\sum_i\matr{J}_i^T\matr{L}_i^T\matr{L}_i\matr{J}_i,\quad
+    \ker\matr{H}=\bigcap_i\ker(\matr{L}_i\matr{J}_i),\quad
+    \matr{C}=\matr{S}_H^{-1}\matr{H}\matr{S}_H^{-1},\quad
+    (\matr{S}_H)_{aa}=\sqrt{H_{aa}}.
+
+Indeed :math:`\vec{x}^T\matr{H}\vec{x}=\sum_i|\matr{L}_i\matr{J}_i\vec{x}|^2`. A zero column is immediately
+unseen. Otherwise the joint linearisation is injective exactly when the reported smallest eigenvalue of
+the column correlation :math:`\matr{C}` is positive. Equal columns still have the difference in the null
+space. Conditioning is distinct from sampling uncertainty, which needs :eq:`rf-probe-cells` even when
+the scaled matrix has full rank. Grouping windows with the same list of contributing sources merely
+stacks their rows for a matrix product. Two contributions of the same population in one window must
+still enter **before** squaring, including their cross terms.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_joint_rank`` (the normalised features,
+the exact sixteen-column rank for a spanning set, the lost directions and the sum of squares).
+
+**Reading a physical result.** For a sub-volume with direct right polar decomposition
+:math:`\matr{R}\matr{U}`, the reciprocal basis is dual to the direct one. Hence
+:math:`\matr{F}=\matr{R}\matr{U}^{-1}` with :math:`\matr{U}` positive definite. In the indexed
+reference and in the current sample axes respectively,
+
+.. math::
+    :label: rf-effective-stretch
+
+    \matr{C}=\matr{M}^T\matr{M}+\matr{D}=\langle\matr{U}^{-2}\rangle,\qquad
+    \matr{Q}=\operatorname{polar}(\matr{M}),\qquad
+    \varepsilon_{\rm ref}=\matr{C}^{-1/2}-\matr{I},\qquad
+    \varepsilon_{\rm sample}=\matr{Q}\varepsilon_{\rm ref}\matr{Q}^T.
+
+It recovers a common right stretch exactly for any distribution of rotations. When stretch varies it
+reports the effective strain of the metric. The polar factor composes on the left of the indexed
+orientation. Its relation to a rotation mean is given by :eq:`rf-polar`. Require positive volume,
+positive determinant of the mean and positive definite metric for the joint readout.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_effective_stretch`` (reciprocal basis duality),
+``tests/theory/test_refine_iteration.py::test_effective_stretch_code`` (oblique principal axes and
+two distinct rotations at common stretch).
+
+**Code:** :func:`anri.refine._iterate._readout`.
+
+**Shared noise in the reported rotation and strain.** For a full-rank stationary fit let
+:math:`\matr{Z}` have one column of :eq:`rf-probe-cells` per probe, already read through
+the same windows as the observations. At fixed working weights use the linearised estimate
+:math:`\delta\vec{x}=\matr{H}^{-1}\matr{J}^T\matr{L}^T\matr{L}\matr{Z}`, column by column.
+This is the tangent model's response. It excludes both the derivative of the weights and
+the residual times the second derivative of the prediction. It is exact for a linear
+model with fixed weights. Use the same signs per input cell in the two fits of
+:eq:`rf-width-check`. Their probe *difference* includes the common noise.
+For :eq:`rf-conditional-volume` apply this to the signed count solution only.
+At a boundary the nonnegative fit has a different sampling law.
+
+To propagate a column through :eq:`rf-effective-stretch`, write
+:math:`\matr{M}=\matr{Q}\matr{U}`, :math:`\matr{C}=\matr{M}^T\matr{M}+\matr{D}=\matr{R}^2`,
+:math:`\matr{A}=\matr{R}^{-1}` with symmetric positive definite factors.
+Differentiate :math:`\matr{Q}^T\matr{Q}=\matr{I}` so :math:`\matr{\Omega}=\matr{Q}^T\delta\matr{Q}`
+is skew. The skew part of :math:`\matr{Q}^T\delta\matr{M}` eliminates :math:`\delta\matr{U}`.
+For a symmetric positive factor :math:`\matr{T}` let
+:math:`\mathcal{S}_{\matr{T}}(\matr{X})=\matr{T}\matr{X}+\matr{X}\matr{T}`. Then
+
+.. math::
+    :label: rf-readout-probes
+
+    \begin{aligned}
+    \mathcal{S}_{\matr{U}}(\matr{\Omega})&=\matr{Q}^T\delta\matr{M}-\delta\matr{M}^T\matr{Q},
+        &[\delta\vec{\theta}]_\times&=\matr{Q}\matr{\Omega}\matr{Q}^T,\\
+    \mathcal{S}_{\matr{R}}(\delta\matr{R})&=\delta\matr{M}^T\matr{M}+\matr{M}^T\delta\matr{M}+\delta\matr{D},
+        &\delta\matr{E}&=\matr{Q}(\matr{\Omega}\matr{A}-\matr{A}\matr{\Omega}
+              -\matr{A}\delta\matr{R}\matr{A})\matr{Q}^T .
+    \end{aligned}
+
+In an eigenbasis of :math:`\matr{T}`, divide the right hand side entrywise by
+:math:`t_i+t_j`. This works also at equal eigenvalues, in particular on an unstrained crystal.
+The three turn coordinates are sample-frame radians. No correlation between components is
+removed. The mean outer product of the propagated probes gives the nine-component covariance.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_readout_probes`` (differentiate a
+polar decomposition and a symmetric square directly),
+``tests/theory/test_refine_iteration.py::test_readout_probes_code`` (prescribed perturbations
+including degeneracy), ``tests/theory/test_refiner.py::test_probe_cells`` and
+``tests/theory/test_refiner.py::test_width_check`` (shared noise).
+
+**Code:** :func:`anri.refine._iterate._readout_probes`. The stochastic estimates use
+:func:`anri.refine.reading._statistics` and :func:`anri.refine._iterate._probes`.
+They are sampled statistics, checked by comparing paired readings and repeated noise realisations.
+
+**Comparing two readouts.** Use the same indexing basis, instrument and cell signs at both
+widths. For one population write :math:`\Delta\matr Q=\matr Q_2-\matr Q_1` and let
+:math:`\theta\in[0,\pi]` be the relative rotation angle. With the sample-frame rotation probes
+:math:`\vec u_{ir}` in :eq:`rf-readout-probes` and :math:`n` probes, use
+
+.. math::
+    :label: rf-width-readout
+
+    d_Q=\|\Delta\matr Q\|_F/\sqrt2=2\sin(\theta/2),\qquad
+    e_Q^2=\frac{1}{2n}\sum_r\|[\vec u_{2r}]_\times\matr Q_2-
+                                      [\vec u_{1r}]_\times\matr Q_1\|_F^2,\qquad
+    e_{ij}^2=\frac1n\sum_r(\delta E_{2r,ij}-\delta E_{1r,ij})^2 .
+
+Expand the square and use the relative rotation's trace :math:`1+2\cos\theta`.
+The second term measures the rms noise of the *matrix difference*, which remains meaningful
+even when the two estimates coincide. It follows by differentiating each rotation, without
+differentiating a norm at zero. Compare :math:`d_Q` and the absolute changes of the six
+independent strain components with their own rms noise times the requested multiplier
+:math:`z`. This is a diagnostic. In particular :math:`e_Q` is not the standard deviation of
+a scalar Gaussian. No simultaneous coverage level or detection threshold is assumed. Require
+both fits to have converged with valid readouts before using this check.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_width_readout`` (trace, differential
+and common noise), ``tests/theory/test_refine_iteration.py::test_width_readout_code`` (finite
+relative rotation and shared perturbations).
+
+**Code:** :func:`anri.refine._iterate._width_change`.
+
+**Beam and angular window scales.** For a stationary dty let
+:math:`\vec a,\vec b,\vec g` be as in :eq:`rf-omega-response` at the indexed crossing,
+:math:`r=|\vec a\times\vec x|` the voxel's radius from the axis, :math:`\matr P` the
+window precision and :math:`s` the indexer's per-axis rms spread in radians. A differential
+turn :math:`\vec v` gives :math:`d\vec g=-[\vec g]_\times\vec v`. For these controls report
+
+.. math::
+    :label: rf-scale-diagnostic
+
+    h=\frac{|\vec g\times\vec b|}{|\vec b^T(\vec a\times\vec g)|},\qquad
+    W^{-2}=\lambda_{\max}([\vec g]_\times^T\matr P[\vec g]_\times),\qquad
+    \kappa_b=s\,rh/\sigma_b,\qquad
+    \kappa_w=\sqrt{s^2+e^2}\max(W^{-1},rh/\sigma_b).
+
+The maxima over unit turns of the absolute angular motion and the displacement in window
+units are :math:`h` and :math:`1/W` by Cauchy-Schwarz and the Rayleigh quotient respectively.
+These local scales include the actual scan axis. The first is :math:`1/|\sin\eta|` for
+an untilted axis. The count check for the beam alone after recentering in
+:eq:`rf-window-width` is :math:`\sqrt N\kappa_b^2/2\le1`. Report its value using the
+indexed photon scale of the box and the two scales above for each reflection. The spread
+from the index is a diagnostic input. These local values are not a bound for unknown
+tails, a finite rotation through a tangent crossing, or other populations' light in the box.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_scale_diagnostic`` (differentiating
+a turn and maximising its effects), ``tests/theory/test_refine_iteration.py::test_scale_diagnostic_code``
+(tilted geometry and an anisotropic window).
+
+**Code:** :func:`anri.refine.boxes._scales`.
+
+**Starting without a known frame phase.** For a numerical starting point, average the *model*
+over a uniform shift of the bin grid by one period. This integrates every nonconstant Fourier
+harmonic to zero. For the residual displacement use the upper bound
+
+.. math::
+    :label: rf-phase-start
+
+    \overline{\operatorname{E}u}=0,\quad\bar\kappa=0,\quad
+    \overline{\operatorname{E}u^2}=h^2/12,\qquad
+    \overline{(\operatorname{E}u)^2}\le\overline{\operatorname{E}u^2}.
+
+These follow by period-averaging :eq:`rf-omega-saw` and the squared sawtooth, and by nonnegative
+conditional variance. The starting problem uses the pooled displacement variance and the weight
+in :eq:`rf-omega-mean-error` with :math:`h^2/12` in place of its phase variance. This is a working
+weight for the initialisation. It makes no claim that phases are random in the experiment. Return to
+the measured phases, the instrument floor and the original weights for the fit and its rank test.
+Report the final undamped decrement. The start alone is unsuitable for reporting sub-frame precision.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_phase_start`` (period average and conditional variance),
+``tests/theory/test_refine_iteration.py::test_phase_start_code`` (units and direction on a tilted axis).
+
+**Code:** :func:`anri.refine._iterate._initial_variance`.
+
+**Restoring the frame phase in stages.** A jump from :eq:`rf-phase-start` to a sharp kernel can
+reach a different local minimum. For initialisation only, translate the grid by an independent
+normal shift :math:`\delta` of standard deviation :math:`e`. Its mean-square shift is a numerical
+parameter and does not broaden the physical diffraction profile. The reading is
+:math:`X-u(X+\delta)` with :math:`u` the periodic rounding error. It is not the reading of a
+photon displaced by :math:`\delta`. Conditioning on :math:`X+\delta` gives
+:math:`\operatorname{Cov}(X,u)=v\kappa(v+e^2)` for incident variance :math:`v`.
+If :math:`\rho` is the fraction of the fundamental harmonic retained, then
+
+.. math::
+    :label: rf-restore-phase
+
+    \rho=\exp(-2\pi^2 e^2/h^2),\qquad
+    b_k(v+e^2)=\rho^{k^2}b_k(v),\qquad
+    \operatorname{Var}(X-u(X+\delta))=v(1-2\kappa(v+e^2))+\operatorname{Var}_{v+e^2}u.
+
+Use the same :math:`v` in :eq:`rf-rounded-coordinates`'s linear covariance, adding :math:`e^2`
+only in the harmonics. For a continuous route between the two working weights use the convex
+combination of their covariances with coefficients :math:`1-\rho,\rho`, positive definite
+after the same count floor is added. This is a choice of optimisation path. Intermediate
+weights and solutions give no physical uncertainty estimate. Retain the objective and reason
+for stopping at each stage. The reported fit always uses :math:`\rho=1` and its original weights,
+rank and tolerance. Compare competing initialisations on this objective. A stationary point
+with a larger objective is not equivalent to a better one merely because its rank is full.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_restore_phase`` (Gaussian shift and
+projection), ``tests/theory/test_refine_iteration.py::test_restore_phase_code`` (independent
+rounded moments at a nonzero shift).
+
+**Code:** :func:`anri.refine._iterate._rounded`. The path is part of the estimator.
+
+**Restarts and the doubled width.** First fit both widths independently from the index.
+If only one fit converges, its fitted moments also give a starting point for the other
+one. Retry that width on its own full objective, measured phase and original tolerances.
+Retain the first attempt, including its history and cause of failure. No step or normal
+matrix combines widths. Starting at the other width changes which stationary point can be
+reached, so record the restart when reporting the width check. A stationary point reached
+from this start is no guarantee of uniqueness. For a profile comparison a converged moment
+solution may initialise :math:`V` and :math:`\matr M`, with a stated initial covariance
+for each population. Do not equate :math:`\matr D` to :math:`\matr S`. A proposed start has
+no evidential weight of its own.
+
+**The accepted step.** For the data :math:`\vec{T}`, define the whitened residual
+:math:`\vec{r}=\matr{L}(\vec{T}-\sum_j\vec{p}_{:j})` and :math:`\matr{A}=\matr{L}\matr{J}`.
+An undamped step solves the original linear least squares problem. To shorten a step in poorly
+measured directions during the iteration, take :math:`\lambda\ge0` and solve
+
+.. math::
+    :label: rf-joint-step
+
+    (\matr{H}+\lambda\matr{S}_H^2)\vec{s}=\vec{b}=\matr{A}^T\vec{r},\qquad
+    |\vec{r}|^2-|\vec{r}-\matr{A}\vec{s}|^2
+      =2\vec{s}^T\vec{b}-\vec{s}^T\matr{H}\vec{s}
+      =|\matr{A}\vec{s}|^2+2\lambda|\matr{S}_H\vec{s}|^2.
+
+A nonzero step gives a descent direction when :math:`\matr{H}` has full rank. Evaluate the entire new
+prediction before accepting a decrease. An individual turn's improvement in :eq:`rf-turn-search` need
+not survive simultaneous moves. Damping changes the route to a stationary point. It gives no global
+convergence guarantee. Check the undamped decrement :math:`\vec{b}^T\matr{H}^{-1}\vec{b}` at the returned
+point. This is the squared norm of the projection of the residual onto the whitened tangent space.
+A run that exhausts its step budget, leaves the model's domain or cannot resolve the rank must report failure.
+No damped inverse is used for uncertainties.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_joint_step`` (differentiate the local objective,
+substitute its normal equations and prove the projection is symmetric and idempotent).
+
+**Curvature left out by Gauss-Newton.** For :math:`\Phi=\vec r^T\vec r/2`,
+:math:`\nabla\Phi=-\vec b` and
+:math:`\nabla^2\Phi=\matr H+\sum_i r_i\nabla^2r_i`. The second term is zero at a perfect
+fit. Where the undamped normal matrix has a small eigenvalue even a small residual can matter.
+For instance damping by :math:`\lambda` reduces the linear step in a scaled eigendirection of
+eigenvalue :math:`h` by the factor :math:`h/(h+\lambda)`, regardless of which direction
+required shortening. To correct the curvature along a measured step use secants of the *whole*
+objective. Starting each time from :math:`\matr B=\matr H^{-1}`, apply the inverse BFGS update
+in chronological order to the most recent accepted steps. Write
+:math:`\vec s=\vec x_{\rm new}-\vec x_{\rm old}`, :math:`\vec y=\vec b_{\rm old}-\vec b_{\rm new}`
+and keep an update only for :math:`d=\vec s^T\vec y>0`. Require symmetry, a positive quadratic
+form and the secant :math:`\matr B_+\vec y=\vec s`. Split a covector as
+:math:`\vec z=\vec z_\perp+\alpha\vec y`, where
+:math:`\alpha=\vec s^T\vec z/d` and :math:`\vec s^T\vec z_\perp=0`.
+On that perpendicular subspace preserve the old bilinear form. The secant kills the cross
+term and fixes the last term. Thus
+
+.. math::
+    :label: rf-secant
+
+    \vec z^T\matr B_+\vec z=\vec z_\perp^T\matr B\vec z_\perp+\alpha^2 d,\qquad
+    \matr B_+\vec z=\vec u+\vec s(\alpha-\vec y^T\vec u/d),\qquad \vec u=\matr B\vec z_\perp .
+
+This is strictly positive for nonzero :math:`\vec z`. The second equality follows by differentiating
+the first with respect to :math:`\vec z`. Apply the perpendicular projections newest first, solve
+with the current undamped normal, then return oldest first. A bounded history saves storage and
+leaves the objective, rank test, stopping criterion and reported uncertainties unchanged.
+For :math:`\vec p=\matr B_+\vec b` the directional derivative is
+:math:`-\vec b^T\vec p<0` away from stationarity. Starting at one, halve the step length :math:`t`
+until volumes are positive and :math:`\Phi(\vec x+t\vec p)\le\Phi(\vec x)-t\vec b^T\vec p/4`.
+Differentiability in the interior guarantees this for sufficiently small positive :math:`t`
+in exact arithmetic. Failure to resolve a decrease is reported. There is no global minimum guarantee.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_secant`` (objective Hessian, decomposition,
+secant and positive form), ``tests/theory/test_refine_iteration.py::test_secant_code``
+(composition against explicit full inverse updates).
+
+**Code:** :func:`anri.refine._iterate._secant`. The iteration is an estimator, tested by recovery
+from rendered measurements.
+
+**Screening a proposed step.** In the profile fits with fixed or free spread, an inverse
+update can carry a large step from an earlier, very different curvature. Let
+:math:`\Phi` be the negative composite log likelihood. Write the tangent model
+of its change as
+:math:`q(\vec p)=\vec p^T\matr H\vec p/2-\vec b^T\vec p`, with
+:math:`\vec b=-\nabla\Phi` and positive definite :math:`\matr H`. Check the
+same sufficient decrease as in :eq:`rf-secant` on this model before a full trial.
+For :math:`\matr H=\matr S_H\matr U\Lambda\matr U^T\matr S_H`,
+
+.. math::
+    :label: rf-profile-screen
+
+    q(\vec p)\le-\vec b^T\vec p/4
+    \iff 2\|\Lambda^{1/2}\matr U^T\matr S_H\vec p\|^2\le3\vec b^T\vec p,\qquad
+    q(\matr H^{-1}\vec b)=-\vec b^T\matr H^{-1}\vec b/2.
+
+Expanding the quadratic gives the equivalence. If the proposed secant fails
+this test, use the undamped normal step, which satisfies it. Then check
+feasibility and, if necessary, solve the full constrained quadratic below.
+This choice only changes the proposed direction. The nonlinear objective must
+still decrease sufficiently, with the full undamped stationarity test at the
+final point. The model inequality does not guarantee a saving. For example
+with curvature :math:`h`, a scalar secant inverse :math:`r/h` for :math:`r>0`
+and nonzero score, the quadratic requires :math:`t\le3/(2r)`. At :math:`r=128`
+the secant therefore needs seven halvings on this quadratic while the normal
+step needs none. A true objective flatter than its model can accept longer steps.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_profile_screen``
+(expansion, optimal trial and halvings),
+``tests/theory/test_refine_iteration.py::test_profile_screen_code``
+(retained and replaced directions with exact binary inputs).
+
+**Code:** :func:`anri.refine._iterate._direction`.
+
+**Choosing the initial inverse for a profile step.** A sequence of
+short accepted steps can indicate missing curvature in the tangent model.
+For the last accepted pair :math:`\vec s,\vec y` of :eq:`rf-secant`,
+let :math:`\matr H` be the new full-rank tangent normal and
+:math:`\matr B=\matr H^{-1}`. When :math:`\vec s^T\vec y>0` choose a
+scalar by matching the observed step in the norm of the tangent model.
+
+.. math::
+    :label: rf-profile-scale
+
+    \gamma_*=\frac{\vec s^T\vec y}{\vec y^T\matr B\vec y},\qquad
+    \|\vec s-\gamma\matr B\vec y\|_{\matr H}^2
+       =\|\vec s-\gamma_*\matr B\vec y\|_{\matr H}^2+
+       (\gamma-\gamma_*)^2\vec y^T\matr B\vec y,\qquad
+    \vec y^T\matr B\vec y=
+       \|\Lambda^{-1/2}\matr U^T\matr S_H^{-1}\vec y\|^2.
+
+Substitute the inverse and complete the square. For trials with
+:math:`0<\gamma\le 1` the minimiser is :math:`\min(1,\gamma_*)`.
+With no positive pair use one. Use :math:`\gamma\matr B` in the
+perpendicular subspace of :eq:`rf-secant` before **all** stored updates.
+The positive-form and descent arguments there still apply. In particular
+if the actual objective is quadratic with curvature
+:math:`a\matr H` for fixed :math:`a>1`, every nonzero pair gives
+:math:`\gamma=1/a`. Each inverse update then leaves this exact inverse
+unchanged. The next unrestricted proposal minimises the quadratic,
+even if the direction changes. A single scale cannot in general correct
+different curvature errors in different directions. It can slow steps if
+the curvature changes between trials. Keep the tests of
+:eq:`rf-profile-screen` and the full nonlinear objective. Do not rescale
+the rank, decrement, constrained normal or error propagation.
+
+For the profile iteration start with unit scaling. Activate this scale
+for subsequent proposals after the first finite, feasible trial fails
+the sufficient decrease test. With :math:`d=\vec b^T\vec p>0`,
+write its measured change as :math:`-td+t^2 h_t/2`. Failure implies
+:math:`2t h_t>3d` in exact arithmetic, by the same expansion as
+:eq:`rf-profile-screen`. This detects a proposal whose *measured*
+curvature is too large for the step even when its model passed.
+An initial trial shortened for feasibility alone does not establish
+that inequality. A restart resets the scale and the stored secants.
+For comparison, also test unit scaling throughout and scaling from the
+first positive pair. The trigger is a choice of optimisation path.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_profile_scale``
+(projection, inverse and quadratic case),
+``tests/theory/test_refine_iteration.py::test_profile_scale_code``
+(composition including an unchanged direction and a capped factor).
+
+**Code:** :func:`anri.refine._iterate._direction`,
+:func:`anri.refine._iterate._secant`.
+
+**Keeping the measured curvature in the interior.** A residual can make
+the objective either steeper or flatter than its tangent model. For
+example take the two residuals :math:`(u x,a+v x^2/2)` at a stationary
+point :math:`x=0`, with :math:`u\ne 0`. Let :math:`H` be the tangent
+normal and :math:`K` the exact second derivative there. In the local
+quadratic with :math:`K>0` a nonzero secant learns the inverse
+:math:`1/K` in one dimension. For a score :math:`b\ne 0`,
+
+.. math::
+    :label: rf-profile-measured
+
+    H=u^2,\quad K=u^2+av,\qquad
+    p=b/K,\qquad
+    \frac{H p^2}{b p}=\frac H K,\qquad
+    \frac{K p^2}{b p}=1.
+
+Thus :eq:`rf-profile-screen` can discard an exact local correction
+when :math:`0<K<2H/3`. In a different direction with :math:`K>3H/2`
+the replacement by the tangent step can itself require shortening.
+For an alternative on the interior, keep the positive inverse updates
+of :eq:`rf-secant`. They minimise the model with the inverse of the
+updated matrix as its curvature, since :math:`\matr B_+^{-1}\vec p=\vec b`.
+In this model the last ratio is always one. The volume guard still
+applies. Always test actual decrease. This choice makes no assertion
+that the secants give the true curvature, and does not change the
+rank, uncertainty or undamped stopping test. With a free covariance
+this alternative applies only to interior proposals. On a face or
+if the proposed covariance is inadmissible, solve the original
+tangent cone problem below. Its certificate still uses the tangent
+normal. Feasibility and actual loss are checked on each trial.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_profile_measured``
+(residual Hessian, secant and both rejection cases),
+``tests/theory/test_refine_iteration.py::test_profile_measured_code``
+(retained secant and volume guard).
+
+**Code:** :func:`anri.refine._iterate._direction`.
+
+**Shortening a rejected trial.** An optional alternative to halving
+in :eq:`rf-secant` uses information already paid for. Let
+:math:`C(t)=2\Phi(\vec x+t\vec p)` and
+:math:`d=\vec b^T\vec p>0`. A failed finite trial at :math:`t>0`
+gives :math:`C(t)-C(0)>-td/2` in exact arithmetic. The quadratic
+matching both values and the initial derivative has the following
+minimiser :math:`t_*`.
+
+.. math::
+    :label: rf-profile-shorter
+
+    P(z)=C(0)-2dz+\frac{C(t)-C(0)+2td}{t^2}z^2,\qquad
+    \frac{t_*}{t}=\frac{td}{C(t)-C(0)+2td}\in(0,2/3).
+
+If the restriction is quadratic, this is its exact optimum. In the
+interior comparison, clip the ratio to :math:`[1/16,1/2]` to limit
+the response to higher derivatives and cancellation. The interval
+permits up to four halvings in one evaluation and guarantees at least
+one. Halve for infeasible, nonfinite or unresolved trials. The actual
+objective must still pass the original check, so a bad prediction
+can cost evaluations but cannot waive sufficient decrease. In exact
+arithmetic the geometric contraction and the strictly negative
+directional derivative imply termination in the interior. These
+bounds concern the search, not an accepted displacement or a
+physics parameter.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_profile_shorter``
+(interpolation, rejection bound and quadratic optimum),
+``tests/theory/test_refine_iteration.py::test_profile_shorter_code``
+(exact optimum, both caps and indistinguishable objectives).
+
+**Code:** :func:`anri.refine._iterate._shorter`.
+
+**Protecting a profile start.** Far from the solution a large step in a
+weakly measured direction can take one volume very nearly to zero.
+Then the lattice and spread columns of that population disappear and
+positivity can force short steps for the entire map. For a profile
+comparison, check the volume entries of the proposed step before the
+cone check. If any :math:`2|p_{V_i}|>V_i`, replace the proposal by
+:eq:`rf-joint-step`. The reference schedule tries
+:math:`\lambda=1,2,4,\ldots` until the test holds. One is the diagonal
+of the normal in scaled coordinates. When a single weak direction
+triggers this guard, the shift by one can slow many other directions.
+Try smaller shifts first as follows.
+For :math:`\vec a=\matr U^T\matr S_H^{-1}\vec b` and
+:math:`\matr C=\matr U\Lambda\matr U^T`, write :math:`d_i=(S_H)_{ii}`.
+Then
+
+.. math::
+    :label: rf-profile-volume-step
+
+    \vec p_\lambda=\matr S_H^{-1}\matr U(\Lambda+\lambda\matr I)^{-1}\vec a,
+    \qquad
+    d_i|p_{\lambda,i}|
+    \le\|\matr S_H\vec p_\lambda\|
+    \le\frac{\|\vec a\|}{\lambda+\lambda_{\min}(\matr C)},\qquad
+    2\vec b^T\vec p_\lambda- \vec p_\lambda^T\matr H\vec p_\lambda
+    =\vec b^T\vec p_\lambda+\lambda\|\matr S_H\vec p_\lambda\|^2.
+
+Substitute the factored normal. The first inequality retains one
+square in a sum. The second follows by orthogonality and bounding every
+denominator by the smallest. Thus for strictly positive volumes and
+resolved columns the doubling terminates. The last identity guarantees
+sufficient *model* decrease, with positive descent away from stationarity.
+For instance a scaled unit diagonal and an otherwise isolated volume
+with an undamped step of :math:`-V` give :math:`-V/2` at the first
+damping. This preserves measurable lattice columns in that example.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_profile_volume_step``
+(normal equations, gain and component bounds),
+``tests/theory/test_refine_iteration.py::test_profile_volume_step_code``
+(coupled columns).
+
+Since the mean eigenvalue of the correlation matrix is one,
+:math:`0<l=\lambda_{\min}(\matr C)\le 1` at a resolved step. Try
+:math:`l,2l,4l,\ldots` up to (and including) one, shortening the last
+doubling if needed. If one fails, continue with the reference schedule.
+This is a finite search for a sufficient shift. Individual volume
+changes need not decrease monotonically. For each eigenvalue :math:`q`
+the multiplier relative to the undamped normal step is
+
+.. math::
+    :label: rf-profile-shift
+
+    \frac{q}{q+l}=\frac12+\frac{q-l}{2(q+l)},\qquad
+    \frac{q}{q+l}-\frac{q}{q+1}
+       =\frac{q(1-l)}{(q+l)(q+1)}\ge 0.
+
+Thus the first shift retains at least half the normal step in every
+eigendirection and exactly half in a weakest direction. No small
+eigenvalue is removed. Since the rank test requires
+:math:`l>n\epsilon\lambda_{\max}(\matr C)\ge\epsilon`, there are at most
+:math:`\lceil-\log_2\epsilon\rceil` extra matrix-vector products.
+They use the existing factorisation and require no detector evaluation.
+
+The factor two bounds a proposed **change**, with no bound on accumulated
+changes. It is an algorithmic choice. It can slow a large correction to
+a true volume. A binding covariance constraint can replace the proposal
+again with the joint feasible step below. The actual decrease, the rank,
+the final certificate and the covariance always use the undamped system.
+Report failure if arithmetic cannot find a finite descent direction.
+There is no lower limit on an estimated population's fraction. At zero
+its lattice is still unidentified.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_profile_volume_step``
+(normal equations, gain, component bounds and shifted eigenmodes),
+``tests/theory/test_refine_iteration.py::test_profile_volume_step_code``
+(coupled columns and successive doublings).
+
+**Code:** :func:`anri.refine._iterate._volume_step`.
+
+**A predictor using the light fractions.** An early volume change
+can also be bounded before computing the lattice change. Consider a
+simulation with fixed spread for this predictor. Partition the resolved
+normal of :eq:`rf-profile-rank` into volumes and all remaining columns
+:math:`\matr H=\left(\begin{smallmatrix}B&C\\C^T&A\end{smallmatrix}\right)`,
+with corresponding score :math:`(\vec g,\vec h)`. At fixed lattices
+the model is linear in volumes. Let :math:`f_{pi}` be population
+:math:`i`'s fraction of a cell's expected light. For illuminated cells
+these fractions sum to one. The log-light derivative with respect to
+:math:`V_i` is :math:`f_{pi}/V_i`. Define
+:math:`D_i=(\matr B\vec V)_i/V_i` and :math:`\matr D=\operatorname{diag}(D_i)`.
+All :math:`D_i` are positive at full rank. Set the volume increment
+:math:`a_i` to :math:`g_i/D_i` clipped to :math:`[-V_i/2,V_i/2]`,
+then take :math:`\vec z=\matr A^{-1}(\vec h-\matr C^T\vec a)` for the
+lattice columns. For :math:`\vec u=(\vec a,\vec z)`,
+
+.. math::
+    :label: rf-profile-fractions
+
+    \begin{split}
+    D_i V_i^2 &= \sum_p w_p f_{pi},\qquad
+    \vec a^T(\matr D-\matr B)\vec a
+      =\sum_{i<j} B_{ij}V_i V_j
+       (a_i/V_i-a_j/V_j)^2\ge 0,\\
+    2\vec b^T\vec u-\vec u^T\matr H\vec u
+      &\ge\vec a^T\matr D\vec a+\vec z^T\matr A\vec z
+       \ge\tfrac12\vec u^T\matr H\vec u .
+    \end{split}
+
+Substitute :math:`B_{ij}=\sum_p w_p f_{pi} f_{pj}/(V_i V_j)`,
+using nonnegative weights. A dark cell with zero sensitivity adds
+nothing. Expand the pairwise squares. Clipping towards zero gives
+:math:`a_i g_i\ge D_i a_i^2`. Substitution of the lattice equation
+cancels the two cross terms in the gain. Finally, apply the positive
+quadratic form to :math:`(\vec a,-\vec z)` to bound the cross term of
+:math:`\vec u`. Thus :math:`3\vec u^T\matr H\vec u\le4\vec b^T\vec u`,
+which suffices for the model check of :eq:`rf-profile-screen`. This
+uses only a diagonal bound on the volume curvature. No difference of
+physical parameters is added to the objective. For example, with
+ordinary Poisson cells and measured counts equal to :math:`r` times
+the model, the unclipped volume step is :math:`(r-1)\vec V` and the
+lattice step is zero, independent of how many sources share cells.
+
+For initialisation on a sharp simulation, compare a single accepted
+predictor per specified width with the joint trial of
+:eq:`rf-profile-volume-step`. Use the same nonlinear decrease rule,
+checking rank of all columns at each width. A width may be repeated.
+A pilot fixes the spread to a stated multiple of each site's **own**
+indexed spread or to the numerical scale in :eq:`rf-profile-pilot`. It is an optimisation path only. Return to the target
+spread model for every parameter estimate, rank and error calculation.
+A predictor can still move a lattice away from the useful solution.
+Keep the outcomes of alternate starts, including failures.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_profile_fractions``
+(full curvature, clipping bound, gain and proportional counts),
+``tests/theory/test_refine_iteration.py::test_profile_fractions_code``
+(coupled volumes and lattice columns).
+
+**Code:** :func:`anri.refine._iterate._fraction_step`.
+
+**An alternative lattice predictor.** The above lattice solve can
+amplify a small mismatch of the trial profile in a weak difference of
+overlapping populations. Keep the same volume proposal and form
+:math:`\vec q=\vec h-\matr C^T\vec a`. Let :math:`\matr A_{ii}`
+be a single population's principal lattice block of :math:`\matr A`.
+With :math:`\matr H` resolved, these blocks are positive definite.
+Use their inverses for the trial only, scaled by a measured light
+fraction. For :math:`\vec q\ne 0` put
+
+.. math::
+    :label: rf-profile-share-start
+
+    \begin{split}
+    \rho_i&=\frac{B_{ii}}{D_i}
+          =\frac{\sum_p w_p f_{pi}^2}{\sum_p w_p f_{pi}}\in(0,1],
+       &\vec y_i&=\rho_i\matr A_{ii}^{-1}\vec q_i,\\
+    t&=\min\left(1,\frac{\vec q^T\vec y}{\vec y^T\matr A\vec y}\right),
+       &\vec z&=t\vec y,\qquad
+       \vec q^T\vec z\ge\vec z^T\matr A\vec z .
+    \end{split}
+
+Substitute the volume derivatives of :eq:`rf-profile-fractions`.
+For example a contribution of one third in every illuminated cell
+gives :math:`\rho_i=1/3`. The scale compensates the factor from
+moving several similar sources at once. The last inequality follows
+from the definition of :math:`t` and positivity of both products.
+For zero :math:`\vec q` take :math:`\vec z=0`. In the gain expansion
+replace :math:`\vec h^T\vec z` by its lower bound
+:math:`\vec a^T\matr C\vec z+\vec z^T\matr A\vec z`. The same
+descent and screen inequalities hold. This trial can slow motion
+of a genuine weak difference. Always restore the joint iteration,
+and keep the joint rank and nonlinear decrease tests even on the
+predictors. A support with equal fractions at all sites can be
+rank deficient. The local blocks alone would miss this failure.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_profile_share_start``
+(fraction, projected gain and simultaneous correction),
+``tests/theory/test_refine_iteration.py::test_profile_share_start_code``
+(coupled and independent trial blocks).
+
+**Code:** :func:`anri.refine._iterate._fraction_step`.
+
+**A starting lattice from recorded moments.** A badly displaced
+sharp reflection can have negligible predicted light even on a
+well recorded arc. An alternative initial value uses
+:eq:`rf-statistic` directly. For population :math:`i` take all
+its indexed crossing and recorded cell pairs in the same fixed
+sensor tiles as the profile comparison. Use the indexed vector
+:math:`\vec q=\matr{UBI}_i^{-1}\vec h` of each crossing and
+the cell reading :math:`\vec r=\hat{\vec g}_p`. Write :math:`c`
+for that cell's corrected count in :eq:`rf-statistic` and
+:math:`w=c/|\vec q|^2`. Thus residuals are relative to the radius
+of the reflection. The simulation here has unit monitor ratios.
+One recorded cell can enter several sums. Do not assign exclusive
+ownership or select maxima. Define the starting lattice to minimise
+:math:`\sum w|\matr M\vec q-\vec r|^2` for that population.
+
+.. math::
+    :label: rf-profile-marks
+
+    \begin{split}
+    \matr A_i&=\sum w\vec q\vec q^T,\qquad
+    \matr Y_i=\sum w\vec r\vec q^T,\qquad
+    \matr M_i\matr A_i=\matr Y_i,\\
+    \operatorname{rank} J&=3\sum_i\operatorname{rank}\matr A_i,\qquad
+    \ker J=\{(\matr H_i)_i:\matr H_i\vec q=0
+                 \text{ for every positive weight in }i\},\\
+    \lambda_{\min}(\matr A_i)\|\matr M_i-\matr M_*\|_F^2
+       &\le\sum w|\vec r-\matr M_*\vec q|^2 .
+    \end{split}
+
+Here :math:`J` stacks the weighted residual derivatives for all
+nine entries per site. The three output rows are separate copies
+of the design with rows :math:`\sqrt{w}\vec q^T`, and different
+sites have separate starting variables. The normal equations make
+the fitted residual orthogonal to the difference from any reference
+:math:`\matr M_*`. Drop the nonnegative fitted residual sum of
+squares and use the minimum eigenvalue on each row to obtain the
+bound. Require three independent directions per site, positive
+determinants and a resolved minimum eigenvalue after diagonal scaling.
+Keep the indexed volumes. The weights and multiplicities in this
+auxiliary problem do not provide a likelihood or a noise model.
+
+**Filter (initial values only).** These readings can average
+different populations along the path and inherit the effects of
+censoring, parallax and binning. The bound controls a projection
+of the readings, without an assertion of small physical error.
+In particular, an angular error of one frame can be large relative
+to the width of a sharp peak. This optional start uses the statistic
+of recorded light alone. It never gives a count to a missing cell.
+Report the path from the index alone alongside this test. Discard
+the auxiliary normal and require the complete nonlinear score,
+including censored cells, full frame integration, free volumes and
+independent lattices, before reporting any reconstruction.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_marks``
+(residual derivative, rank, kernel and orthogonal projection),
+``tests/theory/test_refine_profile.py::test_profile_marks_code``
+(combine recorded zeroth and first moments for each crossing).
+
+**Code:** :func:`anri.refine._profile._mark_terms`.
+The starting estimator itself is checked on simulations.
+
+**Frame-sized trial widths.** A narrow indexed spread gives little
+overlap with light displaced by one frame, even when the indexed
+centre is within the search interval. An alternative initialisation
+uses only the scan spacing. Let :math:`h` now be the positive frame
+step in radians. A uniform displacement :math:`u` in a frame has
+variance :math:`h^2/12` by :eq:`rf-phase-start`. To set a numerical
+scale, take three independent copies in orthogonal tangent coordinates.
+For direction :math:`\vec n` of unit length, projection along any
+direction has the same variance. In particular with :math:`\vec u`
+the three displacements,
+
+.. math::
+    :label: rf-profile-pilot
+
+    \operatorname{Cov}(\vec u)=\frac{h^2}{12}\matr I,\qquad
+    \operatorname{Cov}(\vec u\times \vec n)
+       =\frac{h^2}{12}(\matr I-\vec n\vec n^T).
+
+The first statement uses the zero first moment and independence.
+Multiplying on both sides by the cross-product matrix and its
+transpose gives the second. Use a Gaussian rotation covariance
+:math:`a^2 h^2\matr I/12` for a trial at factor :math:`a`, with
+no added variance at zero. This matches a scale in rotation space.
+It does not identify a frame with an isotropic rotation, assert a
+physical distribution of the phase, or replace the frame integral.
+In particular the change in omega depends on the reflection. The
+calculation is a definition of starting widths. The subsequent
+iterations have the full measured frame edges, separate free centres
+and volumes, and the specified target spread model. Use no part of
+the trial curvature in the final certificate. Check both the final
+objective and the rank, since a starting choice can change which
+stationary point is reached.
+
+**Proof:** ``tests/theory/test_refine_iteration.py::test_profile_pilot``
+(one-frame moments and projection).
+
+A profile check on simulations
+------------------------------
+
+This separate check uses the generating model of :doc:`peak_shape`, in which a population
+has a single Gaussian rotation distribution propagated at its central lattice by
+:eq:`ps-rotation`. It tests recovery when that model is given. It cannot establish that a real
+population has this shape. It leaves all populations' positions and instrument parameters at
+the indexer's values. It frees an intensity :math:`V`, a central reciprocal deformation
+:math:`\matr M` and a symmetric sample-frame rotation covariance :math:`\matr S` in radians
+squared per population. Here :math:`\matr M` is the **central lattice of the simulator**.
+It differs from the rotation average of a distribution of exact rotations. In particular
+:math:`\matr S` is not :eq:`rf-central-moments`'s :math:`\matr D`. Use :eq:`rf-effective-stretch`
+with the central lattice alone for this comparison. Each population is free to move independently.
+
+**An anisotropic simulation.** In addition to fitting the existing phantoms, test
+the off-diagonal entries independently of the starting widths. Use the same positions,
+central lattices, intensities and scalar rotation widths :math:`\sigma_i`. Take the
+matrix :math:`A` of ``test_peak_cov_rotation_code``, and let :math:`P_i` be the cyclic
+coordinate permutation by the phantom's cell number modulo three. Render with
+
+.. math::
+    :label: rf-profile-tensor
+
+    S_i=3\sigma_i^2 P_i A A^T P_i^T/\operatorname{tr}(A A^T).
+
+**Definition:** a synthetic validation case only. The quadratic form is
+:math:`3\sigma_i^2\|A^TP_i^T v\|^2/\operatorname{tr}(AA^T)\ge0`. Trace invariance
+under permutations gives :math:`\operatorname{tr}(S_i)=3\sigma_i^2`. The fit receives
+the original isotropic index, without the cell numbers, axes or scale of this perturbation.
+The same three coordinate pairs test both diagonal and off-diagonal sensitivities by
+:eq:`ps-rotation`. A null direction is still possible if the projected axes sampled along
+the rays fail the joint test in :eq:`rf-profile-rank`.
+
+**Which counts can be used after grouping?** Work on the graph of the frame with the detector's
+eight-neighbour edges and independent Poisson cells. Take a fixed integer cut :math:`c` and
+group size :math:`m`, with no background subtraction, saturation, cap or shared pixels. Let
+:math:`B` denote the graph induced by kept pixels (:math:`N>c`), :math:`K` the recorded set
+of :eq:`rec-recorded` and :math:`G_m` the union of components of size at least :math:`m`.
+Use :math:`A_p=1` when, after **deleting** :math:`p`, some neighbour belongs to such a
+component. Then, with :math:`D(p)` the set of neighbours,
+
+.. math::
+    :label: rf-profile-neighbour
+
+    A_p={\bf1}\{D(p)\cap G_m(B\setminus\{p\})\ne\varnothing\}
+        ={\bf1}\{D(p)\cap G_m(K\setminus\{p\})\ne\varnothing\},
+    \qquad A_p\perp N_p,\qquad
+    A_p=1\ \Longrightarrow\ {\bf1}_{p\in K}={\bf1}_{N_p>c}.
+
+Every qualifying component after deletion belonged to a qualifying component before deletion.
+Removing unrecorded components therefore changes none of them. The first expression uses
+only other cells, the second is observable. For any recorded pixel, a qualifying component
+adjacent to it after deletion has at least :math:`m` vertices reachable from that neighbour by
+at most :math:`m-1` edges. This finite graph test works even when the deleted pixel was a
+bridge. For an unrecorded pixel, :math:`A_p=1` precisely on :math:`\partial K` of
+:eq:`rec-likelihood`.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_neighbour`` (deletion, observability
+and the recording event on every kept pattern of a two-by-three frame),
+``tests/theory/test_refine_profile.py::test_profile_neighbour_code`` (including bridges, frame
+and detector edges).
+
+**Code:** :func:`anri.refine._profile._neighbours`.
+
+For :math:`A_p=0`, whether :math:`p` *would* be recorded if kept still depends only on other
+pixels. Given this event and :math:`N_p>c`, its count is a Poisson variate conditioned to exceed
+the cut. Write :math:`\mu=\mu_p` for the predicted raw light, summed over all populations
+**before** recording, :math:`d=c+1`, :math:`p_j=e^{-\mu}\mu^j/j!`,
+:math:`q=\sum_{j=0}^c p_j` and :math:`u=1-q`. The following composite log likelihood uses
+every recorded count and its measured perimeter. It avoids evaluating :math:`Z_m` by leaving
+out the unobserved, unqualified cells and the selection probability of isolated positives.
+Even for :math:`m=1` this sparse choice can lose information relative to a full censored fit.
+It includes every recorded tail cell.
+
+.. math::
+    :label: rf-profile-score
+
+    \begin{array}{c|c|c|c}
+       &\ell_p&s_p=\partial_{\log\mu}\ell_p&w_p=-\partial_{\log\mu}s_p\\ \hline
+    p\in K,\ A_p=1 & \log p_y & y-\mu & \mu\\
+    p\in\partial K & \log q & -b & b(d-\mu+b)\\
+    p\in K,\ A_p=0 & \log p_y-\log u &y-a&\mu+(a-\mu)(d-a)\\
+    \text{otherwise} &0&0&0
+    \end{array}
+    \quad b=\mu p_c/q,\qquad a=\mu+\mu p_c/u.
+
+Here :math:`\partial_\mu q=-p_c` by telescoping. For an eligible cell the two possible
+score terms average to zero, since
+:math:`\sum_{y>c} p_y(y-\mu)=\mu p_c`. Otherwise the conditional mean of a recorded count
+is :math:`a`, so its score also averages to zero. This argument conditions on other *incident*
+counts for one term at a time. It does not condition all terms simultaneously on the observed
+set. The expected sum of the scores vanishes for a correct fixed experiment, even though
+neighbouring terms are dependent. A selection of populations from the same observation can
+introduce further dependence.
+
+The last nonzero curvature is the variance of the conditional count. The middle one is
+positive for :math:`\mu>0` since :math:`\mu-b=\operatorname E[N\mid N\le c]\le c`. Evaluate
+the two tails with the indexer's :eq:`lik-censored` and :eq:`lik-saturated-series`.
+For the recorded terms subtract the constant :math:`\log p_y(y)` from the log likelihood.
+A conditional term can then give a negative cost. For absent light on the perimeter take the
+zero limit. A trial with an unrepresentably small prediction at a recorded cell must fail
+explicitly. Never add a fictitious background.
+
+For comparing different orders of summation, account for the signed
+terms. Each recorded contribution to the cost is bounded below by
+:math:`\log p_y(y)\ge-y` since the appropriate probability is at
+most one and :math:`y!\le y^y`. Missing contributions are
+nonnegative. Thus the sum of absolute contributions to **twice**
+the cost is at most twice the cost plus four times the recorded
+photon count. Indeed :math:`|x|=x+2\max(0,-x)`. Splitting a cost
+between visits in nonnegative fractions summing to one preserves
+this bound. For fixed summands, a sum of at most :math:`n` terms
+with relative rounding per addition at most :math:`u` has absolute
+error at most :math:`nu/(1-nu)` times the sum of their magnitudes
+when :math:`nu<1`. Expand the products of the rounding factors and
+bound the terms of degree :math:`k` by :math:`(nu)^k`. If the computed sum is
+:math:`C`, the photon count is :math:`Y` and the absolute error is
+:math:`E`, replace the exact sum by its upper bound :math:`C+E`.
+Rearranging :math:`E\le nu(C+4Y+E)/(1-nu)` gives
+:math:`E\le nu(C+4Y)/(1-2nu)` for :math:`nu<1/2`.
+This checks an accumulation scale only. Re-evaluating the forward calculation
+can also change the summands.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_score`` (telescoping, derivatives,
+means and variance), ``tests/theory/test_refine_profile.py::test_profile_score_code`` (log
+likelihood, score and curvature from independent sums).
+
+**Code:** :func:`anri.refine._profile._terms`.
+
+**Clipping in a simulation.** The angular and pixel cells used to
+write a simulated peak can stop while its tails still carry light.
+A wider search during refinement cannot recover photons that were
+never generated. For one address let :math:`Y_s\ge0` be each
+integrated source before the simulator's finite window and
+:math:`I_s` membership of that address in the source's actual
+rendered footprint, including peak selection. Hold the geometry,
+exposure and populations fixed. For this comparison take the
+same list of sources before clipping. Write
+
+.. math::
+    :label: rf-profile-footprint
+
+    \begin{split}
+      \lambda&=\sum_s I_s Y_s,\qquad
+      \mu=\sum_s Y_s,\qquad
+      \mu-\lambda=\sum_s(1-I_s)Y_s\ge0,\\
+      \mathrm d\lambda&=\sum_s I_s\,\mathrm d Y_s
+           \qquad\text{on an open set with constant membership},\\
+      \operatorname E_\lambda[s_p(\mu)\mid A_p=1]
+         &= (\lambda-\mu)u_\lambda+\lambda p_c(\lambda)
+                            -q_\lambda b_\mu,\\
+      \operatorname E_\lambda[s_p(\mu)\mid A_p=0,D_p=1]
+         &= u_\lambda(a_\lambda-a_\mu).
+    \end{split}
+
+Here :math:`D_p` means that a kept :math:`p` would be recorded,
+an event determined by the other counts. Use the zero limit of the
+last row at :math:`\lambda=0`. For either event the expectation
+sums over **all** outcomes of :math:`N_p`. Shifting the factorial in
+the first moment above the cut gives
+:math:`\lambda(u_\lambda+p_c(\lambda))`, proving the last two
+lines by :eq:`rf-profile-score`. For :math:`0\le\lambda<\mu`
+the first score has strictly negative expectation. The censored score
+is nondecreasing in the count, with first jump
+:math:`d-\mu+b_\mu=d-\operatorname E_\mu[N\mid N\le c]>0`
+and subsequent jumps one. Add an independent Poisson variable of
+mean :math:`\mu-\lambda` to the smaller count. The sum has mean
+:math:`\mu` and Poisson law by the binomial theorem, and the score
+increases with positive probability to a variable of mean zero.
+The second expectation is also negative for :math:`0<\lambda<\mu`
+since the derivative of :math:`a` in log mean is the strictly
+positive conditional variance. Thus a systematic excess prediction
+can drive a volume score down even with the true lattice. The sign
+of any induced lattice error depends on its derivative. Missing
+sources elsewhere can give the opposite error.
+
+For a replay use the original :doc:`peak_shape` window dimensions,
+the renderer's actual sequence of frame sizes, and the row's own
+integrated frames. The largest class can be smaller than the given
+frame cap. If the simulator subdivided a row into sweeps, repeat that
+partition before selecting the peaks and centring their windows.
+The sorted insertion index of a centre outside a sweep stops at
+its edge. Cutting an already rendered row need not give the same
+light. Check :eq:`ps-face-sum` separately in each sweep. The minimum
+capture diagnostic in :func:`anri.simulate.stages.write_rendered_rows`
+is the smallest captured share of the in-range Gaussian among
+selected peaks with at least half the Gaussian in range. A maximum
+absolute face loss uses neither this division nor this selection.
+Both describe Gaussian fractions before applying the per-frame
+intensity weights. Recompute the footprint for each proposed lattice if
+testing the exact finite simulation. At a class change or a change
+of origin, a term can jump by its entire light. A derivative on one
+side does not certify stationarity across that change. A replay at
+the true lattice is only a validation diagnostic. Never use a mask
+computed from the truth for a fit. Finite simulator footprints are
+not a model of exposure or censoring in an experiment.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_footprint``
+(positive lost light, differentiation, shifted moments, Poisson
+addition and the score jump). The replay uses the existing forward
+renderer. Window effects measured on the simulations are diagnostics.
+
+**Replay of finite simulation windows at selected addresses.** Work
+one sweep at a time, keeping indices in increasing angle order.
+Here the scan is increasing with fixed translation and unit exposure,
+and each tile lies entirely in one sweep. Let :math:`\mathcal W`
+be the simulator's ordered frame classes, :math:`2A+1` the largest,
+:math:`h` the median frame centre spacing measured from the edges,
+and :math:`\sigma_\omega` the spread in degrees **before** the beam
+fold, including the variance floor. Select the least available class
+:math:`2a+1` reaching
+:math:`2\lceil 3.5\sigma_\omega/h+1/2\rceil+1`, saturating at the
+largest. This reproduces the choice in :doc:`peak_shape`. Let
+:math:`(j,S,F)` be the origins from the forward renderer on the
+*largest* class with a single pixel per frame. Thus :math:`j`
+is the first frame and :math:`S_i,F_i` are the central pixels at
+offset :math:`i`. Let :math:`s_0,f_0` be the actual detector
+half widths in pixels. For a real detector address :math:`(n,s,f)`
+and forward peak selection flag :math:`P`, the footprint indicator is
+
+.. math::
+    :label: rf-profile-window
+
+    \begin{split}
+       i&=n-j, \qquad j_a=j+A-a,\\
+       I(n,s,f)&=P\,
+         \mathbf 1_{\{|i-A|\le a\}}\,
+         \mathbf 1_{\{|s-S_i|\le s_0\}}\,
+         \mathbf 1_{\{|f-F_i|\le f_0\}} .
+    \end{split}
+
+Here indices outside the largest frame class give zero. To see the
+identity, let :math:`c` be the left insertion index of the wrapped
+folded centre into this sweep's edges, minus one. Its value may be
+:math:`-1` or the sweep length. A class begins at :math:`c-a`.
+For any frame common to two classes the same conditional mean of
+omega is computed on its actual interval. The rounded conditional
+detector centres therefore agree in both, regardless of the window
+width. Enumerating consecutive detector indices about these integers
+gives the last two indicators. Render the prescribed tile through
+the ordinary cell integral on **that sweep** and apply the indicators.
+No renormalisation by the retained fraction occurs. On a fixed open
+piece differentiation follows :eq:`rf-profile-footprint`. This
+reproduces finite membership for tested sources only. A source
+absent from the candidate list cannot be recovered by this check.
+
+One can retrieve the same centres without evaluating
+:math:`2A+1` frames per tile. The frame of the central insertion
+:math:`c=j+A` is the origin of a one-frame window on the whole
+sweep. For :math:`T` consecutive frames beginning at :math:`t`,
+slice their original :math:`T+1` edges and the original frame
+bounds. Preserve the sweep midpoint for wrapping. If
+:math:`c'` is the insertion frame in the slice, counting the
+edges strictly below the wrapped centre gives
+:math:`c'=\min(T,\max(-1,c-t))`, including equality at an
+edge. A window of length :math:`2T+1` on this slice contains
+every tile frame since :math:`0\le k<T` implies
+:math:`0\le k-c'+T\le 2T`. Its frame at offset
+:math:`k-c'+T` is the physical frame :math:`t+k`. Its
+two detector centres are the same as those on the full sweep
+by the interval argument above. Use these centres, but test
+:math:`|t+k-c|\le a`, peak selection and the class on the
+*whole sweep*. Using the clipped insertion for this last test
+would admit light outside the actual window.
+
+It is possible to evaluate the indicators and intensities separately.
+Concatenate each sweep's **actual** frame intervals, centres and
+transmissions for the fixed-tile integral. Leave the mask on each
+sweep. Fixed translation makes every acquisition rate zero. Thus
+each evaluation of the beam log weight and both its derivatives
+uses the same position in either representation, even outside the
+angular range. Inducting over the beam iterations gives the same
+folded mean and covariance. Check that the selected folded centre
+wraps to the same turn in both representations or fail the evaluation.
+The frame integral and its conditional detector integrals then use
+identical bounds and identical means. The residual beam factor uses
+the same physical rotation and transmission in that frame. These
+are all factors of :func:`anri.fwd.render.render_peaks`. Outside a
+window the intensity and its derivatives on that piece are zero.
+In particular do not replace the sweep's first or last angular
+edge by an interpolated edge spanning adjacent sweeps.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_window``
+(index translations, cropped frame bounds and a common conditional mean),
+``tests/theory/test_refine_profile.py::test_profile_window_code``
+(exact membership including outside centres, ties and saturation).
+
+**Code:** :func:`anri.refine._profile._window_mask`. The complete
+replay is also compared to native centred windows in the rendering
+software checks.
+
+**Filter (holding a simulation footprint fixed).** A comparison
+can isolate the discontinuous part of the simulator. Keep the
+original address set and all its censoring and conditioning flags.
+At a specified start :math:`a` estimated from the data, record the
+indicator of :eq:`rf-profile-window` for every listed source and
+address. Never take it from simulation truth. With :math:`Y_s(x)`
+the current integrated light at one address, define its moving
+and fixed-window predictions, and the light affected by changes in
+membership, by
+
+.. math::
+    :label: rf-profile-anchor
+
+    \begin{split}
+       \mu(x)&=\sum_s I_s(x)Y_s(x),\qquad
+       \nu_a(x)=\sum_{s:I_s(a)=1} Y_s(x),\\
+       D_a(x)&=\sum_s |I_s(x)-I_s(a)|\,Y_s(x),\qquad
+       |\mu(x)-\nu_a(x)|\le D_a(x),\\
+       |\Phi_p(\mu)-\Phi_p(\nu_a)|
+         &\le\begin{cases}
+           D_a,&\text{censored},\\
+           \max(|s_p(\mu)|,|s_p(\nu_a)|)\,
+                   |\log\mu-\log\nu_a|,&\text{recorded, both means positive}.
+           \end{cases}
+    \end{split}
+
+Here :math:`\Phi_p` is one negative log probability up to a
+constant. Separate the nonnegative light added and removed by the
+change. The absolute difference of those totals is bounded by
+their sum. For a censored term the derivative with respect to the
+mean is :math:`p_c/q\in[0,1]` by :eq:`rf-profile-score`. For a
+recorded term the negative derivative with respect to log mean is
+the score there, nonincreasing because its negative derivative
+is either the Poisson variance or the conditional variance.
+Integrate between the two log means to obtain the bound. A dark
+prediction at an observed positive is a failure even if its lost
+light is small. If the two indicators agree identically in an open
+neighbourhood, the two costs, scores and derivatives there agree
+where defined. Equality of the means at one point alone is not
+enough. The derivatives of the light added and removed can differ.
+
+Repacking with the fixed indicator keeps exactly the pairs with
+:math:`I_s(a)=1`, including those with zero light at the start.
+This is substitution of a binary multiplier in a finite sum. Keep
+each receiver, its frame and, on shared addresses, its original
+visit and divisor even if no pair survives at that receiver.
+Sum the light first. The same restriction of the source list
+applies to the derivative on the fixed piece. The forward
+renderer still checks the current existence of a diffraction
+root. Holding the window does not smooth the root equation.
+
+This is a numerical diagnostic for these simulations only. It
+removes entry and exit through moving windows, so it admits light
+from outside the trial footprint and can miss light entering it.
+An incorrect choice at the start can bias any of the fitted
+parameters. Retain the moving-window comparison and the original
+wide calculation. Report the anchor, membership and support checks,
+the fixed problem's rank and decrement and the moving loss on
+the same lattice. Never infer moving-window stationarity from a
+fixed-window fit.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_anchor``
+(nonnegative added and removed light, censoring probability,
+integrated score bound and unequal tangent at equal means).
+Repacking is checked against the uncompressed source lists at
+the software level.
+
+**Scoring the archived Al simulations.** The stored rotation and strain in these
+validation fixtures come from the right polar factors of
+:math:`F=\mathrm{UBI}_{\rm true}^{-1}\mathrm{UBI}_{\rm ref}`. If
+:math:`F=L\Lambda H^T` is its singular value decomposition, put :math:`R=LH^T`
+and :math:`E_0=H(\Lambda^{-1}-I)H^T`. Using the unstrained reference of
+:doc:`conventions` with :math:`B\,\mathrm{UBI}_{\rm ref}=U_0^T` gives
+
+.. math::
+    :label: rf-profile-truth
+
+    \mathrm{UBI}_{\rm true}=\mathrm{UBI}_{\rm ref}(I+E_0)R^T,
+    \qquad U_{\rm true}=RU_0,\qquad
+    E_{\rm true}=\sqrt{(B\,\mathrm{UBI}_{\rm true})^T(B\,\mathrm{UBI}_{\rm true})}-I
+                =R E_0 R^T.
+
+Indeed :math:`F^{-1}=H\Lambda^{-1}L^T`. The positive square root follows by
+orthogonal conjugation, since all singular values are positive. This distinction
+is substantial for twins. Compare the six independent entries of the sample-frame
+strain in tensor units. The rotation error is the principal rotation vector of
+:math:`\widehat U(U_{\rm true} C)^T`, choosing the crystal symmetry :math:`C`
+giving the smallest angle. Report the root mean square of its Euclidean length.
+The reference orientation and symmetry match enter scoring only.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_truth`` (polar factors
+and sample-frame stretch). The existing lattice readout is used for validation.
+
+**Error in the three weak combinations.** Does a good aggregate
+error hide the directions identified in :eq:`lim-slice`? For a
+complete simulated disk with one population per occupied site,
+write :math:`A,V` for the estimated and true UBI at one site.
+Take :math:`B=\beta I` as in this cubic test. Fix the proper
+signed permutation :math:`C` bringing the true orientation nearest
+the index, and verify that it remains nearest after refinement.
+Write :math:`U,E` for the estimated sample orientation and strain,
+with subscript :math:`t` for truth. Compare the **same** reciprocal
+vector in both bases. For any column :math:`h` in the indexing basis,
+
+.. math::
+    :label: rf-profile-relative-map
+
+    \begin{split}
+       g_t &= V^{-1} C h,\qquad A^{-1}h=(I+Y)g_t,\\
+       I+Y &= A^{-1}C^T V
+            =(I+E)^{-1}U (U_t C)^T (I+E_t),\\
+       (I+Y)^{-T} &= I-Y^T + (Y^T)^2(I+Y)^{-T}.
+    \end{split}
+
+Substitute :math:`h=C^T Vg_t` and use
+:math:`\beta A=U^T(I+E)` from :eq:`rf-profile-truth` and
+likewise for :math:`V`. The transpose inverse is the relative
+real-space map by :eq:`lim-reciprocal`. Right multiplication by
+:math:`I+Y^T` proves the last line. Thus a column of :math:`Y`
+compares, to first order, with a **row** of the real-space error.
+The diagnostic uses the exact :math:`Y` from the matrices.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_relative_map``
+(change of indexing basis, left stretch, reciprocal and real maps).
+This is a validation readout of saved UBIs.
+
+Let :math:`L` be the odd side length of the square grid of pitch
+:math:`a`, with :math:`n` occupied sites and indices
+:math:`j=(j_x,j_y)`. Extend the *error* by zero outside the
+supplied support. Use every integer frequency
+:math:`m\in\{-(L-1)/2,\ldots,(L-1)/2\}^2`, in units of
+:math:`1/(La)` cycles per length. For :math:`m\ne0` take
+:math:`k=(m_x,m_y,0)/|m|`, :math:`\xi=e_z\times k` and
+:math:`r\in\{k,e_z,\xi\}`. Set
+
+.. math::
+    :label: rf-profile-frequency
+
+    \begin{split}
+       Z_m &= L^{-1}\sum_j e^{-2\pi i m\cdot j/L}Y_j,\qquad
+       P_r(m)=\|Z_m r\|_2^2,\qquad
+       R_r^2=(3n)^{-1}\sum_{m\ne0}P_r(m),\\
+       \frac1{9n}\sum_j\|Y_j\|_F^2
+       &=\frac{\|Z_0\|_F^2}{9n}+
+           \frac{R_k^2+R_z^2+R_\xi^2}{3}.
+    \end{split}
+
+The three columns split the squared Frobenius norm by orthogonality,
+including the imaginary part. In the sum of squared Fourier coefficients,
+the inner sum along either grid axis is :math:`\sum_{b=0}^{L-1}z^b`
+for an :math:`L`-th root of unity :math:`z`. It is :math:`L` when
+the two spatial indices agree modulo :math:`L` and zero otherwise by
+the geometric series. Both sums cancel the normalisation. Keep the
+zero frequency separately since all nine means are seen there.
+In particular :math:`R_\xi` is the weak component RMS and
+:math:`\sqrt{(R_k^2+R_z^2)/2}` is its six-component counterpart.
+A quarter turn of the **addresses only** sends :math:`j` to
+:math:`Jj=(-j_y,j_x)`. Then :math:`Z'_{Jm}=Z_m` by equality
+of phases. Since :math:`k(Jm)=\xi(m)` and
+:math:`\xi(Jm)=-k(m)`, the two in-plane powers must interchange
+and the vertical power stays fixed. This is a sign and axis check,
+not a second experiment.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_frequency``
+(column powers, Fourier orthogonality and the quarter turn).
+These energies are computed only for validation. A radial display
+sums the same powers in disjoint shells and retains the corners.
+No data are transformed during fitting. There is no assumption of
+spatial regularity, equality of errors across grains or independence
+of frequencies. The aperture and the grain boundaries affect the
+spectrum. :eq:`rf-amplify` motivates the comparison for merged
+light. It does not predict a universal ratio of these errors in a
+finite scan with overlapping and separated signals.
+
+**Loss of local variation.** Use pairs of distinct test sites in the same simulated
+grain. Define :math:`d_{ij}=\log(U_i C_{ij} U_j^T)^\vee` with the least-angle symmetry,
+and use that **same** pair of representatives in the estimates. If :math:`C_i`
+minimises the individual error of :math:`\widehat U_i` relative to :math:`U_i C_i`,
+compare :math:`d` to the rotation vector :math:`\hat d` of
+:math:`\widehat U_i C_i^T C_{ij} C_j\widehat U_j^T`. Resolve a tie in :math:`C_{ij}`
+once on the truth. A twin at a symmetry boundary can otherwise give opposite vectors
+for vanishingly small errors. With individual rotation errors :math:`D_i,D_j` this
+estimated product is :math:`D_i(U_i C_{ij} U_j^T)D_j^T` by cancellation.
+To avoid a twin angle dominating the test of
+small differences, also report pairs below the index search grid in true disorientation.
+No such classification enters the fit. For either fixed set with positive denominator,
+
+.. math::
+    :label: rf-profile-contrast
+
+    \beta=\frac{\sum d_{ij}^T\hat d_{ij}}{\sum\|d_{ij}\|^2},\qquad
+    \sum\|\hat d_{ij}-a d_{ij}\|^2
+       =\sum\|\hat d_{ij}-\beta d_{ij}\|^2+
+         (a-\beta)^2\sum\|d_{ij}\|^2 .
+
+This is a least-squares slope through the origin. Exact recovery gives one, replacement
+by one orientation per grain gives zero. It can miss error orthogonal to the signal,
+so report the residual or the individual rotation errors alongside it. The pairs are
+dependent. Their number is not an independent sample size. Use exact rotations in the
+product and the logarithm, without subtracting finite rotation vectors.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_contrast`` (completion of
+the square for stacked vectors). This statistic is a simulation diagnostic.
+
+**Uncertainty of local orientation contrast.** The many pairs in a
+grain are dependent. Give the slope one sensitivity to each fitted
+orientation, retaining every shared frame from :eq:`rf-profile-frames`.
+Hold all symmetry choices fixed. For one pair, let :math:`R` be its
+estimated product above, :math:`v=\log(R)^\vee=tn` with :math:`0<t<\pi`
+and :math:`\|n\|=1`. Put :math:`z=t/2`, :math:`d=d_{ij}`,
+:math:`d_\parallel=nn^Td`, :math:`d_\perp=d-d_\parallel`,
+:math:`D=\sum_{ij}\|d_{ij}\|^2>0`. Let :math:`u_i` be a small
+**sample-frame** rotation, acting on the left. Then
+
+.. math::
+    :label: rf-profile-contrast-score
+
+    \begin{split}
+       g_{ij}&=d_\parallel+z\cot(z)d_\perp+\tfrac12 v\times d,\\
+       d^T\,\mathrm dv &=g_{ij}^T(u_i-Ru_j),\\
+       G_i&=D^{-1}\left(\sum_{j:(i,j)}g_{ij}-
+                          \sum_{j:(j,i)}R_{ji}^Tg_{ji}\right),\\
+       \widehat{\sigma}_{\beta}
+         &=\left(\sum_r\left(\sum_i G_i^T z_{ir}\right)^2\right)^{1/2}
+           \le\sum_i \sqrt{G_i^T\widehat C_{ii}G_i}.
+    \end{split}
+
+Here :math:`z_{ir}` is the three-component turn of population :math:`i`
+induced by the **complete** score of acquisition frame :math:`r` and
+:math:`\widehat C_{ii}=\sum_r z_{ir}z_{ir}^T`. At zero angle
+:math:`g_{ij}=d` by continuity. Do not apply this at a logarithm cut
+or while changing a symmetry choice. To derive it, differentiate
+:math:`\exp([u_i]_\times)R\exp(-[u_j]_\times)` at zero and multiply on
+the right by :math:`R^T`. Its axial vector is :math:`u_i-Ru_j`.
+Choose coordinates with third axis :math:`n`. Differentiating Rodrigues'
+formula in :eq:`ps-rotation` maps the axial component of
+:math:`\mathrm dv` to itself and its transverse part by
+:math:`(\sin(t) I+(1-\cos t)[n]_\times)/t`. Invert this two by two
+matrix and transpose it to act on :math:`d`. The two endpoint signs
+then follow by summing the numerator of :eq:`rf-profile-contrast`.
+The inequality is the triangle inequality in the space of frame
+scores. It gives a conservative bound on the linearised estimate
+when only marginal covariances were stored. It is not a bound on
+systematic error. Evaluate the slope itself from the exact products.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_contrast_score``
+(differential from the rotation matrix, endpoint terms, zero-angle
+limit and frame cross terms). The slope and its plug-in uncertainty
+are simulation statistics.
+
+**Within-grain strain contrast.** A constant strain tensor within
+each simulated grain cannot test recovery of local strain variation.
+As a separate controlled challenge, keep every central orientation,
+position, intensity and rotation covariance, but exchange the sample
+strains. Let :math:`E_{d(i)}` be the true *sample* strain of a donor
+site and let :math:`R_i` be the stored rotation of the receiving site.
+For any assignment of donors for which :math:`I+E_{d(i)}` is positive
+definite, generate the test lattices by
+
+.. math::
+    :label: rf-profile-strain-contrast
+
+    E'_{0i}=R_i^T E_{d(i)}R_i,\qquad
+    \mathrm{UBI}'_i=\mathrm{UBI}_{{\rm ref},i}(I+E'_{0i})R_i^T,\qquad
+    B\,\mathrm{UBI}'_i=(R_i U_{0i})^T(I+E_{d(i)}).
+
+The last product follows by cancellation. Its right stretch therefore
+recovers the donor sample strain and the original orientation, by
+:eq:`rf-profile-truth`. In the cell test, enumerate distinct pairs
+of simulation grain and cell labels in lexicographic order, starting at
+zero. Cycle through the first site in each grain of the original file
+in increasing grain label order. An additional site test can make the
+same assignment by file position instead of cell. These are imposed
+contrasts for testing an inverse method, without a claim about their
+physical frequency. Only the simulator and scorer see this assignment.
+Start the inversion at the original unmodified index. This checks local
+refinement given that start, without claiming that the altered scan
+would index identically.
+
+For distinct sites of one grain replace :math:`d_{ij}` of
+:eq:`rf-profile-contrast` by the six independent entries of
+:math:`E_{d(i)}-E_{d(j)}`, and :math:`\hat d_{ij}` by those of
+:math:`\widehat E_i-\widehat E_j`. Also check each component separately.
+Include pairs with equal strains in the error. A component with zero
+total true contrast has no slope. For a group of :math:`n` sites,
+expansion of the symmetric double sum gives
+:math:`\sum_{i<j}(u_i-u_j)^T(v_i-v_j)=
+n\sum_i u_i^Tv_i-(\sum_i u_i)^T(\sum_j v_j)`.
+Thus these slopes remove one additive offset per group in the diagnostic
+only. A positive offset common to a whole grain still contributes to
+the absolute errors.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_strain_contrast``
+(orientation, stretch and pair sums), with :eq:`rf-profile-contrast`
+for the slope. The test scans and scores are validation diagnostics.
+
+**Uncertainty of within-grain strain contrast.** Let :math:`e_i`
+and :math:`\hat e_i` list the six true and reconstructed strain
+entries in sample axes. Use the same order and tensor shear as in
+the error tables. For a simulated grain :math:`g` with :math:`n_g`
+sites and fixed membership define :math:`c_i=n_g e_i-\sum_{j\in g}e_j`.
+Let :math:`P` be the identity for the joint slope or the orthogonal
+projector onto one component for its own slope. For
+:math:`D=\sum_i e_i^TPc_i>0` and complete frame responses
+:math:`z_{ir}` in the six strain entries, the slope :math:`\beta`
+and its linearised frame variance are
+
+.. math::
+    :label: rf-profile-strain-score
+
+    \begin{split}
+       D&=\sum_g\sum_{i<j\in g}\|P(e_i-e_j)\|^2,\qquad
+       w_i=\frac{Pc_i}{D},\qquad \sum_{i\in g}w_i=0,\\
+       \beta&=\sum_i w_i^T\hat e_i,\qquad
+       \widehat{\sigma}_{\beta}^2
+             =\sum_r\left(\sum_i w_i^T z_{ir}\right)^2
+             \le\left(\sum_i\sqrt{w_i^T\widehat C_{ii}w_i}\right)^2 .
+    \end{split}
+
+Collect the coefficient of each fitted strain in the pair numerator
+of :eq:`rf-profile-contrast`. Either endpoint contributes the
+difference of its own true strain and the other endpoint's, projected
+by :math:`P^TP=P`. Summing over the other sites gives :math:`Pc_i`.
+Substituting the true strains for the estimates yields the denominator.
+Thus the slope is exactly linear in the fitted strains, even when
+their errors are large. A common strain error in any one grain cancels
+from this contrast. Use the site errors to see that error. If
+:math:`D=0` omit the slope and report the pair error alone.
+
+Apply :eq:`rf-profile-frames` with
+:math:`\widehat C_{ii}=\sum_r z_{ir}z_{ir}^T`. The inner sum includes
+all sites and their response to the same frame before squaring.
+Expanding the square gives every cross term. The triangle inequality
+in frame space gives the upper bound. Only the responses have been
+linearised. This estimate is conditional on the fitted model and selected
+populations. Neither the number of pairs nor the number of frames is
+a replacement for the measured variance of their contributions.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_strain_score``
+(pair coefficients from both endpoints, sums for arbitrary grain size,
+response to a common shift and cross terms), with
+:eq:`rf-profile-contrast-score` for the frame norm inequality.
+The projected slopes and their estimated variances are simulation diagnostics.
+
+**Do immediate neighbours retain their differences?** A slope on all
+pairs can hide loss at one pitch. In simulation, repeat the comparison
+on a fixed subset :math:`\mathcal E` of within-grain pairs. Take each
+unordered pair once. For example, on a square grid keep sites one pitch
+apart along either axis. For small rotations also impose the same angle
+test as in :eq:`rf-profile-contrast`. The true positions, orientations
+and grain labels select these pairs **after fitting**. No difference
+between sites enters the inverse problem.
+
+For strain let :math:`P` be as in :eq:`rf-profile-strain-score`.
+For any collection of strain vectors :math:`h_i`,
+
+.. math::
+    :label: rf-profile-pitch
+
+    \begin{split}
+       c_i &=\sum_{j:\{i,j\}\in\mathcal E}(e_i-e_j),\\
+       \sum_i h_i^TPc_i
+         &=\sum_{\{i,j\}\in\mathcal E}
+           \big[P(h_i-h_j)\big]^T P(e_i-e_j).
+    \end{split}
+
+Collect the two endpoint terms of each pair and use :math:`P^TP=P`.
+Taking :math:`h=e` gives the squared signal. Taking
+:math:`h=\hat e` gives the numerator of the slope. A constant test
+vector on each grain gives zero, so the weights sum to zero there.
+This proves the same frame variance formula with these new coefficients
+when the squared signal is positive. For rotations, restrict both sums
+in :eq:`rf-profile-contrast-score` to the chosen pairs. For either
+quantity also give the RMS error of the pair differences, including
+pairs with equal truth. When the denominator vanishes only the error
+has a meaning.
+
+To see the distinction, take four sites in order along one row.
+True scalar values :math:`(0,1,1,2)` and estimates :math:`(0,0,2,2)`
+give a slope of one over all six pairs and zero on the three edges.
+A common nonzero scale leaves both slopes unchanged. The example
+therefore holds also for arbitrarily small rotations about one axis.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_pitch``
+(arbitrary edge selection, frame response and the four-site example),
+with :eq:`rf-profile-strain-score` for the variance. The pair sets
+are simulation diagnostics only.
+
+**Can a scan distinguish a cell from its neighbour?** Separate
+three questions. What contrast reaches the detector? Can the
+reflections separate a relative rotation? What contrast did the
+fit recover? For a scale estimate only, take one view, parallel
+rays, square voxels of pitch :math:`a`, an untruncated Gaussian
+beam of FWHM :math:`b` and a fixed angle. An offset uniformly
+distributed inside a voxel projects onto the transverse unit
+vector :math:`n=(n_x,n_y)`. For a sinusoidal modulation of period
+:math:`\Lambda` across the beam the amplitude relative to a
+point voxel and a pencil beam, before sampling, is
+
+.. math::
+    :label: rf-profile-wall-transfer
+
+    T_\square(\Lambda,n)=
+       \exp\!\left(-\frac{\pi^2 b^2}{4\log 2\,\Lambda^2}\right)
+       \prod_{j=x,y}\operatorname{sinc}\!\left(\frac{\pi a n_j}{\Lambda}\right),
+       \qquad \operatorname{sinc}(u)=\frac{\sin u}{u} .
+
+The continuous value at zero is one. Integrating the harmonic
+over the two uniform offsets gives the two sinc factors. The
+beam contributes :eq:`lim-transfer` independently. Alternating
+domains of width :math:`w` have fundamental period :math:`2w`.
+For example at :math:`a=b`, :math:`w=3a`, the factors together
+give 0.8650 for an axial normal and 0.8652 for a diagonal normal.
+At period :math:`3a` the respective factors are 0.5568 and 0.5589,
+and at the two-sample limit 0.2615 and 0.2673. Frequencies
+separated by an integer multiple of the reciprocal sampling
+step coincide on the transverse sample grid up to phase.
+This is a view-specific transfer, not a reconstruction resolution
+or a claim about the intrinsic width of a boundary. Use the
+conditions on the number, direction and overlap of reflections in
+:eq:`lim-mu` and the weak combinations in :doc:`limits`. The fit
+retains the motion integration and actual discrete exposures.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_wall_transfer``
+(square integral, sampling identity and the two directions),
+with :eq:`lim-transfer` for the normalised Gaussian.
+
+**Checking the rendered arcs.** A rotation about the reciprocal
+vector leaves its direction fixed. Other components shift a
+profile as in :eq:`ps-rotation`. As a resolution check, in one
+projection let two *equal* Gaussian components have the same
+positive width :math:`\sigma` and centres separated by
+:math:`\Delta`. In units of that width, the log of their sum
+satisfies, with :math:`d=\Delta/(2\sigma)`,
+
+.. math::
+    :label: rf-profile-wall-modes
+
+    \frac{d}{dy}\log\{e^{-(y-d)^2/2}+e^{-(y+d)^2/2}\}
+        = d\tanh(dy)-y,\qquad
+    (\log f)''(0)=d^2-1 .
+
+The derivative on the right vanishes at zero and is strictly
+concave on the positive half-line for :math:`d>0`. It tends to
+minus infinity. By symmetry there are two modes just when
+:math:`\Delta>2\sigma`. A single mode can therefore hide a
+nonzero jump. The number of modes is not an estimator. Frame
+integration, unequal weights, varying beam illumination and
+overlapping populations need the full profiles.
+
+**Anri's rule:** Before using a new simulated disk as a test,
+inspect the integrated light in several rows and reflections at
+different angles from a pole. Keep both the unthresholded
+expectation and the recorded profile. Check apparent sub-peaks
+against the cell labels and within-cell changes in the generator.
+An artificial ladder with the period of the voxel grid must
+not be counted as evidence for recovery. A piecewise constant
+cell with nonzero intrinsic spread has no lattice increment per
+voxel inside it. Parallax and the motion across the beam can
+still change a projected profile. Show these checks separately
+from the fit. Do not select or weight observations by truth.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_wall_modes``
+(derivatives and sign of the curvature of the log derivative).
+
+**Wall recovery in a simulation.** Use horizontal and vertical
+nearest neighbours with a common simulated grain and variant.
+A wall edge has different cell labels at the endpoints. Every
+other such edge is an interior edge. These are geometric labels.
+A jump may be too small to detect. Count missing sites and their
+excluded edges. Use the same positions and edges for comparing
+the index and the refinement. In the following, disorientation
+:math:`d_G` is the rotation angle minimised over the proper
+crystal symmetry group acting on the right. With true orientations
+:math:`U_i`, estimates :math:`\hat U_i`, errors
+:math:`e_i=d_G(U_i,\hat U_i)` and jumps
+:math:`\theta_{ij}=d_G(U_i,U_j)` and
+:math:`\hat\theta_{ij}=d_G(\hat U_i,\hat U_j)`,
+
+.. math::
+    :label: rf-profile-wall-jump
+
+    |\hat\theta_{ij}-\theta_{ij}|\le e_i+e_j,\qquad
+    |\theta_{ij}-t|>e_i+e_j
+    \ \Longrightarrow\
+    {\bf1}_{\hat\theta_{ij}>t}={\bf1}_{\theta_{ij}>t} .
+
+For two turns with angles :math:`a,b\in[0,\pi]` the scalar
+quaternion part of the product is at least
+:math:`\cos((a+b)/2)`, since the dot product of unit axes is at
+most one. When :math:`a+b\le\pi` the product angle is at most
+:math:`a+b`. Otherwise the bound is immediate. Common left or
+right multiplication preserves the relative angle. Concatenate
+minimising relative turns, transporting the middle representative
+by the same symmetry. Closure of the group gives the triangle
+inequality for :math:`d_G`. Apply it in each direction and then
+compare the two possible sides of the threshold. This bound uses
+the actual errors and is only an audit in simulation.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_wall_jump``
+(quaternion product, common symmetry and propagation of the
+endpoint errors). The jump comparison is a validation statistic.
+
+For a score such as the estimated disorientation, order the
+distinct score values from low to high. Let :math:`p_k` and
+:math:`q_k` count wall and interior edges at score level :math:`k`.
+With totals :math:`P,Q>0`,
+
+.. math::
+    :label: rf-profile-wall-rank
+
+    \mathrm{AUC}=
+    \frac{1}{P Q}\sum_k p_k\left(\sum_{l<k}q_l+q_k/2\right).
+
+For each wall edge count the interior edges below it and half
+of those tied with it. The same area follows by traversing the
+thresholds from high to low. One trapezoid has width
+:math:`q_k/Q` and mean height :math:`(\sum_{l>k}p_l+p_k/2)/P`.
+This is the area under the receiver operating characteristic
+curve. It tests *ordering*, so even a uniformly attenuated signal
+can score well. Also report the error in the sizes of the jumps,
+the slope and RMS difference error in :eq:`rf-profile-pitch` on
+wall edges, and apparent jumps inside cells. Give counts for
+any threshold comparison. One frame width in degrees can be a
+fixed reporting threshold. It is not a detection limit. Repeated
+edges on one contact can be reported separately as a single
+mean jump for that unordered pair of cells. No edge or cell
+label is supplied to the fit. Do not infer a dislocation
+density, a wall thickness or subvoxel structure from these scores.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_wall_rank``
+(ties, score levels and the area of each threshold step).
+The ranks and threshold counts are validation statistics.
+
+**A fresh scan with cellwise strain.** For a separate end-to-end
+test generate the cell assignment of :eq:`rf-profile-strain-contrast`
+on the entire disk. Use the same ten rings as the small controls
+and run the indexer again on the resulting raw counts. The original
+index does not supply the fitted positions or orientations for this
+test. Check coverage independently of the indexed occupancy. A site
+missed by the index is a missing result.
+
+To budget the simulator's angular windows before rendering, take
+the horizontal beam :math:`k e_x` and rotation about :math:`e_z` of
+this test. Let :math:`r=|\vec g|`, :math:`t=r/(2k)` with
+:math:`0<t<1`, and :math:`g_z` the axial coordinate. At a simple
+crossing, for isotropic orientation spread :math:`\sigma_R`, equal
+independent angular convergences :math:`\sigma_k`, and independent
+relative bandwidth of standard deviation :math:`s`,
+
+.. math::
+    :label: rf-profile-aperture
+
+    \sin^2\eta=1-\frac{g_z^2}{r^2(1-t^2)},\qquad
+    \sigma_\omega^2=\frac{\sigma_R^2+\sigma_k^2+
+                s^2 t^2/(1-t^2)}{\sin^2\eta}.
+
+The Ewald condition gives :math:`g_x=-r^2/(2k)` in the
+diffracting laboratory frame. Rotation preserves :math:`r,g_z`.
+The square of the sine is the fraction of the transverse squared
+length in :math:`y`. Use :eq:`ps-omega` and :eq:`dif-bragg`
+for the second identity. The variance here is in radians squared,
+before the renderer's numerical floor and beam fold. Negative
+squared sine means no real crossing and zero is a tangency.
+
+Use the renderer's existing frame class rule with angular step
+:math:`h` and the standard deviation including the floor, in the same
+units. The nominal odd count
+:math:`2\lceil 3.5\sigma_\omega/h+1/2\rceil+1` leaves at least
+:math:`3.5\sigma_\omega` between the centre and each outer edge
+of centred bins if the middle frame centre is within :math:`h/2`.
+Indeed the outer edge is an additional half step beyond the last
+frame centre. This is a sizing calculation, **not** a bound for
+a folded peak clipped at a sweep end. Check :eq:`rf-profile-footprint`
+on the generated scan and retain the actual capture. No true
+width or mask from the simulation is an input to the refinement.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_aperture``
+(transverse norm from the Ewald equation, angular variance and
+window rounding), with :eq:`ps-omega` for the independent
+derivatives. The window budget and capture are simulation checks.
+
+**A fixed choice of sensor cells.** A predicted reflection can illuminate no recorded
+pixel and no perimeter pixel. At :math:`m=1`, choose a set :math:`P` of cells from the
+instrument and an independent index, including such reflections. In these cells eligibility
+is automatic since every above-cut count would be recorded. Replace the first test by
+:math:`A'_p=A_p\lor{\bf1}_{p\in P}`, adding each missing cell in :math:`P` once with
+likelihood :math:`q`. A recorded count in :math:`P` now uses its ordinary Poisson term
+even if isolated. Outside the set use the original terms. A missing count never supplies
+a measurement of zero. For :math:`m>1` an unrecorded set could contain above-cut pixels,
+so this replacement is forbidden.
+
+A different use of a fixed design is to test a subset of populations in a complete
+multi-grain simulation. Decide eligibility using the **whole frame before selecting
+cells**, so that a bridge crossing the boundary still counts. With indexed detector
+centres :math:`z_j` at the actual row, define
+:math:`r_J(p)=\min_{j\in J}\|\operatorname{diag}(h)^{-1}(z_p-z_j)\|_\infty`,
+in sorted omega (unwrapped onto the scan), slow and fast coordinates, with positive
+half-widths :math:`h`. Empty sets have infinite distance. For a test with target
+crossings :math:`T` and other crossings :math:`O` the mask and score bias obey
+
+.. math::
+    :label: rf-profile-region
+
+    R_p={\bf1}\{r_T(p)\le1<r_O(p)\},\qquad
+    |\operatorname E_{\nu_p}[R_p s_p(\mu_p)]|
+       \le R_p \max(d,\mu_p)\,|\nu_p-\mu_p| .
+
+Here :math:`\nu_p` is the actual mean and :math:`\mu_p` the modelled mean. The bound
+holds for any fixed binary mask. Condition on all other counts. When eligible, crossing
+the cut changes the score by :math:`d-\mu+b=d-\operatorname E[N\mid N\le c]\in[1,d]`.
+When ineligible but recordable the jump has magnitude :math:`a-d` in :math:`[0,\mu]`
+because :math:`\mu p_c=d p_d\le d u`. Otherwise the score is identically zero.
+Above the cut its slope is at most one. Couple two Poisson counts by adding an independent
+count of mean :math:`|\nu-\mu|` to the smaller mean. Telescope the jumps, take expectations
+and use the zero score at :math:`\nu=\mu`. In particular any fixed subset of correct
+terms still has zero mean. Neither a gap between indexed centres nor a low residual proves
+that other light is absent. Check the effect of the envelope and the resulting rank.
+Selecting from the fitted exposure itself can violate the fixed-design argument. Results
+using that exposure are empirical tests, without the independence guarantee.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_region`` (jumps and Poisson
+coupling), ``tests/theory/test_refine_profile.py::test_profile_region_code`` (set union,
+fixed eligibility, exact boundary and infinity distances).
+
+**Code:** :func:`anri.refine._profile._panel`, :func:`anri.refine._profile._region`.
+
+**Testing all indexed intensities together.** Hold the positions, central lattices and
+spreads fixed. Let :math:`\matr P` contain the integrated light per unit volume in each
+retained likelihood term. Include *every* indexed candidate, with
+:math:`\vec\mu=\matr P\vec V`. Consider :math:`F=-\sum_p\ell_p` from
+:eq:`rf-profile-score`. This particular conditional problem is convex. In fact, for
+:math:`\mu>0` and :math:`T_d=d\int_0^1e^{\mu t}(1-t)^{d-1}\,dt`,
+
+.. math::
+    :label: rf-profile-fixed
+
+    \begin{aligned}
+    T_d&=u/p_d,\qquad
+    (-\ell)''=\frac{w+s}{\mu^2}
+       =\begin{cases}
+           y/\mu^2 & \text{recorded},\ A=1,\\
+           b(c-\mu+b)/\mu^2 & \text{perimeter},\\
+           (y-d)/\mu^2+\operatorname{Var}_{T_d}(t) & \text{recorded},\ A=0,
+         \end{cases}\\
+    \nabla F&=-\matr P^T(s_p/\mu_p)_p,\qquad
+    \ker\nabla^2 F=\ker\left(\operatorname{diag}\big(\sqrt{(-\ell_p)''}\big)\matr P\right).
+    \end{aligned}
+
+Here the variance uses the normalised integrand of :math:`T_d`. Expand the exponential,
+integrating each power by parts. The coefficient of :math:`\mu^j` is
+:math:`d!/(d+j)!`, the same as in :eq:`rf-profile-tail`. In the conditional case
+the cost is therefore :math:`-(y-d)\log\mu+\log T_d` up to constants. Differentiating
+the log integral twice gives the variance. In the perimeter case
+:math:`\mu-b=\operatorname E[N\mid N\le c]\le c`. At zero light a perimeter term has
+derivative one for :math:`c=0`, zero otherwise. Its second derivative
+there is one for :math:`c=1`, zero otherwise, by the first nonconstant term of
+:math:`-\log q` or by :math:`-\log q=\mu` for zero cut. For positive light all curvature
+rows except a perimeter term at zero cut are strictly positive. To check the kernel use the
+unweighted Gram matrix of exactly the positive-curvature rows and also report the scaled
+spectrum of the working normal. Restrict numerical solutions to positive
+predicted light on recorded cells. The rank identity follows by summing squares and tests
+all intensities together. A direction represented only by unrecorded terms with
+:math:`c=0` can have a nonzero slope with no curvature.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_fixed`` (integral, gradient,
+curvature, kernel), ``tests/theory/test_refine_profile.py::test_profile_fixed_code``
+(coupled score, working normal and zero-light limits).
+
+**Code:** :func:`anri.refine._profile._fixed`.
+
+Use :eq:`rf-profile-rank`'s positive working curvature for a step, as in the joint fit.
+At zero light for a missing cell with positive cut, use the right limit of
+:math:`w/\mu^2=(-\ell)''+(-\ell)'/\mu`. It is two when :math:`c=1` and zero at
+larger cuts, since the cost's first derivative in light is
+:math:`p_c/q=O(\mu^c)`. At zero cut and zero light retain the unit slope and
+use the exact zero curvature of this linear term.
+Write :math:`\vec b=-\nabla F` and :math:`\matr H` for this normal. With a resolved
+positive definite :math:`\matr H` solve the nonnegative quadratic of
+:eq:`rf-conditional-volume` with right hand side :math:`\matr H\vec V+\vec b`.
+Let its solution be :math:`\vec V+\vec p` and define
+:math:`\vec y=\matr H\vec p-\vec b`. Then
+
+.. math::
+    :label: rf-profile-volume
+
+    D=2\vec b^T\vec p-\vec p^T\matr H\vec p
+     =\vec p^T\matr H\vec p+2\vec y^T\vec V\ge0,\qquad
+    D=0\iff \nabla F\ge0,\quad\vec V^T\nabla F=0.
+
+Indeed :math:`\vec y` is nonnegative and orthogonal to the target, so
+:math:`\vec y^T\vec p=-\vec y^T\vec V`. Equality requires the zero step, exactly
+the optimality conditions for the current volumes. They are sufficient by convexity.
+Every nonzero step gives a descent direction. Use the same sufficient decrease rule
+and test :math:`D` against the squared tolerance. Report the two ranks separately,
+including failures. This is a fixed-candidate diagnostic using the recorded set and
+perimeter. An intensity on the boundary gives no estimate of that population's deformation.
+It does not change the joint estimation problem. On an independent repeat, compare
+the costs of the same two fitted predictions on that repeat's **same** cells and
+source list. Training improvements alone do not measure predictive benefit.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_volume`` (quadratic, slack
+and complementarity). The optimisation is an estimator, tested at software and simulation level.
+
+**A check away from recorded groups.** The composite score uses the recorded pixels and
+their perimeter. A prediction far from both contributes nothing to that score. Check such
+predictions separately. Use the independent repeat simulations here. Fix a candidate lattice,
+spread and position from a different exposure, and choose disjoint connected sets :math:`W`
+of :math:`m` cells within frames from that prediction alone. For instance, take the central
+pixel and the :math:`m-1` brightest *predicted* neighbours in the central three-by-three
+square, keeping one such set per frame of a row. Do not select by measured counts. Let
+:math:`a_p` be a lower bound on the candidate's predicted mean per unit intensity in the
+specified cell, using its integrated frame. Light from any other source is nonnegative.
+
+For :math:`Z_W={\bf1}\{W\subseteq K\}`, a connected set of :math:`m` kept pixels is
+necessarily recorded, even at the edge of a larger group. Thus :math:`Z_W` is exactly the
+indicator that *every* incident count in :math:`W` exceeds :math:`c`. In particular these
+events are independent across disjoint sets even after grouping. For candidate intensity
+at least :math:`V`, write :math:`u(x)=\Pr\{\operatorname{Pois}(x)>c\}`. If the measured
+number of successes is :math:`s`, then
+
+.. math::
+    :label: rf-profile-visibility
+
+    \begin{aligned}
+    \nu(V)&=\sum_W\prod_{p\in W}u(Va_p)\le\operatorname E\sum_W Z_W, \\
+    \log\Pr\{\textstyle\sum_W Z_W\le s\}
+    &\le B(s,\nu)=
+    \begin{cases}
+     0 & s\ge\nu,\\
+     s-\nu+s\log(\nu/s) & 0<s<\nu,\\
+     -\nu & s=0<\nu .
+    \end{cases}
+    \end{aligned}
+
+Indeed :math:`u'(x)=p_c(x)\ge0`. For :math:`t\ge0` bound the probability by the expectation
+of :math:`\exp(t(s-\sum_W Z_W))`. Each Bernoulli factor is
+:math:`1+(e^{-t}-1)\Pr(Z_W=1)\le\exp[(e^{-t}-1)\Pr(Z_W=1)]`. The resulting exponent
+is :math:`ts+(e^{-t}-1)\nu`. Minimise it on the half line, taking the limit at infinity
+for zero successes. At fixed :math:`V` the bound increases with :math:`s` on the lower
+tail. The rejection event at level :math:`\alpha` is therefore a lower tail with
+probability at most :math:`\alpha`. For :math:`k` preselected candidates, compare each
+log bound to :math:`\log(\alpha/k)`. A union bound suffices even for overlapping sets
+**between** candidates. Inverting the test by bisection gives a simultaneous upper
+limit because :math:`B` decreases with :math:`\nu` above :math:`s`. Use the rejected
+endpoint, or report no finite upper limit if it is never bracketed.
+
+This tests a specific rendered candidate at its specified lattice and spread. Rejection
+can indicate a wrong orientation, width or intensity. It is not proof of an empty voxel.
+Fitting the candidate or choosing sets on the test data invalidates this guarantee.
+No density is removed from the joint fit by this check.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_visibility`` (observability,
+independence, exponential bound and inversion), ``tests/theory/test_refine_profile.py::test_profile_visibility_code``
+(exact Poisson sums and the three branches).
+
+**Code:** :func:`anri.refine._profile._visibility`.
+
+**How many counts did those groups contain?** A group can be
+visible and much dimmer than the candidate predicts. Use the same
+sets as in :eq:`rf-profile-visibility`. A set contributes all its
+counts if all its cells exceed the cut and zero otherwise. This
+statistic is observable even when a missing member causes the
+small group to disappear. Assume independent Poisson cells within
+and across the independent repeat simulations. Test a specified
+lower bound :math:`\lambda_p=Va_p` on each of their means.
+For a set in any repeat, put :math:`F_p=1-u(\lambda_p)`,
+choose an order on its members and write
+
+.. math::
+    :label: rf-profile-group-count
+
+    \begin{split}
+       T_W &= Z_W\sum_{p\in W} Y_p,\qquad T=\sum_W T_W,\\
+       D_W &= \sum_{j\in W} F_j \prod_{i<j}(1-F_i)
+           =1-\prod_{p\in W} u(\lambda_p),\\
+       L_W(r)&=D_W+
+         \prod_{p\in W} e^{(r-1)\lambda_p}u(r\lambda_p),
+                      \qquad 0<r\le1,\\
+       \log\Pr(T\le t)
+          &\le \min_{r\in\mathcal R}
+              \left\{\sum_W\log L_W(r)-t\log r\right\}.
+    \end{split}
+
+Here :math:`\mathcal R` is any fixed finite set of ratios in
+:math:`(0,1]` containing one. To prove the bound, first give
+each count its specified lower mean. The first failing member
+partitions the event :math:`Z_W=0`, on which
+:math:`r^{T_W}=1`. On the other event sum the Poisson series
+from :math:`c+1` at each member. Multiplying the probability of
+:math:`n` by :math:`r^n` changes the mean to :math:`r\lambda_p`
+and leaves the displayed exponential. Hence :math:`L_W(r)`
+is the exact generating function at the lower means. Adding
+independent Poisson counts of the excess means increases
+:math:`T_W` weakly, so it can only decrease this expectation.
+Independence of the disjoint sets now gives the product. On the
+lower-tail event :math:`r^T\ge r^t`. This proves each bound
+at every fixed :math:`t`. Their minimum is still a nondecreasing
+upper bound on **one** lower tail, so using its value at the
+observation needs no trials correction across ratios.
+The finite minimum is itself a bound, with no numerical
+optimisation or extrapolation required. Use the first-failure
+sum in log space when the success probability rounds to one.
+
+For a sweep with odd windows of at least three cells on every
+axis, a central :math:`3\times3\times3` subwindow uses the
+same frame and per-frame detector centres as the larger window.
+Indeed subtracting its integer half-width and adding the central
+offset cancel. Every selected member is inside the larger window
+whenever its integer distance to the centre is at most one on
+each axis. Check valid frames and detector addresses and use the
+same folded beam, sweep selection and integrated intensities.
+The value from a single selected reflection is a lower bound for
+the **hypothesis** that this particular source is present at the
+specified strength. Each connected set can use a different
+reflection. Choose at most one set per frame and translation
+for a given hypothesis. Never look at repeat counts in choosing
+the locations or the candidates.
+
+For :math:`k` preselected candidates and both bounds, compare
+each log bound with :math:`\log(\alpha/(2k))`. This is the union
+bound across candidates and statistics. The positions, widths,
+lattices, intensities and detector calibration in this question
+are held fixed. This is a one-sided test of overprediction.
+Unrejected candidates need not be present. Rejection does not
+identify which part of the prediction failed. No sites are
+selected for refinement by this test.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_group_count``
+(tilted probabilities, first failure, coupling, lower tail and
+subwindows), ``tests/theory/test_refine_profile.py::test_profile_group_count_code``
+(direct finite sums and the bright tail).
+
+**Code:** :func:`anri.refine._profile._group_transform`.
+
+**A recorded cell with very small predicted light.** A sharp initial crossing can put a
+recorded tail below the small-argument switch of the indexer's Poisson code. Retain the
+gradient there. For :math:`\mu` below machine epsilon write
+:math:`u=p_d T` with :math:`T=\sum_{k\ge0} t_k` as in :eq:`lik-saturated-series`.
+Let :math:`z=\mu/(d+1)`, :math:`L=N-d` conditional on recording in the last nonzero row of
+:eq:`rf-profile-score`. Then :math:`t_0=1`, :math:`t_1=z` and :math:`0\le t_k\le z^k`.
+For :math:`0\le z\le1/8`,
+
+.. math::
+    :label: rf-profile-tail
+
+    \begin{aligned}
+    -\log(p_y/u)+\log p_y(y)&=y(\log y-1)-(y-d)\log\mu-\log(d!)+\log T,\\
+    \log(1+z)&\le\log T\le-\log(1-z),\\
+    z(1-z)&\le\operatorname E L\le z/(1-z)^2,\quad
+    z(1-z)-z^2/(1-z)^4\le\operatorname{Var} L\le z(1+z)/(1-z)^3 .
+    \end{aligned}
+
+Sum the geometric series and its first two log derivatives, using :math:`1\le T\le1/(1-z)`
+in the denominators. Each of the last three quantities differs from :math:`z` by at most
+:math:`8z^2`. Replace them by :math:`z` only in the machine-epsilon regime, subtracting
+the integer :math:`d` from the count first. At a positive eligible count use the log ratio
+directly in the far tail. For the perimeter compute :math:`b` from the log of its factors
+to avoid subtracting two nearly equal probabilities.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_tail`` (conditional log cost and
+geometric bounds), ``tests/theory/test_refine_profile.py::test_profile_tail_code`` (small means).
+
+**Code:** :func:`anri.refine._profile._terms`.
+
+**Joint information.** For the simulation let :math:`\vec g_{0j}` be the indexed reflection
+and :math:`\vec g_j=\matr M_j\vec g_{0j}` its central scattering vector. In sensor coordinates
+the centroid derivative in :math:`\vec g` is :math:`\matr H`. At a simple Ewald crossing
+with an invertible detector map the measured angles and pixel invert the centroid locally.
+The rotation contribution to the peak covariance follows by differentiating
+:eq:`ps-rotation`. Let :math:`Y_{pj}` be the renderer's expected raw count in cell :math:`p`
+from a single source :math:`j`, including the beam through the frame. Let :math:`\vec x`
+collect the parameters of **all** populations.
+
+.. math::
+    :label: rf-profile-rank
+
+    \matr\Sigma_{\rm rot}=\matr H[\vec g]_\times\matr S[\vec g]_\times^T\matr H^T,
+    \qquad
+    \mu_p=\sum_j Y_{pj},\qquad \vec j_p=\mu_p^{-1}\sum_j\nabla_{\vec x}Y_{pj},\qquad
+    \vec b=\sum_p s_p\vec j_p,\quad
+    \matr N=\sum_p w_p\vec j_p\vec j_p^T,\quad
+    \ker\matr N=\bigcap_{p:w_p>0}\ker\vec j_p^T .
+
+For an isolated population whose full spots give count, centroid and covariance, three
+independent indexed reflections determine the nine central entries from the centroids.
+A nonzero calibrated amplitude then determines :math:`V`. With the centre fixed, each
+covariance gives the restriction of :math:`\matr S` to :math:`\vec g^\perp`. A quadratic
+form vanishing on one plane has its defining linear form as a factor, by using that form
+as a coordinate. Three distinct planes would require a cubic factor. Hence all six entries
+are determined together. Two nonparallel reflections leave the product of their linear
+forms invisible. The joint rank for three independent reflections is 16. In particular
+the six covariance parameters can be measured without equating any of them.
+
+For a concrete sufficient sampling condition take a diagonal Gaussian centred in a symmetric
+three-by-three-by-three array of equal cells, with constant exposure. The ten derivatives in
+amplitude, mean and covariance are cell integrals of the Gaussian times polynomials spanning
+all monomials of degree at most two. In one dimension the three columns are independent:
+the first moment is odd with a positive outer integral and the outer bin's conditional second
+moment exceeds the central one's. Their tensor product is invertible, hence any ten of its
+columns are independent. This example proves attainability in the integrated model.
+Actual frame sampling, edges, grouping and superposition require testing :math:`\matr N`
+itself. Identical predictions at identical positions give at least a volume exchange null.
+A zero population has no centre or spread information. In the zero-spread simulator control
+with :math:`\matr S` fixed to zero, test the ten remaining columns together.
+
+By the chain rule :math:`\vec b` is the score. The sum of squares proves the kernel identity.
+For the exact model the omitted Hessian terms, each proportional to a score, have zero
+expectation. Solve the scaled system without dropping modes, reporting the smallest correlation
+eigenvalue and the undamped :math:`\vec b^T\matr N^{-1}\vec b`. A finite decreasing line
+search and :eq:`rf-secant` concern the optimisation only. Check positive volumes, proper
+central deformations and admissible covariances. At an active boundary a stationary interior
+estimate may not exist. Terminate with a failure if the required criterion is not met.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_rank`` (joint derivative from
+rotations, rank, two-direction null, integrated bins and overlapping columns),
+``tests/theory/test_refine_profile.py::test_profile_normal_code`` (the coupled normal system).
+
+**Code:** :func:`anri.refine._profile._normal`. The profile iteration is an estimator.
+The curvature is a sensitivity, not the variance of the score. In particular the inverse of
+:math:`\matr N` alone does not give error bars on the grouped fit.
+
+**Two populations at one position.** Equal positions alone do not imply equal
+spectra. Write :math:`\vec f(t)` for the vector of unit-intensity predictions in
+the selected cells of one position, parametrised by the fifteen independent central
+lattice and spread coordinates :math:`t`. Use the same coordinates for both entries,
+transforming any differing lattice references first. When the two profiles coincide,
+the differential of :math:`V_1\vec f(t_1)+V_2\vec f(t_2)` is
+
+.. math::
+    :label: rf-profile-coincident
+
+    \delta\vec\mu=\vec f(t)(\delta V_1+\delta V_2)
+              +\matr J_f(t)(V_1\delta t_1+V_2\delta t_2),\qquad
+    \operatorname{rank}\matr N\le16.
+
+Differentiate before setting :math:`t_1=t_2=t`. At positive volumes and full
+single-population rank every exchange
+:math:`(\delta V_1,\delta V_2)=(a,-a)` and
+:math:`(\delta t_1,\delta t_2)=(V_2 u,-V_1 u)` is invisible, accounting for all
+sixteen null directions. This is a linearised statement. In particular there is an
+exact nonlinear ambiguity in the intensity split even with unlimited counts. With
+different spectra and rows sampling the entries separately, the two full-rank
+single-entry designs can instead stack to rank 32. For overlapping spots inspect the
+whole measured joint matrix from :eq:`rf-profile-rank`. A positive smallest eigenvalue
+by itself says nothing about precision. At unresolved separation report only what is
+determined for the combined signal.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_coincident`` (product
+rule, kernel, coincident and separated joint ranks).
+
+**Definition of the mixed simulation.** In a second check of the centred three-by-three
+support, populate every indexed slot. Keep the primary simulation lattice at each site.
+For each secondary use the simulated lattice at the nearest other site whose primary
+index lies within the index search step of the secondary, with ties in index order.
+Use that source's Gaussian spread at the new position. Split the unit volume of each
+simulation site in proportion to its indexed densities. No volume sum or common spread
+is imposed in the fit. This constructed positive control is separate from the original
+single-population simulation. Its generating candidates are known to be present by
+construction, so success does not validate automatic selection of the population count.
+
+**Seven directions per crossing.** Differentiating the renderer in all sixteen
+directions repeats work. At each linearisation take :math:`g_0=\mathrm{UBI}_0^{-1}h`,
+:math:`g=M g_0\ne0` and a matrix :math:`T` whose two columns are an orthonormal
+basis of :math:`g^\perp`. A source contributes through exactly the same renderer,
+which uses :math:`M` only through :math:`g` and the spread through
+:eq:`rf-profile-rank`. Hold :math:`T` fixed when testing differentials. Define two
+linear maps from full increments to local increments, and back, by
+
+.. math::
+    :label: rf-profile-directions
+
+    \begin{aligned}
+    C(\delta V,\delta M,\delta S)&=(\delta V,\delta M g_0,T^T\delta S T),\\
+    L(u,v,A)&=(u,v g_0^T/(g_0^Tg_0),T A T^T),\\
+    C L&=I,\qquad
+    D Y=D Y L C,\qquad \operatorname{rank} C=7.
+    \end{aligned}
+
+The first identity is immediate from orthonormality. Any vector in the kernel of
+:math:`C` has zero change of :math:`g`. Its covariance change does not affect the
+centroid covariance, since :math:`[g]_\times T T^T=[g]_\times`. Thus it gives zero
+change in the full integrated light. Apply this to :math:`(I-LC)\delta x` to get the
+second identity. In particular a lattice increment still differentiates the change
+of the spread projection with :math:`g`. Only the differential of :math:`S` uses the
+fixed plane restriction. Omitting spread reduces the local dimension to four.
+
+Use the first two columns of :math:`I-2v v^T/(v^Tv)`, with
+:math:`v=n+\operatorname{sign}_+(n_3)e_3`, :math:`n=g/\|g\|` and positive sign at
+zero. This reflection is orthogonal and takes :math:`n` to
+:math:`-\operatorname{sign}_+(n_3)e_3`, with :math:`v^Tv\ge2`. Store the two diagonal
+entries of the restricted covariance followed by the single shear. In expanding a
+symmetric perturbation each stored off-diagonal entry contributes to both matrix
+positions. Different crossings have different maps. Expand the seven derivatives
+to the original sixteen **before** combining contributions to a cell. No data
+direction is removed from the joint rank test.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_directions`` (plane,
+kernel, rank, symmetric coordinates), ``tests/theory/test_refine_profile.py::test_profile_directions_code``
+(both maps on oblique and axial inputs).
+
+**Code:** :func:`anri.refine._profile._directions`.
+
+**Computing the pixel Jacobian.** Partition the recorded set and its perimeter into disjoint
+detector and frame tiles with fixed origins. Choose a list of contributing reflections from
+the indexed positions in each row. The sensor integrals are :func:`anri.fwd.render.render_peaks`
+at those origins, including the frame ranges and motion. For a batch, give each source its own
+copy of its population parameters. Before adding light, differentiate all copies in the same
+direction. If :math:`\pi(j)` is source :math:`j`'s population and :math:`\mathrm{UBI}_0`
+is its full indexed UBI, then
+
+.. math::
+    :label: rf-profile-batch
+
+    \mathrm{UBI}=\mathrm{UBI}_0\matr M^{-1},\quad
+    \delta\mathrm{UBI}=-\mathrm{UBI}\,\delta\matr M\,\matr M^{-1},\quad
+    \partial_{x_{kr}}\mu_p =
+    \sum_{j:\pi(j)=k}\left.\frac{d}{dt}
+        Y_{pj}(\vec x_{\pi(j)}+t\vec e_r)\right|_{t=0} .
+
+Differentiate :math:`\mathrm{UBI}\,\matr M=\mathrm{UBI}_0` and use the independence of
+different copies. Use the same local column number across sources and expand each result by
+:eq:`rf-profile-directions` to recover these derivatives. The derivative batch has width
+seven or four even when many sources contribute to a cell. The normal matrix still includes
+every cross term.
+
+The tile size only groups evaluations. The **source support** is a distinct, finite numerical
+approximation. Test the envelope at the index, then check it with wider support or the full
+renderer. The selected list stays fixed as the parameters move. For a nonnegative omitted
+contribution :math:`\epsilon_p`, the omitted count is exactly the difference of the two
+predictions. For an included mean :math:`\mu_p>0` the error in a recorded log term is at most
+:math:`\epsilon_p+(y_p+d)\log(1+\epsilon_p/\mu_p)`. Indeed
+:math:`a-\mu=d\,p_d/u\le d`. A perimeter term changes by at most
+:math:`\epsilon_p` since :math:`b/\mu\le1`. These bounds compare nested lists at the
+same parameters. They do not cover a difference in the simulator's own moving window, or
+guarantee accuracy of a minimiser in a weak direction. Report any recorded cell without
+predicted support.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_batch`` (inverse, repeated
+columns and term bounds). The tiled rendering and derivative use the same simulator and
+are checked against separate rendering calls at software level.
+
+**Uncertainty of the profile comparison.** Let :math:`r` identify a complete frame in its
+acquisition row. Define a frame score and its linear response at fixed sensitivity, with
+:math:`\matr P` the derivative of the desired output. Then
+
+.. math::
+    :label: rf-profile-frames
+
+    \vec b_r=\sum_{p\in r}\vec j_p s_p,\qquad
+    \vec z_r=\matr P\matr N^{-1}\vec b_r,\qquad
+    \widehat{\matr C}=\sum_r\vec z_r\vec z_r^T,\qquad
+    \operatorname E\widehat{\matr C}
+       =\operatorname{Cov}\left(\sum_r\vec z_r\right)
+       \quad\text{for fixed }\matr P,\matr N\text{ at the true parameters}.
+
+The zero means follow from :eq:`rf-profile-score`. Different frames are independent in
+the simulation, so all cross terms vanish. Summing inside each frame before taking an
+outer product retains correlations induced by grouping, even between contributions to
+different populations. For rotations and strains use :eq:`rf-readout-probes` with both
+:math:`\matr D` and its perturbation zero. A perturbation of :math:`\matr S` still affects
+all components through the joint inverse. Conditioning on the indexed map with independent
+draws isolates this uncertainty. At the fitted parameters with the observed sensitivity the
+sum is a plug-in estimate. It needs repeated draws to assess its accuracy and does not
+include an unknown profile, calibration error or missing populations.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_frames`` (independent blocks,
+including within-frame dependence), ``tests/theory/test_refine_profile.py::test_profile_frames_code``
+(frame scores with repeated slots and shared cells).
+
+**Code:** :func:`anri.refine._profile._scores`. Covariances at the fitted parameters are
+sample estimates.
+
+**Which pixels produce the frame response?** After computing
+eligibility on the full frame, separate its cells into two disjoint
+sets :math:`A_r,B_r`. An example uses pixel centres within three
+degrees of either pole and all remaining centres. Keep the same
+parameters, incident light, conditional terms and joint inverse
+throughout. Set :math:`L=\matr P\matr N^{-1}` as in :eq:`rf-profile-frames`,
+or :math:`L=\matr P\matr K^{-1}` in the resolved observed-curvature diagnostic
+of :eq:`rf-profile-influence`. Sum **all** the sources of a shared
+pixel before evaluating its score. Put
+
+.. math::
+    :label: rf-profile-frame-parts
+
+    \begin{split}
+      a_r &= L\sum_{p\in A_r} j_p s_p,\qquad
+      d_r = L\sum_{p\in B_r} j_p s_p,\qquad z_r=a_r+d_r,\\
+      C_A &= \sum_r a_ra_r^T,\quad
+      C_B = \sum_r d_rd_r^T,\quad
+      X = \sum_r(a_rd_r^T+d_ra_r^T),\qquad
+      \widehat C=C_A+C_B+X,\\
+      |u^T X u| &\le 2\sqrt{(u^T C_A u)(u^T C_B u)} .
+    \end{split}
+
+Linearity of the fixed solve gives the first line. Expand the
+outer product of its sum, then apply Cauchy--Schwarz to the two
+lists of scalar projections along :math:`u`. In particular the
+mixed term is signed. Equal and opposite responses give zero total
+despite two nonzero squares. The same calculation with a stacked
+list of projections bounds a sum over several readouts. With a common divisor and
+RMS magnitudes denoted by :math:`s,s_A,s_B`, division by that
+divisor and taking square roots gives
+:math:`|s-s_B|\le s_A\le s+s_B`. A hypothesis that the outer
+region alone has the size of the actual error therefore predicts
+a minimum inner-region response whenever the total exceeds that error.
+Disjoint cells of one frame can have dependent contributions.
+Attributing a large square to a set of addresses describes sensitivity
+to the recorded frame scores. It does not identify a cause of
+model error or predict the result of refitting with one set omitted.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_frame_parts``
+(counts with a shared address, fixed joint solve, signed cancellation
+and a sum of squares),
+``tests/theory/test_refine_profile.py::test_profile_frame_parts_code``
+(frame outer products from separate cells).
+
+**Code:** :func:`anri.refine._profile._frame_parts`.
+Accumulation in the simulation is a sample diagnostic.
+
+**Independent noise checks.** To assess :eq:`rf-profile-frames` on
+a simulation, fix the indexed starting map, geometry, expected counts
+and fitting procedure. Draw independent Poisson counts. Apply the
+threshold and grouping again on every draw, retaining the complete
+frame during segmentation. The sets of recorded and perimeter cells
+may change. Check convergence, rank, population order and boundary
+status on every draw. If a fit fails or reaches a boundary, report it.
+Do not present a selected set of surviving fits as unconditional evidence.
+
+For each draw, stack the errors in a vector :math:`e`. Take the
+sample-frame rotation vectors on the same symmetry branch in radians,
+or the six independent strain errors at each site. For :math:`n`
+sites, put :math:`c=n` for rotations and :math:`c=6n` for strain.
+Let :math:`V` be the sum of the corresponding diagonal entries of the
+estimated output covariance divided by :math:`c`. This comparison
+uses the trace, so it only needs the marginal blocks. Within each
+of :math:`K\ge2` disjoint pairs of draws with a common distribution
+use the two errors :math:`e_1,e_2` and the estimates :math:`V_1,V_2`.
+For finite second moments,
+
+.. math::
+    :label: rf-profile-draw-check
+
+    \begin{split}
+       S&=\frac{\|e_1-e_2\|^2}{2c},\quad
+       A=\frac{e_1^T e_2}{c},\quad
+       D=S-\tfrac12(V_1+V_2),\\
+       S+A&=\frac{\|e_1\|^2+\|e_2\|^2}{2c},\qquad
+       \operatorname E S=\frac{\operatorname{tr}\operatorname{Cov}(e)}{c},
+       \quad \operatorname E A=\frac{\|\operatorname E e\|^2}{c},\\
+       \bar D&=K^{-1}\sum_{p=1}^K D_p,\qquad
+       \operatorname E\frac{\sum_p(D_p-\bar D)^2}{K(K-1)}
+            =\operatorname{Var}(\bar D).
+    \end{split}
+
+The last identity additionally requires finite variance of :math:`D`.
+Expand each squared norm component by component. Independence of the
+draws makes each cross product's expectation the squared mean.
+For the last line the centred sum is
+:math:`\sum_p D_p^2-K\bar D^2`. In the expansion of the mean square,
+there are :math:`K` diagonal terms and :math:`K(K-1)` independent
+cross products. The same variance identity holds for :math:`A`.
+A common bias cancels from :math:`S` and still contributes to the
+mean squared error. The finite estimate of squared bias can be
+negative. Report its sign. A calibrated trace predicts zero mean
+:math:`D`. A nonzero mean can arise through the fitted weights,
+linearisation, support or a misspecified light model. The number of
+independent units in this check counts pairs of noise draws, regardless
+of the number of sites or measurements. This experiment leaves out
+variation of the index and instrument.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_draw_check``
+(independent moments, cross products, signed bias and sampling variance
+for arbitrary pair count). The repeated fits are validation statistics.
+
+**Does the magnitude of the error agree in correlated directions?**
+For a simulation, compare each site's measured readout error
+:math:`e` with a reported covariance :math:`C`. Use the same sample
+axes for both. Take either the three components of the rotation
+logarithm, the six sample strains or both, in that order. The
+rotation error is finite, whereas the estimated response is a
+tangent at the fit. Use radians throughout this calculation.
+A trace can agree even when a linear combination is poorly predicted.
+
+For an error of dimension :math:`p` with finite second moments,
+mean :math:`b` and actual covariance :math:`\Sigma`, take a fixed
+symmetric matrix :math:`A`. For a fixed positive definite
+:math:`C` put :math:`D_{ii}=\sqrt{C_{ii}}` and factor
+:math:`D^{-1} C D^{-1}=LL^T`, with :math:`L` lower triangular
+and :math:`D` diagonal. Then
+
+.. math::
+    :label: rf-profile-scale-check
+
+    \begin{split}
+        \operatorname E[e^TAe]&=\operatorname{tr}(A\Sigma)+b^TAb,\\
+        q&=\|L^{-1}D^{-1}e\|^2/p=e^TC^{-1}e/p,\\
+        C=\Sigma\quad &\Longrightarrow\quad
+            \operatorname E[q]=1+b^TC^{-1}b/p.
+    \end{split}
+
+Expand the quadratic and use
+:math:`\operatorname E[e_i e_j]=\Sigma_{ij}+b_i b_j`.
+The second line follows by inverting :math:`C=DLL^TD`, and
+:math:`\operatorname{tr}(C^{-1}C)=p` gives the third. For
+:math:`A=I` the first line gives the trace check. These identities
+apply to averages of the corresponding expressions over fixed sites
+by linearity, even if the estimates are correlated along a ray.
+
+Report the minimum eigenvalue of the correlation matrix at each
+site. If its positivity is numerically unresolved, flag that
+site and withhold the corresponding aggregate of :math:`q`. Do
+not drop directions. In a fitted map :math:`C` is itself estimated
+from the same data. The fixed-matrix expectation above gives a
+reference, with no claim of an exact mean, a chi-squared law or a
+confidence level. Groups formed by ranking a fitted uncertainty
+are descriptive. For repeated independent draws also report
+:eq:`rf-profile-draw-check`.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_scale_check``
+(expansion, correlated errors, and the scaled solve).
+Comparing to known truth is a validation statistic.
+
+**Splitting the calculation.** Partition the cells of each row by whole tiles. A block
+contains every selected contributor to each of its cells. It need not contain an entire
+frame. For block :math:`B` let :math:`\matr J_B` be the log-light Jacobian with contributions
+from one population **summed before squaring**, and :math:`\matr D_{rB}` the diagonal selector
+for the cells of frame :math:`r` in that block. Then
+
+.. math::
+    :label: rf-profile-blocks
+
+    \matr N=\sum_B\matr J_B^T\operatorname{diag}(\vec w_B)\matr J_B,\qquad
+    \vec b=\sum_B\matr J_B^T\vec s_B,\qquad
+    \vec b_r=\sum_B\matr J_B^T\matr D_{rB}\vec s_B.
+
+Expand the products by cell. Each term appears exactly once. Splitting a cell between two
+blocks before the product would omit both cross terms. Accumulate a frame's entire vector
+before its outer product in :eq:`rf-profile-frames`, even if it spans blocks.
+Unoccupied padding contributes zero. Equivalently, append zero rows to
+:math:`\matr J_B` and extend the diagonal weights by zeros. A product batch
+entirely in this suffix may be skipped. With :math:`m` occupied rows and
+:math:`w` rows per batch the last included batch ends at
+:math:`w\lceil m/w\rceil`, which lies between :math:`m` and :math:`m+w-1`.
+Changing :math:`w` can change floating point summation order. The normal
+matrix and its eigensystem are still dense in the total number of parameters. This partition bounds the resident derivatives for small
+validation maps. It does not remove that dense limit.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_blocks`` (partition, cross
+terms and frame sums). The block schedule is checked at software level.
+
+**Within a product.** Consider any disjoint subpartition of the cells
+in :eq:`rf-profile-blocks`. In part :math:`T` let :math:`A_T` contain
+all populations appearing in its source lists. Let :math:`\matr P_T`
+select all coordinates of those populations, in any common order.
+Writing :math:`\matr G_T=\matr J_T\matr P_T^T`, the missing columns are
+identically zero, so :math:`\matr G_T\matr P_T=\matr J_T`. For every
+step :math:`\vec v` the directional derivatives are therefore identical.
+In particular,
+
+.. math::
+    :label: rf-profile-columns
+
+    \matr N=\sum_T\matr P_T^T\left(\matr G_T^T\operatorname{diag}
+           (\vec w_T)\matr G_T\right)\matr P_T,\qquad
+    \vec b=\sum_T\matr P_T^T\left(\matr G_T^T\vec s_T\right).
+
+Substitute the factored Jacobian in :eq:`rf-profile-blocks`.
+Any additional zero columns and zero rows of the selector leave
+the identity unchanged. This test of structural support uses **no**
+threshold on values, derivatives, intensities or distances beyond the
+original model support. All contributing populations still enter all
+cross terms. With :math:`p` parameters per population and :math:`n`
+populations, a dense product on :math:`t` cells costs
+:math:`2t(pn)^2` multiply and add operations (counting an accumulation
+from zero). A local product replaces :math:`n` by the padded number
+:math:`k_T\ge|A_T|`. It also needs up to :math:`(p k_T)^2` additions
+at specified global addresses. This saves dense arithmetic only
+where :math:`k_T<n`. It does not reduce the final matrix dimension.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_columns``
+(joint light, arbitrary local column order, padding and cross terms),
+``tests/theory/test_refine_profile.py::test_profile_normal_code`` (full
+columns and non-contiguous local groups with a repeated source).
+
+**Code:** :func:`anri.refine._profile._normal`. The column schedule
+uses distinct, unused population numbers for any padding so that
+the scatter index is injective. Its ordering is a software check.
+
+A larger batch changes the number of consecutive tiles handled at
+once. It may also merge consecutive groups of rows in this product.
+Apply the same identity to the union of their active columns. Padding
+uses zero weights and no additional terms enter the objective.
+For a rendering batch of at least 32,768 tiles the implementation
+allows four times as many rows and four times the storage per local
+Jacobian. With at most sixteen columns per population this raises
+the target buffer limit from 32 to 128 MiB at double precision.
+A single row is the minimum allocation. Neither limit includes the
+square normal, the renderer or temporary arrays. Large batches can
+also increase the number of unused columns and operations. Check
+actual memory and timing on the intended device.
+
+**Curvature of the recorded profiles.** A positive sensitivity
+certifies first-order identifiability on the chosen support.
+It does not certify a local minimum of the realised objective.
+In particular, clipping can leave large residuals even at the
+true lattice. Keep the same data, physical parameters and score.
+On a smooth interior branch write :math:`\Phi=-\sum_p\ell_p`,
+:math:`\mu_p=\sum_j Y_{pj}`, where a source :math:`j` belongs to
+one population :math:`i(j)`, and
+:math:`J_p=\partial_{\vec x}\log\mu_p` (a row).
+For positive light the chain rule gives the **observed** Hessian
+
+.. math::
+    :label: rf-profile-observed
+
+    \begin{split}
+      \matr K=\nabla^2\Phi
+         &=\matr J^T\operatorname{diag}(\vec w+\vec s)\matr J
+             +\operatorname{blockdiag}_i\,\matr B_i,\\
+      \matr B_i&=\sum_{j:i(j)=i} C_j^T
+           \left.\nabla^2_{\vec z}
+           \left[-\sum_p\frac{s_p}{\mu_p}
+                  Y_{pj}(\vec x_i+L_j\vec z)\right]
+           \right|_{\vec z=0} C_j .
+    \end{split}
+
+Here :math:`s_p` and :math:`\mu_p` inside the square brackets are
+**held fixed** at the evaluation point. Differentiate
+:math:`-\ell_p(\log\mu_p)` twice. The first term is from
+:eq:`rf-profile-fixed`. The second derivative of the sum of the
+sources contains no mixed population derivatives. The first
+term still contains every cross term. Zero-light cells with
+identically absent signal contribute zero on a smooth branch.
+For the positive cuts here a missing count also has zero
+first derivative in light at zero. Never accept a dark prediction
+at a recorded count.
+
+For the sharp comparison :math:`C_j,L_j` are the four-coordinate
+maps in :eq:`rf-profile-directions`. In this case the light depends
+on :math:`V` and :math:`M g_0`, a **linear** projection. In a
+neighbourhood of the evaluation point,
+:math:`Y(\vec x+\vec h)=Y(\vec x+LC\vec h)`, so differentiating
+twice proves the contraction above. For free spread retain **all
+six** spread increments in both maps, for ten local coordinates.
+The seven-coordinate first derivative cannot simply be differentiated
+with its transverse basis frozen. A lattice change rotates that
+plane. For instance, for :math:`g=e_1+t e_2` and
+:math:`S=u(e_1 e_2^T+e_2 e_1^T)`, the third diagonal entry of
+:math:`[g]_\times S[g]_\times^T` is :math:`-2tu`, invisible
+to a spread-only perturbation at the origin but with a nonzero
+mixed derivative. This example is a differential and can be added
+to a positive isotropic covariance. Within a batch the same
+local increment may be applied to every source copy before
+summing by population, since each output depends only on its
+own copy.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_observed``
+(direct Hessian of a mixed measurement, repeated population,
+projection and missing mixed derivative),
+``tests/theory/test_refine_profile.py::test_profile_observed_code``
+(contracted source curvature, copies and padding), with
+``tests/theory/test_refine_profile.py::test_profile_normal_code``
+for the weighted joint product.
+
+**Code:** :func:`anri.refine._profile._source_curvature`,
+:func:`anri.refine._profile._curvature_block`,
+:func:`anri.refine._profile._add_curvature` and
+:func:`anri.refine._profile._evaluate` with the observed option.
+The Hessian evaluation is a diagnostic. Check that the selected
+crossings are regular and keep the spectrum even when negative.
+At a stationary point on a twice continuously differentiable
+branch, positive definiteness is sufficient for a strict local
+minimum by Taylor expansion. A numerical small score or the
+curvature on one branch alone does not establish such a minimum.
+
+**How much of a large response comes from the working normal?**
+In :eq:`rf-profile-frames` the same weakly measured directions can
+amplify random noise and systematic residuals. Use an interior fit
+with positive definite joint normal :math:`N`. Keep every fitted
+unknown. Write :math:`N=DLL^TD` with a positive diagonal scale
+:math:`D` and lower triangular :math:`L`. Let :math:`P` be one
+site's readout derivative and :math:`b_r` the score for an
+acquisition frame, with all parameters in the same order. Compare
+the matrix :math:`U` of the local unit ellipsoid and the whole-frame
+estimate :math:`C_F` by
+
+.. math::
+    :label: rf-profile-ellipsoid
+
+    \begin{split}
+        U&=P N^{-1} P^T,\qquad
+        \max_{d^TNd\le1} a^TPd=\sqrt{a^T U a},\\
+        U&=P_I D_I^{-1}\big[(LL^T)^{-1}\big]_{II}
+                 D_I^{-1}P_I^T,\qquad P_{I^c}=0,\\
+        C_F-U&=P N^{-1}
+                  \left(\sum_r b_r b_r^T-N\right) N^{-1}P^T.
+    \end{split}
+
+Put :math:`y=L^TDd`. The constraint is the unit ball and the
+coefficient of :math:`y` is :math:`L^{-1}D^{-1}P^Ta`.
+Cauchy--Schwarz gives the maximum, attained in the coefficient's
+direction, or by zero when it vanishes. Inverting the factors
+and restricting to the readout's columns :math:`I` gives the
+second line. Invert the **whole** matrix before taking the site
+block. Inverting the principal block first would hold all other
+sites fixed. Subtract the first line from :eq:`rf-profile-frames`
+to get the third line.
+
+This separates a large unit response from additional changes due
+to the observed score products. At fixed matrices the two agree
+in expectation if the expected sum of score products equals
+:math:`N`. Connected recording, a misspecified light model, reuse
+of fitted residuals or data-dependent support can break this
+condition. Keep the two diagnostics separate. The ellipsoid describes
+the working quadratic and gives no independent uncertainty guarantee.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_ellipsoid``
+(coupled sites, a local readout with nuisance parameters, scaled
+inverse, attaining displacement and frame products). The comparison
+is a fixed-fit validation diagnostic.
+
+**Response to changing a frame's weight.** The working normal and
+the observed Hessian can yield very different sensitivities at the
+same fitted parameters. The latter is also a test of curvature in
+the joint problem. Let :math:`\Phi=\sum_r\phi_r` sum losses over
+**whole** frames and :math:`b_r=-\nabla\phi_r(x_0)`. At an interior
+point :math:`x_0` on a twice continuously differentiable branch
+suppose :math:`K=\nabla^2\Phi(x_0)` is positive definite. To
+differentiate at the saved point even with a small residual score,
+hold that score fixed in a linear correction for this calculation
+alone. Let :math:`P` be the derivative of the lattice readout there.
+For a vector of small changes :math:`t` in the frame weights,
+
+.. math::
+    :label: rf-profile-influence
+
+    \begin{split}
+       \Phi_t(x)&=\sum_r(1+t_r)\phi_r(x)-
+                           (x-x_0)^T\nabla\Phi(x_0),\\
+       \nabla\Phi_t(x(t))&=0,\qquad x(0)=x_0,\qquad
+       \left.\partial_{t_r} x(t)\right|_0=K^{-1}b_r,\\
+       C_K&=\sum_r (P K^{-1} b_r)(P K^{-1} b_r)^T .
+    \end{split}
+
+Substitution shows stationarity at zero and the derivative in
+:math:`x` of the gradient is :math:`K`. It is invertible, so the
+implicit function theorem gives a local stationary branch.
+Differentiating its equation gives :math:`K\partial_{t_r}x=b_r`.
+The last line is the covariance of the linear readout response to
+weight perturbations with identity covariance, by matrix
+multiplication. At exact stationarity the linear correction is zero.
+The fitting objective is unchanged. For example, in one coordinate
+with :math:`K=\kappa N` the squared response is multiplied by
+:math:`1/\kappa^2` relative to :eq:`rf-profile-frames`. A
+nonzero curvature change alone does not determine the sign of a
+change in an arbitrary multi-parameter readout.
+
+In a joint disk use the same common address order as in
+:eq:`rf-profile-full-frame`. The factors for the first term of
+:eq:`rf-profile-observed` are the derivatives of log light
+weighted by :math:`\sqrt{w_p+s_p}` since :math:`w_p+s_p=
+\mu_p^2\partial_{\mu_p}^2(-\ell_p)\ge0` at positive light
+by :eq:`rf-profile-fixed`. Keep the second derivative of **each**
+source in its population block, including sources at shared addresses.
+Use the total light for both terms and keep all off-diagonal products.
+To compare spectra, scale by :math:`D_{ii}=\sqrt{N_{ii}}` from
+the working normal even if :math:`K` is indefinite. The scaled
+matrix :math:`D^{-1}KD^{-1}` has the same inertia because its
+quadratic form at :math:`v` is that of :math:`K` at
+:math:`D^{-1}v`, a bijective change of variables. Its trace is
+:math:`\sum_i K_{ii}/N_{ii}`, which need not equal the number
+of parameters. The same triangular solves apply if the assembled matrix is positive
+definite. Check the diagonal, pivots, scaled spectrum and recording
+support. A failure is an unresolved curvature check and must not be
+repaired by removing eigenvectors. Report the working sensitivity
+rank and decrement separately. Neither covariance need estimate the
+actual errors on a particular scan. The score derivative does not
+include discrete changes of branch, footprint or index.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_influence``
+(frame derivative, common light, two orders of curvature and
+weight covariance), with :eq:`rf-profile-observed` for the source
+contraction and :eq:`rf-profile-panels` for the solves.
+This is a fixed-state validation diagnostic.
+
+**A step using the observed curvature.** At an interior anchor
+with resolved sensitivity :math:`N=DU\Lambda U^TD` define
+
+.. math::
+    :label: rf-profile-observed-step
+
+    \begin{split}
+        A &= D^{-1}U\Lambda^{-1/2},\qquad
+        A^T K A = W\operatorname{diag}(\kappa_i)W^T,\\
+        r_i &=\begin{cases}
+           \kappa_i & \text{if the observed matrix is positive and resolved},\\
+           1+|\kappa_i-1| & \text{otherwise},
+        \end{cases}\\
+        P &= AW\operatorname{diag}(1/r_i) W^TA^T .
+    \end{split}
+
+The eigenvectors are orthonormal. Use the same relative
+rank criterion on the observed ratios as in :eq:`rf-joint-rank`.
+Since :math:`A^T N A=I`, a generalised eigenvector :math:`v_i=AW_i`
+has :math:`v_i^T K v_i=\kappa_i` for unit sensitivity.
+For a locally quadratic objective, along this direction the
+sensitivity step of length one passes the sufficient decrease
+test in :eq:`rf-secant` only for :math:`\kappa_i\le3/2`.
+Indeed the predicted decrease for a score :math:`b=Nv_i` is
+:math:`1-\kappa_i/2` and the test requires at least :math:`1/4`.
+In the resolved case :math:`P=K^{-1}`. Otherwise each
+:math:`r_i\ge1` and :math:`r_i\ge\kappa_i`. Thus for every nonzero
+score :math:`b` the step :math:`p=Pb` has :math:`b^Tp>0` and
+:math:`p^TKp\le b^Tp` at the anchor. Its predicted decrease
+there is at least :math:`b^Tp/2`. No direction is removed.
+
+Reusing this positive inverse at other points, in
+:eq:`rf-secant` or as one diagonal block in
+:eq:`rf-profile-precondition`, still gives a descent direction
+before the feasibility and actual decrease tests. Only the
+direction is changed. The actual decrease test is essential away
+from the anchor. Keep the original data sensitivity, rank test,
+stopping bound and frame uncertainty. This preconditioner does
+not change which measurements enter, which parameters are free
+or what is reported at convergence.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_observed_step``
+(change of coordinates, descent, quadratic decrease and inverse),
+``tests/theory/test_refine_profile.py::test_profile_observed_step_code``
+(positive and indefinite observed curvature).
+
+**Code:** :func:`anri.refine._profile._curvature_inverse`.
+
+**Curvature on a subset of cells.** A proposal can use exact
+second derivatives on a fixed set :math:`R`, such as the cells
+within the angular search for tangencies in
+:eq:`rf-profile-pole`. Call its complement :math:`F`. For a
+displacement :math:`p` about an interior anchor :math:`x`, use
+the actual likelihood on :math:`R` and linearise the log light
+on :math:`F`. Write :math:`\Phi_j=-\ell_j` for the loss as a
+function of log light at one address. The trial model and its
+derivatives at zero are
+
+.. math::
+    :label: rf-profile-partial-curvature
+
+    \begin{split}
+       m(p)&=\Phi_R(x+p)+\sum_{j\in F}
+          \Phi_j\big(\log\mu_j(x)+J_jp\big),\\
+       -\nabla m(0)&=b,\qquad
+       \widetilde K=\nabla^2m(0)=N+(K_R-N_R),\\
+       K-\widetilde K&=-\sum_{j\in F}s_j\,\nabla^2\log\mu_j,\qquad
+       |p^T(K-\widetilde K)p|\le
+           \|p\|^2\sum_{j\in F}|s_j|\,\|\nabla^2\log\mu_j\|_2.
+    \end{split}
+
+Here :math:`\Phi_R` denotes the sum of the actual losses on :math:`R`.
+The first derivative of the linearised log light at zero is exact.
+Its second derivative vanishes, leaving only the weighted square.
+Subtracting the two Hessians and applying the spectral norm bound
+term by term proves the last line. As in :eq:`rf-profile-observed`,
+omit identically absent light with no record on a regular branch.
+The correction is additive over cells only after summing all
+contributors to each address. With a different source list the
+identity for :math:`K-\widetilde K` need not hold.
+
+The error bound need not be small. The positive inverse construction
+in :eq:`rf-profile-observed-step` applies to any symmetric trial
+matrix, including one assembled with approximate source lists.
+Its quadratic decrease then refers only to the trial matrix. A
+nonzero score has a strict descent direction under this inverse.
+Keep the full objective decrease test, rank and stopping criterion.
+This does not require the selected cells to have full rank in
+isolation. Report the selection and distinguish this spectrum from
+the observed one.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_partial_curvature``
+(mixed log light with an arbitrary readout likelihood, derivative,
+curvature difference and directional bound), with
+``tests/theory/test_refine_profile.py::test_profile_observed_step``
+for positivity.
+
+**Keeping only one row of frame scores.** At an interior solution with resolved
+joint rank, retain the final factors
+:math:`\matr N=\matr D\matr U\matr\Lambda\matr U^T\matr D` of :eq:`rf-joint-rank`.
+Here :math:`\matr D` is the positive diagonal column scaling. Form a matrix :math:`\matr B_i`
+of complete frame scores as columns for row :math:`i`. A row is a partition of frames,
+including all their tile contributions, not a grouping of neighbouring populations. For
+the output of site :math:`k` let :math:`\matr P_k` include the selection of that site's
+parameters. Then
+
+.. math::
+    :label: rf-profile-row
+
+    \matr X_i=\matr D^{-1}\matr U\matr\Lambda^{-1}
+                  \matr U^T\matr D^{-1}\matr B_i,\qquad
+    \widehat{\matr C}_{kk}=\sum_i(\matr P_k\matr X_i)(\matr P_k\matr X_i)^T.
+
+Multiplication by :math:`\matr N` gives :math:`\matr B_i`. Horizontal concatenation
+of the solution blocks times its transpose is the sum of their products. Thus
+:eq:`rf-profile-frames` can discard a row **after** applying the full joint inverse and
+accumulating the products. This retains the effect of every other population without
+forming a covariance between all pairs of sites. Zero columns for padding have zero
+response. With :math:`p` free parameters and at most :math:`f` active frames in a row,
+one score buffer now needs :math:`pf` scalars, up to rounding the frame count to the next
+power of two. The fit itself still uses a dense :math:`p\times p` matrix.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_row`` (partition and inverse),
+``tests/theory/test_refine_profile.py::test_profile_row_code`` (mixed sites and the central
+lattice readout).
+
+**Code:** :func:`anri.refine._profile._uncertainty`.
+
+**Starting a sharp comparison.** On simulations with a specified zero intrinsic
+width, test the ten-parameter model separately from the free-spread model. A sharp
+start can assign negligible light to an observed cell displaced by the index
+error. Give the *initial* rendering a fixed rotation covariance
+:math:`\eta^2 S_{0i}` per site, where :math:`S_{0i}` is the indexed covariance,
+and reduce :math:`\eta` to zero. At each stage fit just the volumes and central
+lattices. Write :math:`E` for the insertion of these ten directions per site
+into the sixteen and :math:`d_\eta` for the fixed covariances in the other slots.
+At :math:`x=Ez+d_\eta` the conditional system is
+
+.. math::
+    :label: rf-profile-conditional
+
+    J_z=J_xE,\qquad b_z=E^T b_x,\qquad N_z=E^TN_xE,\qquad
+    \ker N_z=\{v:Ev\in\ker N_x\}.
+
+Apply the chain rule, then :eq:`rf-profile-rank`. The null-space claim follows
+by writing the quadratic as a squared norm with the nonnegative weights.
+At a fixed covariance only the intensity and the three coordinates of the
+reflection vector are needed in :eq:`rf-profile-directions`. Report every
+start and its factor. Intermediate passes supply initial values only. Use
+the exact same measured cells, frame integration and masks for the sharp
+fit at :math:`\eta=0`, require the undamped stopping test and quote
+uncertainties conditional on zero width. The free-spread test may start at
+this fit and releases *all* six entries on the positive semidefinite cone
+per site. Check its own rank and constrained decrement. Neither agreement
+nor convergence at zero width establishes that width on unknown data.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_conditional``
+(affine restriction and weighted Gram factors). The restricted fit is an
+estimator checked on simulations.
+
+**A full simulated disk.** For the one-population-per-site *validation*
+use the circular support of the simulation and retain the largest indexed
+density at each site. This fixes a list for a controlled recovery test only.
+Check the site set explicitly, report the other candidates, and keep a separate
+multiple-population test. Neither a low intensity nor being a second entry
+establishes absence. The truth values of orientation, strain, density, spread,
+population labels and grain boundaries do not enter the fit.
+
+For the single-phase cubic example, form connected components of a graph of
+indexed orientations. An edge joins *any* two with disorientation smaller
+than the coarse angular search spacing, regardless of spatial position.
+With unit quaternions, minimising Euclidean distance over both signs and the
+right crystal group gives :math:`2\sin(\theta/4)` at disorientation
+:math:`\theta\in[0,\pi]`. Indeed the largest absolute scalar product is
+:math:`\cos(\theta/2)`. Edges decide which detector terms to compute together.
+They impose no relations on any fitted quantities. A chain may have endpoints
+many search steps apart.
+
+For each component :math:`j` let :math:`I_{pj}` indicate whether cell :math:`p`
+is covered by one or more of that component's indexed envelopes of
+:eq:`rf-profile-region`. Define :math:`R_{pj}=I_{pj}\prod_{i\ne j}(1-I_{pi})`.
+Use a *common* envelope rule and determine conditional eligibility on the whole
+measured frame. Model each retained term using the source list of its component.
+Then for this specified finite model
+
+.. math::
+    :label: rf-profile-disk
+
+    R_{pi} R_{pj}=0\ (i\ne j),\qquad
+    \Phi(\vec x)=\sum_j\Phi_j(\vec x_j),\qquad
+    \matr N=\bigoplus_j\matr N_j,\qquad
+    \lambda_{\min}(\matr C)=\min_j\lambda_{\min}(\matr C_j),\qquad
+    D_*=\sum_j D_{*,j}.
+
+Here :math:`\matr C` is the diagonally normalised sensitivity, and
+:math:`D_*` the maximum twice-gain on the product of the feasible sets.
+The product of two masks contains :math:`I_{pi}(1-I_{pi})`. Each surviving
+term depends on one block only. Thus all mixed partials between blocks vanish,
+normalisation is blockwise and the characteristic polynomial factors.
+Maximising the sum over independent feasible steps separates the gain too.
+Sum upper certificates :math:`U_j` of :eq:`rf-profile-work`, reporting both
+the component tests and the whole-map bound. For a common total tolerance
+:math:`\tau` use :math:`\tau/\sqrt{J}` per component when testing
+:math:`J` components. A local fit may be inspected before all other fits finish,
+but a full-map claim requires all blocks. The score covariance may still have
+cross terms because the grouping events of different components on the same
+frame can be dependent. For an individual population the diagonal block of
+the frame sandwich still uses only its own component's frame scores.
+
+**Filter (disk diagnostic).** This mask loses information at intersections
+between indexed envelopes. It can remove entire directions if their signal
+is confined to such intersections. Report the removed counts, remaining rank,
+and conditioning. Light actually spilling across the envelopes can still bias
+the estimates, as in :eq:`rf-profile-region`. This is equivalent to a joint
+fit of the stated restricted objective only. The full unmasked likelihood
+need not share its minimum. The reported disk uses each index entry's own
+lattice and position. It never replaces them by a component average.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_disk``
+(angular metric, masks, direct sum and stationary gain).
+``tests/theory/test_refine_profile.py::test_profile_region_code``
+checks the mask used by the experiment. The partition and full fit are
+validation diagnostics.
+
+**A crossing near the rotation axis.** A detector envelope around
+the *indexed* crossing cannot certify that its list of sources will
+suffice after a lattice change. For an indexed vector :math:`\vec q`
+write :math:`D=R^2-\delta^2`, with the notation of
+:eq:`dif-omega-harmonic`. At fixed incident vector
+:math:`\tilde{\vec k}` in the zero-angle frame, the equation is
+:math:`F=\alpha\cos\omega+\beta\sin\omega-\delta=0`.
+Where :math:`R>0` and :math:`D>0` there are two simple crossings
+per revolution. For :math:`D<0` there is none. For a displacement
+:math:`\vec a` of the reciprocal vector,
+
+.. math::
+    :label: rf-profile-tangent
+
+    \begin{split}
+       F_\omega^2\big|_{F=0}&=D, \qquad
+       \delta(\vec q+\vec a)-\delta(\vec q)=
+       -\vec q\cdot\vec a-|\vec a|^2/2-\tilde k_z a_z,\\
+       |\Delta(R-|\delta|)|&\le
+       (|\tilde{\vec k}_\perp|+|\tilde k_z|+|\vec q|)|\vec a|
+                   +|\vec a|^2/2 .
+    \end{split}
+
+Square the harmonic and its derivative and add. Apply
+:eq:`dif-omega-amplitude` and the triangle inequality to the change
+in amplitude, and expand the quadratic term in Bragg's law. The
+bound gives a sufficient test for the sign of :math:`R-|\delta|`
+to stay fixed if its magnitude exceeds the right side. At a
+tangency even arbitrarily small changes can create or destroy a pair.
+A fixed pair of lists constructed only from real solutions can
+therefore lose *all* light for an observed cell. A failed trial with
+such a count has infinite cost. Never replace its mean by a fitted
+background or a count floor.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_tangent``
+(harmonic, change in discriminant factors and a crossing pair at a tangent).
+
+**Comparing the actual reflections.** Two orientations can give
+the same number of real solutions and disagree on *which*
+reflections have solutions. In the cubic simulation take
+:math:`B=\beta I` and a list of Miller indices closed under the
+proper cubic group. For display and scoring choose the proper cubic
+operation :math:`C` bringing the simulated orientation :math:`U_t`
+closest to the indexed orientation. Write :math:`E_t` for the
+simulated strain in sample axes. With :math:`g_t` in those axes,
+
+.. math::
+    :label: rf-profile-labels
+
+    (I+E_t)^{-1}U_t C B h = g_t(C h),\qquad
+    \sum_h |V_f(h)-V_t(C h)| \ge
+    \left|\sum_h V_f(h)-\sum_h V_t(h)\right|.
+
+The identity uses :eq:`rf-profile-strain-contrast` and
+:math:`CB=BC`. In this example :math:`C` is a signed permutation.
+Check closure and one-to-one assignment on the input list. The flag
+:math:`V` records whether a site and a specified reflection admit
+a real crossing by :eq:`rf-profile-tangent`. Count a flag once,
+regardless of the number of roots in the scanned interval or the
+light the beam delivers. Apply the triangle inequality after
+permuting the simulated flags. Verify that the fit remains on the
+same symmetry branch. A sufficient condition is for both the index
+and the fit to differ from :math:`U_t C` by less than
+:math:`\pi/4` in rotation angle. Distinct proper cubic operations
+are separated by at least :math:`\pi/2` since a nonidentity
+proper signed permutation has trace at most one.
+
+For example, consider the six signed unit indices with :math:`B=I`,
+no strain and incident vector :math:`(5/7,0,0)` in zero-angle
+axes, with :math:`R_A=I`. Take two rotations about :math:`y`
+with cosine and sine :math:`(4/5,3/5)` and :math:`(3/5,4/5)`.
+Their relative rotation has cosine :math:`24/25`. Both give
+four valid indices. One admits the two :math:`x` indices and
+the other the two :math:`z` indices. The :math:`y` indices are
+valid for both. Thus equal counts alone miss four changed flags.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_labels``
+(cubic actions, angular separation, flag differences and direct
+harmonic test of the exchange). The comparison of actual lists is
+a simulation diagnostic.
+
+**Can the measured frame response change a crossing?** For an
+interior simulation fit with :eq:`rf-profile-full-frame`, let
+:math:`V_f` be the nine entries of the response of the central
+map to frame :math:`f`, reshaped as a matrix in row order.
+For one indexed vector :math:`q_0` set :math:`g=R_A M q_0`,
+:math:`Y_{:f}=R_A V_f q_0` and :math:`G=YY^T`. Thus :math:`G`
+is the contraction of the marginal frame covariance of :math:`M`
+with :math:`q_0` on both column indices, rotated by :math:`R_A`.
+Write :math:`P=I-e_z e_z^T`, :math:`k=\tilde k` in these axes,
+:math:`K=\|Pk\|>0` and :math:`w=g+k_z e_z`. For a test ratio
+:math:`\tau>0` and coefficient radius :math:`t\ge0` define
+
+.. math::
+    :label: rf-profile-root-response
+
+    \begin{split}
+       z&=g^Tg+2k_z g_z,\qquad
+       L=K^2\tau^2,\qquad m(g)=g^TPg-z^2/(4L),\\
+       d&=2Pg-zw/L,\quad s^2=d^TGd,\quad
+       b=t\sqrt{\operatorname{tr}G},\\
+       E&=b^2+\big(2|z|b^2+(2\|w\|b+b^2)^2\big)/(4L),\\
+       \sup_{\|u\|\le t}|m(g+Yu)-m(g)-d^TYu|&\le E,\qquad
+       \sup_{\|u\|\le t}|d^TYu|=ts,\\
+       R(g+Yu)^2&\ge K^2\max(0,\|Pg\|-b)^2 \quad(\|u\|\le t).
+    \end{split}
+
+Expanding the incident and outgoing wave vectors gives
+:math:`R^2=K^2g^TPg` and :math:`\delta=-z/2`. Hence the margin
+has the sign of :math:`\tau^2R^2-\delta^2`. With :math:`a=Yu`
+the change in :math:`z` is :math:`2w^Ta+a^Ta`. Expanding the
+square leaves, beyond the linear term,
+:math:`a^TPa-(2z a^Ta+(2w^Ta+a^Ta)^2)/(4L)`. Apply
+Cauchy--Schwarz to each row of :math:`Y` to obtain
+:math:`\|a\|\le b` and to :math:`w^Ta` for the remainder.
+The reverse triangle inequality gives the amplitude bound.
+The linear supremum follows by taking :math:`u` along
+:math:`Y^Td` when nonzero, with either sign.
+
+Use :math:`\tau=1` for root existence or the renderer clip ratio
+for entry into its clipped region. Check the amplitude guard
+separately. When :math:`|m|>ts+E` the sign is fixed throughout
+the ball. When :math:`|m|+E<ts` a direction in the ball takes the
+margin to either side. The overlap case is inconclusive. Apply
+these statements to **one** reciprocal vector at a time. The
+directions attaining the individual bounds need not be the same.
+A unit ball tests one measured linear response scale. It is not a
+confidence set for the lattice. These results concern the exact
+harmonic on the linear frame responses, with fixed index, geometry
+and support. They do not bound changes after nonlinear refitting
+or at an active constraint.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_root_response``
+(harmonic coefficients, polynomial remainder, covariance contraction
+and extrema), ``tests/theory/test_refine_profile.py::test_profile_root_response_code``
+(frame vectors and differentiation of the harmonic).
+
+**Code:** :func:`anri.refine._profile._root_response`.
+
+**A discrete starting trial across a tangency.** Here restrict only
+the trial construction to the simulation geometry
+:math:`\tilde k_z=0`, :math:`K=|\tilde{\vec k}|>0`.
+Set :math:`\vec g=\matr R_A\matr M\vec q_0`,
+:math:`r=|\vec g|`, :math:`\rho=|\vec g_\perp|>0` and
+:math:`c=r/(2K)\in(0,1)`. Write
+:math:`\vec u=\vec g_\perp/\rho` and
+:math:`\vec w=\operatorname{sign}(g_z)\vec e_z`, using the positive
+sign at zero. Then :math:`\vec g/r=\sin\psi\,\vec u+\cos\psi\,\vec w`
+with :math:`\psi=\operatorname{atan2}(\rho,|g_z|)`. For a requested
+ratio :math:`t>c` put :math:`\psi_t=\arcsin(c/t)`. The following
+trial rotates one central map, keeping its density and sample-frame
+rotation covariance unchanged.
+
+.. math::
+    :label: rf-profile-branch
+
+    \begin{split}
+       \frac{|\delta|}{R}&=\frac{c}{\sin\psi},\qquad
+          d_* = |\psi-\arcsin c|,\\
+       \matr M_t &= \matr R_A^T\,
+          \operatorname{Rot}(\vec w\times\vec u,\psi_t-\psi)
+          \,\matr R_A\matr M,\qquad
+       \frac{|\delta_t|}{R_t}=t,\qquad
+       \matr M_t^T\matr M_t=\matr M^T\matr M .
+    \end{split}
+
+Expanding the squared outgoing wave vector gives
+:math:`|\delta|=r^2/2` and amplitude :math:`K\rho`.
+At fixed length the two tangent circles on the unit sphere have
+polar angle :math:`\arcsin c` from their respective poles. The dot
+product with a point on either circle is largest on the nearer
+hemisphere at the same azimuth, giving the shortest turn :math:`d_*`.
+The rotation above sends the polar angle exactly to :math:`\psi_t`
+and preserves the metric. It is the same trial for both signs of
+:math:`\vec q_0` away from an equatorial tie. This is a geometric
+distance, with no assertion about the most likely direction in the
+fit. Check the amplitude guard of
+:func:`anri.diffract.scatter.omega_solns_core` separately.
+
+In a finite search use one frame width as a trial radius, testing
+reflections within this angular distance of a tangency, and only
+moves within that radius. This is a numerical choice for proposing
+starts, with no bound on the error of the initial estimate. Test
+:math:`t=1\pm 2^j\epsilon_c` for integers :math:`j\ge 1`, with
+:math:`\epsilon_c` the renderer's arcsine clip distance. Stop on
+each side when outside the radius or domain. A trial towards the
+axis tests the missing pair, a trial away from it tests a real pair.
+Neither uses a predicted truth label. Consider the unchanged
+lattice too. A change of root can have a finite decrease even when
+the derivative on the current side cannot see that reflection.
+This finite set does not exhaust possible rotations.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_branch``
+(harmonic amplitude, nearest polar angle, proper rotation and
+unchanged metric),
+``tests/theory/test_refine_profile.py::test_profile_branch_code``
+(target rings on both hemispheres with a rotated frame).
+
+**Code:** :func:`anri.refine._profile._branch_trial`.
+
+**A trial that accounts for the other reflections.** A rigid turn
+is one way to change the ratio. The full sensitivity also tells us
+which combinations of rotation and strain cost least to first
+order in the log light. This is a proposal for a previously fitted
+interior state. It has no new fitted quantities. Keep all other
+sites, the intensity and the spread fixed. Let :math:`B` be the
+principal block of the positive joint sensitivity on this site's
+nine entries of :math:`M` in row order. It is positive definite
+by restriction, including contributions from shared detector
+addresses. Its quadratic is the change in the working metric.
+It is not the observed change in the objective.
+
+Use :math:`P,k,K,g,z,w,m,d` from :eq:`rf-profile-root-response`
+at the **target** ratio :math:`\tau`. In particular
+:math:`c=1/(4K^2\tau^2)` and :math:`m=g^TPg-cz^2`. Suppose the
+current margin and its derivative are nonzero. Put
+:math:`h=\operatorname{vec}((R_A^T d)q_0^T)` in row order. For the
+tangent constraint :math:`m+h^Tp=0`, the unique minimiser of
+:math:`p^TBp` and a correction along its line satisfy
+
+.. math::
+    :label: rf-profile-branch-metric
+
+    \begin{split}
+      p &= \frac{-m B^{-1}h}{h^TB^{-1}h},\qquad
+      b=R_A\operatorname{mat}(p)q_0,\qquad v=w^Tb,\quad s=b^Tb,\\
+      m(g+a b) &= m(1-a)+c_2 a^2+c_3 a^3+c_4 a^4,\\
+      c_2 &= b^TPb-c(2zs+4v^2),\quad c_3=-4cvs,\quad c_4=-cs^2,\\
+      D &= (4|c_2|+12|c_3|+32|c_4|)/|m|,\\
+      D<1 &\Longrightarrow
+      \exists!\,\alpha\in(0,2):m(g+\alpha b)=0,\qquad
+      |\alpha-1|\le D .
+    \end{split}
+
+The chain rule gives :math:`d^TR_A\operatorname{mat}(p)q_0=h^Tp`.
+Every other feasible tangent step is :math:`p+r` with :math:`h^Tr=0`.
+The mixed term :math:`r^TBp` therefore vanishes. The difference
+in the two quadratics is :math:`r^TBr`. The quartic follows from
+:math:`z(g+a b)=z+2av+a^2s`. On :math:`[0,2]`, the absolute value
+of the derivative of its nonlinear remainder is at most
+:math:`D|m|`. The absolute value of the remainder itself is bounded
+by :math:`4|c_2|+8|c_3|+16|c_4|\le D|m|`.
+Divide by the initial margin. The resulting polynomial starts at
+one, ends negative, and has derivative at most :math:`D-1<0`.
+Substitution at its zero gives the stated displacement bound.
+
+Use bisection on that interval for the number of significand bits
+including the leading one. After :math:`l` exact bisections the
+midpoint error is at most :math:`2^{-l}` by halving the interval.
+In floating point check the resulting ratio by reprojecting the
+full matrix. Require the amplitude guard and the intended side of
+the tangency. Skip the proposal when the bound fails or the matrix
+is inadmissible. Only the linear constraint has the minimum
+quadratic guarantee. Compare the **actual** count loss with the
+rigid candidates and the unchanged site by :eq:`rf-profile-replace`.
+No continuous fit can be certified by that discrete comparison.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_branch_metric``
+(margin from the wave vectors, optimal tangent, polynomial and bounds),
+``tests/theory/test_refine_profile.py::test_profile_branch_metric_code``
+(exact constrained solve and polynomial root isolation).
+
+**Code:** :func:`anri.refine._profile._branch_metric`.
+
+**Cost of a one-population trial.** On a fixed list let :math:`y_{pi}`
+be the sum of all the contributions of population :math:`i` at
+address :math:`p`. Write :math:`F_p` for that address's contribution
+to twice the count loss. For a proposed state :math:`a` of just
+one population, with the old states denoted by :math:`x`, put
+
+.. math::
+    :label: rf-profile-replace
+
+    \begin{split}
+      z_{pi}&=\sum_{l\ne i} y_{pl}(x_l),\\
+      \Delta_{ia}
+        &=\sum_{p\in P_i}\left[
+              F_p(z_{pi}+y_{pi}(a))-F_p(z_{pi}+y_{pi}(x_i))\right],
+    \end{split}
+
+where :math:`P_i` contains every tested address with a listed
+source from :math:`i`, including sources currently dark. Other
+addresses cancel. Sum the remaining light directly to avoid
+cancellation when one population dominates. Recompute the footprint
+at the candidate. A trial leaving any observed positive without
+support has infinite cost. Two simultaneous changes have additive
+costs only if the corresponding differences add, in particular on
+disjoint lists. A sufficient implementation for overlapping lists
+is to accept at most one change, then recalculate. The score for a
+smaller region can prioritise proposals but the decrease must be
+checked again on the intended objective. No discrete candidate
+constitutes a fit. Re-evaluate the whole score and joint rank on
+every accepted start and include all original continuous columns
+in the following fit.
+
+For repeated changes on the same finite set the source table is
+reusable. Keep one column of nonnegative light from populations
+outside that set and, separately, all alternative columns per tested
+population, including its unchanged state. Discard entries only
+when every one of that population's alternatives, including the
+original, gives exact zero at that address. An address unaffected
+by every alternative gives a constant term. At each address use an
+exclusive sum from either side of the ordered population list plus
+the outside light for :math:`z_{pi}`. The two ranges partition all
+indices except :math:`i`. Use :eq:`rf-profile-replace` again for
+each state. In exact arithmetic a sequence of strict decreases
+among finitely many states must terminate and cannot cycle.
+Check each selected cost again and stop on ties or a repeated state
+in floating point. The result can depend on the order of changes.
+This comparison makes no claim of discrete optimality beyond the
+tested one-population changes or of continuous stationarity.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_replace``
+(partition by source, cancellation and a shared-cell counterexample).
+This is a diagnostic using the existing light and count functions.
+
+**Attributing a prediction difference.** After fixing a fit in a
+simulation, set aside three disjoint sets of source labels. One
+choice is the three sites whose rotation crossings disagree with
+the simulation. A more local check keeps just the disagreeing
+reflections, both signs and both branches, at those same sites.
+Match the Miller indices as in :eq:`rf-profile-labels`. At fixed
+address :math:`p` let :math:`z_p` be the *fitted* light outside
+these sets. For label set :math:`i` let :math:`u_{pi}` and
+:math:`v_{pi}` be its fitted and simulated light. Recompute the
+window at the corresponding lattice. For :math:`S\subseteq
+I=\{1,2,3\}` define
+
+.. math::
+    :label: rf-profile-pieces
+
+    \begin{split}
+       C(S)&=\sum_p F_p\!\left(z_p+\sum_{i\notin S}u_{pi}
+                                     +\sum_{i\in S}v_{pi}\right),\\
+       D_i&=\sum_{S\subseteq I\setminus\{i\}}
+          \frac{|S|!\,(2-|S|)!}{3!}
+             \big[C(S)-C(S\cup\{i\})\big],\\
+       C(\varnothing)-C_{\rm sim}
+          &=\sum_i D_i+C(I)-C_{\rm sim}.
+    \end{split}
+
+Here :math:`F_p` is the twice loss from :eq:`rf-profile-replace`
+and :math:`C_{\rm sim}` evaluates **all** sources at the simulated
+state. Walk from the fit to the three replacements in each of the
+six possible orders. The changes telescope in each order. Exactly
+:math:`|S|!\,(2-|S|)!` permutations put just :math:`S` before
+:math:`i`. Averaging proves the identity and divides any overlap
+effects symmetrically. In particular it holds per translation row
+and for any fixed selection of addresses. If one set changes no
+light its share vanishes. The signed shares can exceed the net
+difference or oppose it. Require finite costs for every subset
+before reporting them. Always sum the other light directly.
+
+These are scoring diagnostics. No continuous parameters are
+estimated and no truth is available to the optimiser. The
+reflection-only substitution need not describe any lattice.
+Even a whole-site replacement changes other quantities besides
+the crossing flag. The result measures predictive sensitivity
+on this observation list, without establishing causality or
+showing that every relevant source has been included.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_pieces``
+(source partition, permutation weights, telescoping and a null
+set of sources). Tested on fixed simulations at validation level.
+
+**A trial near a change in the number of roots.** Write
+:math:`\Phi` for the measured negative log likelihood up to a constant
+and :math:`b=-\nabla\Phi` at a differentiable iterate. A proposal
+:math:`p` with :math:`b^Tp>0` need not decrease the measured cost
+when a root appears. Let :math:`V_i(z)` be the vector of validity flags
+from :func:`anri.fwd.peak.hkl_to_k_omega`, for the current population
+:math:`i` and every reflection in the input scan. Both signs have the
+same validity. As a trial only, take the following steps in population
+blocks. Let :math:`u` be the floating point spacing above one.
+
+.. math::
+    :label: rf-profile-crossing-step
+
+    \begin{split}
+       t_i &= \max\big(\{0\}\cup\{2^{-j}:
+       j\in\mathbb N_0,\ 2^{-j}\ge u,\
+       V_i(x_i+2^{-j}p_i)=V_i(x_i)\}\big),\qquad q_i=t_i p_i,\\
+       d &= \begin{cases}
+           q & b^T q \ge b^T p/2,\\
+           p & \text{otherwise},
+          \end{cases}
+          \qquad
+       -\left.\frac{d}{d\alpha}\,2\Phi(x+\alpha d)\right|_{\alpha=0}
+             =2 b^Td\ge b^Tp>0.
+    \end{split}
+
+Substitution into the directional derivative gives the last line.
+The slope check is necessary. For example, take :math:`p=(1,1)`,
+:math:`b=(2,-1)` and :math:`t=(1/4,1)`. Their original dot product
+is positive but the shortened one is negative. The choice of one
+half retains at least half the predicted descent. At a fixed regular
+point, all sufficiently small proposals preserve all flags by
+continuity and finiteness of the list. The proposal then stays unchanged.
+The flags are tested at endpoints only. No absence of intermediate
+crossings is inferred.
+
+Use this option on interior steps only. Check feasibility and apply
+the original measured decrease test with the new slope at each
+trial. Recompute the rank and the decrement with **all** columns
+and **all** terms. No population is fixed in the fit. In particular a
+sequence that merely approaches a tangency with a nonzero score cannot
+be declared converged. The test does not make the model continuous at
+the tangency or guarantee convergence. It can select a different local
+minimum. Compare the unrestricted proposal and record the affected
+population count.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_crossing_step``
+(slope and loss of descent under separate shortening),
+``tests/theory/test_refine_profile.py::test_profile_crossing_step_code``
+(new and lost crossings, both slope decisions).
+
+**Code:** :func:`anri.refine._profile._crossing_step`.
+
+**Diagnosing a rejected crossing step.** For two stored lattice
+matrices :math:`M_0,M_f` separated by an accepted fraction
+:math:`0<f\le1`, consider the exact line between them, extended
+to unit length. Use :math:`g=R_A M_0q_0` and
+:math:`b=R_A(M_f-M_0)q_0/f`. This is a diagnostic of the saved
+line. Dividing a rounded update by a small number does not recover
+the solver's original search vector bit for bit. Check the actual
+decrease independently before attributing a rejection to a crossing.
+
+Use :eq:`rf-profile-branch-metric` at :math:`\tau=1`. With
+:math:`c_0=m(g), c_1=d^Tb` and the same higher coefficients as
+there, for :math:`0\le t\le1`,
+
+.. math::
+    :label: rf-profile-chord
+
+    \begin{split}
+      M(t)&=M_0+t(M_f-M_0)/f,\qquad
+      m(g+t b)=\sum_{j=0}^4 c_jt^j,\\
+      |m(g+t b)-c_0|&\le\sum_{j=1}^4|c_j|,\qquad
+      \left|\frac{d}{dt}m(g+t b)-c_1\right|
+         \le\sum_{j=2}^4 j|c_j| .
+    \end{split}
+
+Substitute this arbitrary displacement into the amplitude and
+Bragg term before expanding. Here the slope need not equal
+:math:`-m(g)`. Both bounds follow term by term since each power
+has magnitude at most one. A constant term strictly larger in
+magnitude than the first bound rules out a sign change. A slope
+strictly larger in magnitude than the second bound proves strict
+monotonicity. In the latter case opposite endpoint signs give a
+unique crossing between them. Check the amplitude guard separately.
+These sufficient tests can leave unresolved cases. A change of sign
+alone cannot give the loss jump or the direction of improvement.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_chord``
+(wave vectors, polynomial coefficients, both remainders and interval
+witnesses). This is a diagnostic of saved states.
+
+**Limiting one change in the harmonic.** Consider any interior
+descent proposal :math:`p` for the count fit, including a secant
+proposal. Here :math:`b=-\nabla\Phi`, :math:`d=b^Tp>0` and
+:math:`W` is a positive definite inverse from the current normal
+or its principal blocks. For a reflection take
+:math:`m=m_r(g)` from :eq:`rf-profile-branch-metric` with ratio
+:math:`r=1` or :math:`1-10^{-6}`. These are the validity and
+derivative clip thresholds of
+:func:`anri.diffract.scatter.omega_solns_core` when the amplitude
+guard is inactive. In this calculation use the *actual* axial
+component of the incident wave vector. Write :math:`a=\nabla_x m`
+in all the free coordinates. Only the nine lattice coordinates
+of its site can be nonzero. Consider regular points away from
+the two thresholds.
+
+.. math::
+    :label: rf-profile-margin-step
+
+    \begin{split}
+      P &= I-p b^T/d,\qquad
+      G=P W P^T + p p^T/d,\qquad G b=p,\\
+      \nu &=-a^T p/m,\qquad \nu\ge1,\qquad
+      \gamma=1/(2\nu),\qquad s=Ga,\qquad
+      u=s\sqrt{(1-\gamma)/(a^Ts)},\\
+      G'&=G-u u^T,\qquad p'=G'b=p-u(u^Tb),\\
+      a^T p' &= -m/2,\qquad
+      G'^{-1}=G^{-1}+
+         \frac{\gamma^{-1}-1}{a^T G a}a a^T,\qquad
+      b^T p'\ge\gamma\, b^Tp>0 .
+    \end{split}
+
+The first line uses :eq:`rf-secant` with displacement :math:`p`
+and change :math:`b` solely to express the incoming proposal in
+a positive metric. It does not enter the stored history.
+For a nonzero vector :math:`v`, either :math:`p^Tv` is nonzero
+or :math:`P^Tv=v`. This proves positivity. The linearised margin
+at the original proposal is :math:`(1-\nu)m`. For a predicted
+crossing, minimise the squared distance to :math:`p` in
+:math:`G^{-1}` subject to retaining half the current linearised
+margin. The correction must be proportional to :math:`Ga`,
+because every difference with :math:`a^Tv=0` is orthogonal to
+this direction. Solving this scalar equation gives the displayed
+update. The inverse follows by multiplication. Thus the extra
+quadratic vanishes on all directions tangent to this margin,
+including changes of density and spread. Cauchy--Schwarz in
+:math:`G` gives :math:`v^TG'v\ge\gamma v^TGv`, in particular
+for :math:`v=b`. One half is a search convention, chosen to
+leave the same distance to the two ends of the interval from
+the present linearised margin to zero.
+
+At each application choose the largest :math:`\nu` over the
+current list. Continue with the new :math:`G,p`. Each product
+uses the first line once and subtracts the preceding rank-one
+terms. Stop when no linear crossing is predicted or the stated
+budget of corrections has been used. A later update can move an
+earlier margin again. The test only limits a *linearised* change.
+Use :eq:`rf-profile-chord` to study an actual chord and test the
+amplitude guard separately. A crossing or a change of window
+membership can still occur.
+
+**Anri's rule:** This is an optional proposal only. Keep the
+original proposal on a numerical breakdown and record the
+fallback. Require the measured decrease with the new slope,
+and use the original full score, rank and decrement for stopping.
+The correction never fixes a flag or removes a column or datum.
+At a regular point it is inactive for all sufficiently small
+steps. A limit at a discontinuity has no regular stationarity
+certificate. Record all rejected and accepted fractions and
+compare with the original proposal on the same fit.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_margin_step``
+(wave vectors, inverse, closest displacement and descent),
+``tests/theory/test_refine_profile.py::test_profile_margin_step_code``
+(validity, clip and successive corrections in the full metric).
+
+**Code:** :func:`anri.refine._profile._margin_step`.
+
+**How much of the score moves a crossing?** For the full joint
+normal :math:`N>0` and negative gradient :math:`b` at a regular
+interior state, take independent rows :math:`A` differentiating
+the selected harmonic margins in :eq:`rf-profile-branch-metric`.
+A single row at ratio :math:`1` measures motion of validity,
+and one at :math:`1-10^{-6}` measures motion of the derivative
+clip. Use the actual beam including its axial component. Report
+the chosen rows. Opposite Miller indices can give identical rows,
+so check the rank. Put :math:`G=N^{-1}`. For any requested
+first-order changes :math:`w`, minimise the working quadratic
+:math:`p^TNp/2-b^Tp` subject to :math:`Ap=w`.
+
+.. math::
+    :label: rf-profile-margin-score
+
+    \begin{split}
+      S &= A G A^T,\qquad z=A G b,\qquad
+      p_w=G b+G A^T S^{-1}(w-z),\\
+      D_{\parallel} &= p_0^T N p_0 =
+         b^T G b-z^T S^{-1}z,\qquad
+      p_w^T N p_w=D_{\parallel}+w^T S^{-1}w,\\
+      D_{\perp}&=z^T S^{-1}z,\qquad
+      D_{\perp,i}=z_i^2/S_{ii}.
+    \end{split}
+
+Stationarity in :math:`p` gives :math:`Np=b+A^T\lambda`.
+Left multiplying by :math:`AG` yields the multiplier system.
+The Gram matrix :math:`S` is positive definite since :math:`A^T`
+is injective. The strict quadratic has a unique minimum.
+The difference :math:`p_w-p_0` is orthogonal in :math:`N` to
+every direction leaving the margins unchanged, including
+:math:`p_0`. Setting :math:`w=z` proves the decomposition.
+Using a single row gives the last quantity, the decrease in
+squared decrement for that row alone. The individual quantities
+need not add. With :math:`b=0`, :math:`w_i=-m_i` and only row
+:math:`i`, the minimum displacement to the linearised surface has
+length :math:`|m_i|/\sqrt{S_{ii}}` in this metric.
+
+This gives a diagnostic of a stalled fit. A large
+:math:`D_{\parallel}` means a near-tangency alone cannot explain
+the remaining first-order score. A large :math:`D_{\perp}` says
+which part of the score moves these margins. Neither ratio is
+an uncertainty. No projection is used for stopping. Retain all
+columns and report the full decrement and smallest scaled
+eigenvalue.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_margin_score``
+(quadratic in scaled singular directions and a non-orthogonal pair
+of margin rows). This is a fixed-state diagnostic.
+
+**At one continuous clip.** Suppose a single regular scalar
+margin :math:`m` separates two smooth pieces of the loss that
+agree on :math:`m=0`. Assume every other choice, including the
+windows and validity, stays fixed. Choose one common positive
+metric :math:`N` and :math:`a=\nabla m\ne0` at the surface. The
+two negative gradients :math:`b_+,b_-` are limits from the
+positive and negative sides. Their difference annihilates the
+tangent space by differentiating the common restriction. Hence
+:math:`p_0` in :eq:`rf-profile-margin-score` for :math:`A=a^T`
+is the same on both sides. Let :math:`S=a^TGa`,
+:math:`\beta_\pm=a^TGb_\pm/S`. The largest first-order decrease
+in the unit ball has square
+
+.. math::
+    :label: rf-profile-clip-descent
+
+    D_{\rm clip}=D_\parallel+
+                   S\max(0,\beta_+,-\beta_-)^2 .
+
+Indeed a displacement with :math:`a^Tp=w` uses at least
+:math:`w^2/S` of its squared norm on the normal. Its best
+tangential contribution is
+:math:`\sqrt{D_\parallel}\sqrt{1-w^2/S}` by Cauchy--Schwarz,
+attained along :math:`p_0` when nonzero. Add
+:math:`\beta_\pm w` on the corresponding half interval. A
+nonpositive normal gain is maximised at zero. Otherwise the
+two-component Cauchy--Schwarz bound is attained by aligning with
+the two nonnegative coefficients. At first-order stationarity one
+needs zero tangent score and :math:`\beta_+\le0\le\beta_-`.
+A single automatic derivative at the clip need not test this.
+Nearby ordinary gradients are diagnostics only. A discontinuous
+loss of a reflection or a window change violates the hypotheses.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_margin_score``
+(one-sided directional maxima). This is a diagnostic of the
+unchanged score and normal.
+
+**Testing validity alone.** The angular clip in
+:func:`anri.diffract.scatter.omega_solns_core` is continuous.
+For a fixed list of frame windows the sensitivity can change at
+the clip even when exactly the same reflections remain present.
+Consider, for example, :math:`k=(1,0,0)` in reciprocal length
+units, a reciprocal vector :math:`(v,0,0)` on the turntable at
+zero angle and :math:`e=10^{-6}`. Rotate the vector about
+:math:`z`. The outgoing squared length has to remain one, giving
+:math:`v^2+2v\cos\omega=0`. Write :math:`\nu_r` for the rate in
+:eq:`rf-profile-margin-step` at threshold :math:`r`. Then
+
+.. math::
+    :label: rf-profile-clip-trial
+
+    \begin{split}
+     v&=2-3e,\qquad p_v=2e,\qquad
+     \rho(v)=v/2<1-e<\rho(v+p_v)<1,\\
+     m_r&=v^2-v^4/(4r^2),\qquad
+     0<\nu_1<1<\nu_{1-e}.
+    \end{split}
+
+Thus the same proposal can be accepted by the validity screen
+and shortened by the clip screen even though the entire chord
+keeps the reflection. Allow :eq:`rf-profile-margin-step` to
+test only :math:`r=1`. Positivity and the slope inequality hold
+for every choice of rows by the same rank-one identity. This
+changes only the proposal. The renderer still uses the two
+original thresholds and the actual likelihood decrease is
+required. Crossing the clip may be helpful if both one-sided
+slopes favour it. It may also cause rejection or lead to a
+nonsmooth limit. In the latter case apply the directional test
+in :eq:`rf-profile-clip-descent` and state the remaining full
+score. A clipped reflection must be reported.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_clip_trial``
+(exact chord and both predicted rates),
+``tests/theory/test_refine_profile.py::test_profile_margin_step_code``
+(comparison of the two proposal rules by independent primal solves).
+
+**Code:** :func:`anri.refine._profile._margin_step`.
+
+**Comparing the two sides.** For a diagnostic, project one
+measured lattice to the clip by :eq:`rf-profile-branch-metric`.
+Use a positive metric on that site's nine lattice coordinates,
+keeping other parameters at their measured values. Let :math:`x_*`
+be that point. Take a line towards the original lattice :math:`x_0`
+when it is on the positive side. For the other side reverse the
+line direction. Write :math:`\rho=|\delta|/R` for the harmonic
+ratio, :math:`e=10^{-6}` and :math:`\tau=1-e`. The scale below
+makes the displacement to the original point one unit per clip
+width in **endpoint ratio**. The ratio need not be affine.
+Check the amplitude and the actual side at each trial with
+:eq:`rf-profile-chord`.
+
+.. math::
+    :label: rf-profile-clip-line
+
+    \begin{split}
+      v&=\frac{e(x_0-x_*)}{\tau-\rho(x_0)},\qquad
+      x(t)=x_*+tv,\qquad P(t)=2\Phi(x(t)),\\
+      s_\pm(h)&=\frac{P(\pm 2h)-P(\pm h)}{\pm h},\qquad
+      \left|s_\pm(h)+2 b_\pm^Tv\right|\le \frac32 h L_\pm .
+    \end{split}
+
+Here :math:`h>0`, :math:`\rho(x_0)\ne\tau` and
+:math:`a^Tv>0`. Assume the corresponding smooth branch extends
+from the surface through :math:`2h` on its side and the
+derivative of :math:`P` is Lipschitz there with constant
+:math:`L_\pm`. The difference quotient averages the derivative
+between :math:`h` and :math:`2h` in distance from the surface.
+Integrating the bound :math:`L_\pm t` gives the right hand side.
+Neither evaluation needs an automatic derivative on the clip.
+For a local minimum along the line the limiting left slope must
+be nonpositive and the limiting right slope nonnegative.
+Without a bound on :math:`L_\pm`, report finite differences as
+measured comparisons only. Evaluate an actual displacement from
+:math:`x_0` with :eq:`rf-profile-replace`. A decrease is evidence
+against optimality at the starting point. It is not a joint
+stationarity test and does not imply a decrease when detector
+windows move.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_clip_line``
+(endpoint scale, chain rule and the sharp integral bound on
+each side). This is a fixed-window diagnostic.
+
+**Filter (angular start).** To test this failure on the simulated
+disk, a separate starting fit may use the indexer's ``etacut`` on the
+absolute sine of the *pixel* eta, read from the lab origin. Construct
+the complete-frame eligibility and perimeter before taking this
+subset. This removes cells most sensitive to a change in branch,
+but can reduce directional information and does not guarantee
+regularity. Report the cell count, rank and tolerance of this fit.
+Then reintroduce the full set and redo the convergence test. The
+two objectives need not have the same minimiser.
+
+This diagnostic may also be run on the complete spatial disk, with
+one angle cut applied to **every** detector address including
+intersections. Keep the original grouping labels before this filter.
+For a fixed geometry the lab-origin angle depends on the address,
+so retaining a fixed set of score terms preserves the zero expectation
+in :eq:`rf-profile-score` by linearity, subject to the same assumptions
+about source selection. A filtered joint fit includes the sum over
+all contributors at every retained address and uses the same rank,
+stationarity and frame checks. Keep separate records for the angular
+start, the uniformly filtered diagnostic and the all-angle problem.
+The rank and the score on one set cannot certify either of the
+others. Retrieving the missing terms requires a fresh all-angle
+evaluation.
+
+**Predicting the cells outside an angular selection.** Use the
+complement of the pixel mask on the original complete-frame
+classification. Every retained, shared or excluded address keeps
+its own recording event. Consider first a fixed prediction
+:math:`\mu>0` and a true incident mean :math:`\lambda>0` for one cell.
+Condition on all *other* incident counts, so that :math:`A_p,D_p`
+in :eq:`rf-profile-footprint` are fixed. Write
+:math:`L_p=\ell_p(\lambda)-\ell_p(\mu)` with zero for an unused
+outcome. Set :math:`h_\lambda=\lambda(u_\lambda+p_c(\lambda))` and
+:math:`B=u_\lambda(\mu-\lambda)+h_\lambda\log(\lambda/\mu)`.
+Then the expectation over the incident count at this cell is
+
+.. math::
+    :label: rf-profile-complement
+
+    \begin{split}
+       \operatorname E_\lambda L_p&=
+       \begin{cases}
+           B+q_\lambda\log(q_\lambda/q_\mu) & A_p=1,\\
+           B+u_\lambda\log(u_\mu/u_\lambda) & A_p=0,\ D_p=1,\\
+           0 & D_p=0
+       \end{cases}
+       \quad\ge 0 .
+    \end{split}
+
+Above the cut the factorials cancel and the ordinary log ratio
+is affine in the count. Its unnormalised tail mean is :math:`B`
+by the shifted first moment in :eq:`rf-profile-footprint`.
+For the first line include the probability of the censored bin.
+For the second use the conditional tail probabilities and multiply
+by the probability that the tail is observed. In either probability
+vector, summing :math:`a\log(a/b)-a+b` gives the same log ratio
+mean since the two vectors each sum to one. Each summand is
+nonnegative, having derivative :math:`(b-a)/b` in :math:`b` and
+minimum zero at :math:`b=a`. No independence of adjacent score
+terms is needed for summing the expectations. At zero light use
+the limits when they exist. A recorded count with an unrepresentably
+small prediction fails the comparison by :eq:`rf-profile-score`.
+
+For measured comparisons use the realised twice costs on both
+sets. Additive constants cancel between predictions on the same
+addresses. Sum the light of all contributing groups **before**
+applying the count term. Keep the two address counts and all
+uncovered positives explicit. If the index, population selection
+or any starting fit used the same scan, a smaller measured cost
+on the complement need not be an independent predictive gain.
+A forward replay at the simulation parameters is a reference. It
+need not give the true mean if the original renderer, source list
+or finite windows differ.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_complement``
+(Poisson probability ratios, censored and truncated mean losses and
+minimum). The comparison of fitted states is a validation diagnostic.
+
+**Independent photon draws on the same scan.** Let :math:`\mathcal F`
+include the primary recording, index, fixed instrument and specimen,
+the two estimates, a list :math:`P` of detector addresses and every
+choice used to make the two light predictions :math:`\mu_{0p},\mu_{1p}`.
+Use the same forward model, source list, calibration and :math:`P`
+for both estimates. No test draw can enter any of those choices.
+This comparison asks about the two maps on :math:`P`. It does not
+test the response on other cells. For example, take all the recorded
+and perimeter addresses of the primary scan. A fixed partition of
+:math:`P` may separate addresses gaining a group of contributors
+from those whose group list stays unchanged.
+
+In each of :math:`n\ge2` conditionally independent and identically
+distributed new scans, determine the recording and perimeter events
+on the **whole frame before restriction** to :math:`P`.
+Use :eq:`rf-profile-score` including the zero term for an unused
+outcome. Let :math:`R_p(\mu)` denote the expectation of the right
+hand side of :eq:`rf-profile-complement` over the other incident
+counts given :math:`\mathcal F`. For finite second moments,
+
+.. math::
+    :label: rf-profile-predict
+
+    \begin{split}
+       Z_j&=2\sum_{p\in P}\{\ell_{jp}(\mu_{1p})-\ell_{jp}(\mu_{0p})\},
+       \quad \bar Z=n^{-1}\sum_j Z_j,\\
+       \operatorname E[\bar Z\mid\mathcal F]
+       &=2\sum_{p\in P}\{R_p(\mu_{0p})-R_p(\mu_{1p})\},\\
+       \operatorname{Var}(\bar Z\mid\mathcal F)
+       &=\operatorname E\left[\left.
+         \frac{\sum_j(Z_j-\bar Z)^2}{n(n-1)}
+         \right|\mathcal F\right].
+    \end{split}
+
+Subtracting the log ratios to the same true law cancels its
+log probability on each outcome. The tower property and linearity
+give the mean. For the variance, centre at the common conditional
+mean, subtract :math:`n` times the squared centred average from the
+sum of squares, and use zero cross moments between distinct draws.
+Retain the covariance between addresses and between the two
+predictions by differencing on each complete draw. A positive
+mean favours the second prediction. Report the individual results
+and the standard error estimated from draws. Do not treat pixels
+or sites as independent repeats or claim a confidence level from
+a few draws. Report any unsupported positive before interpreting
+a finite difference. Primary-scan differences are a separate
+replay check and cannot be pooled with these draws.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_predict``
+(outcome ratios, dependence within a scan and independent draw
+moments). This is a validation statistic using the count terms
+of :eq:`rf-profile-score`.
+
+**Comparing batches of count terms.** The count formulas are
+pointwise, but the positive series in :eq:`lik-saturated-series`
+has a common stopping iteration across an array. Let :math:`x`
+denote an argument evaluated by this series, :math:`a_0=1`,
+:math:`a_j=a_{j-1}/(d+j)` and :math:`T_k=\sum_{j=0}^k a_j x^j`.
+For :math:`0<x<d+k+1` its relative remainder bound is
+
+.. math::
+    :label: rf-profile-batch-tail
+
+    B_k(x)=\frac{a_k x^k}{T_k}\frac{x}{d+k+1-x},
+    \qquad
+    B_k'(x)=\frac{a_k x^k}{T_k}
+      \left(\frac{d+k+1}{(d+k+1-x)^2}
+      +\frac{\sum_{j=0}^k(k-j)a_jx^j}{(d+k+1-x)T_k}\right)>0.
+
+The derivative follows by the product rule. Set the bound to
+infinity for :math:`x\ge d+k+1`. With one common :math:`d`, the
+largest argument **in the series branch** therefore determines
+the stopping iteration for a prescribed relative error in exact
+arithmetic. For a check against one large evaluation one may
+repeat that argument in an extra lane of every batch and discard
+that lane before any reduction. Include the fallback argument
+used for unconditional terms when present. This leaves each
+measurement in the comparison once. Do not mix in values computed
+by the other incomplete gamma branch. In floating point, changing
+batch sizes can otherwise change the last terms of the compensated
+sum. Check equality on the same inputs and examine discrepancies
+from summation, the stopping comparison or the compiler separately.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_batch_tail``
+(relative remainder and derivative for arbitrary series length).
+The fixed-prediction memory check is a validation diagnostic.
+
+**Paired comparison of detector selections.** Use two converged
+interior fits, with the same populations and the same indexing basis.
+This check concerns sensitivity to the angular filter above. A
+difference can also come from the finite window in
+:eq:`rf-profile-footprint`, a change in source coverage, or another
+local minimum. For fit :math:`k=1,2` let :math:`b_{kr}` be its score
+from physical frame :math:`r` (zero if absent). At one population
+let :math:`T_k` be the derivative of the polar readout expressed
+as the nine entries of the rotation matrix divided by
+:math:`\sqrt2` and the six independent entries of strain. Then
+
+.. math::
+    :label: rf-profile-paired
+
+    \begin{split}
+       z_{kr}&=T_k H_k^{-1}b_{kr},\\
+       \widehat C_{\Delta}&=\sum_r(z_{2r}-z_{1r})(z_{2r}-z_{1r})^T,\\
+       \widehat C_{\Delta}&=\widehat C_2+\widehat C_1
+             -\sum_r(z_{1r}z_{2r}^T+z_{2r}z_{1r}^T).
+    \end{split}
+
+Stack both estimating equations for the same scan. Each depends
+only on its own parameters, so the stacked sensitivity is block
+diagonal. Its **frame scores** need not be independent between
+fits. Applying :eq:`rf-profile-frames` to the stacked system
+and subtracting the two readouts proves the formula. Its
+rotation trace is the sum, over acquisition rows of length
+:math:`n`, of :math:`n e_Q^2` in :eq:`rf-width-readout` with
+the frame responses as probes. The same applies to the strain
+diagonal. The factor :math:`n` undoes the probe average and
+therefore includes any padding. Retain the measured change and
+both individual noise estimates. These conditional estimates
+omit errors in the index, model and detector. This comparison
+makes no statement about a confidence level.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_paired``
+(block sensitivities, common and missing frames and cross terms),
+with the differential and code checks of :eq:`rf-width-readout`.
+This is a validation diagnostic.
+
+The same issue arises for a change in recovered contrast, even
+with the same list of site pairs. Use a fixed set of simulated
+differences with nonzero squared norm. Hold the symmetry choices
+fixed and use differentiable readouts. At each fit separately,
+compute :math:`g_{ki}` by :eq:`rf-profile-contrast-score` or
+:eq:`rf-profile-strain-score`. For these readouts let
+:math:`u_{kir}` be the response to frame :math:`r` in the three
+turn or six strain coordinates at site :math:`i`. Then
+
+.. math::
+    :label: rf-profile-paired-slope
+
+    \begin{split}
+        p_{kr}&=\sum_i g_{ki}^Tu_{kir},\\
+        \widehat V_{\beta_2-\beta_1}
+          &=\sum_r (p_{2r}-p_{1r})^2
+            =\widehat V_{\beta_2}+\widehat V_{\beta_1}
+               -2\sum_r p_{1r}p_{2r}.
+    \end{split}
+
+The chain rule gives the first line. Differentiate the difference
+with respect to the same whole-frame weights in both fits and use
+:eq:`rf-profile-paired` for a scalar readout. Squaring proves the
+second equality. The estimated variance is zero for identical
+responses. Subtracting the two variances instead would give zero
+even for opposite responses of equal size. Reindex before taking
+differences and use zero for an absent frame. Use a common ordering
+of both the sites and the physical frames in a numerical check.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_paired``
+(shared weights, two different sensitivities and the two equality
+cases). This comparison of estimates is a validation diagnostic.
+
+**Adding both potential branches.** Keep the original detector
+ownership masks. Inside any affected component, augment the
+*source* list for a tile near the axis. Take the nominal reading
+:math:`\vec r` of its central pixel and the midpoint of the extreme
+frame centres, solely as a search coordinate. Use the same angular
+scale :math:`\theta\in(0,\pi/2)` as the coarse orientation grid.
+For :math:`|\sin\eta_{\rm tile}|\le\sin\theta` also include both
+branches of each indexed vector satisfying
+
+.. math::
+    :label: rf-profile-pole
+
+    \begin{split}
+       |\vec q-\vec r|&\le 2\sin(\theta/2)|\vec r|,\\
+       |\vec q-\vec r|^2&=(|\vec q|-|\vec r|)^2+
+         4|\vec q|\,|\vec r|\sin^2(\angle(\vec q,\vec r)/2),\\
+       |\vec q-\vec r|&\le |(\matr M-\matr I)\vec q|
+                              +|\matr M\vec q-\vec r|.
+    \end{split}
+
+The first line defines a finite search. By the cosine rule the
+angular test is exact at equal radii. By the triangle inequality
+it includes any pair for which the last upper bound is within
+the radius. This is no universal bound on missing tails. Form a
+set union on (tile, population, reflection, branch), then evaluate
+each distinct crossing using the current lattice and the original
+integral over each detector cell. A geometrically absent branch
+contributes zero. The radius is a numerical support choice. It
+adds no ties between populations, does not move eligibility and
+does not extend the physical width of any peak. Report which
+components require the extra support, any remaining dark recorded
+cells and the effect of this change. Check for active clipped roots
+before accepting an angular result as a physical measurement
+(:eq:`dif-omega-harmonic`). Matching a simulator with a clipped
+root is at most a test of that simulator. A certificate on one
+smooth branch does not exclude other minima.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_pole``
+(angular and displacement inequalities),
+``tests/theory/test_refine_profile.py::test_profile_pole_code``
+(both signs, absent sources and duplicate elimination).
+
+**Code:** :func:`anri.refine._profile._pole_union`.
+The camera readings use :eq:`rf-statistic` and the indexer's
+:func:`anri.index.data.pixel_angles`.
+
+**A beam bound for the added branches.** A reciprocal match alone
+can suggest a source very far from the beam. Evaluating a folded
+profile there can overflow even in the derivative of a zero machine
+value. Do not repair nonfinite entries of a normal matrix by setting
+them to zero. For stationary translation, take the extreme **frame
+edges** of an angular tile and let :math:`\omega_m,h` be their
+midpoint and angular half width (radians). With :math:`a` the voxel
+side, :math:`b` the horizontal top-hat width, :math:`\sigma>0` the
+beam blur and :math:`0<q<1`, let :math:`u_m` be the signed horizontal
+distance of the site centre from the beam at :math:`\omega_m`. Set
+:math:`\rho=\|(\matr R_A p+t_A)_{xy}\|` using :eq:`frm-reduce`.
+Retain all original pairs. For **new** pairs in :eq:`rf-profile-pole`,
+an optional finite support uses
+
+.. math::
+    :label: rf-profile-pole-beam
+
+    \begin{split}
+       B &= {\bf1}\{|u_m|\le b/2 + a+\sigma\sqrt{-2\log q}+\rho h\},\\
+       \sup_{\omega\ {\rm in\ tile}}|u(\omega)-u_m|&\le\rho h,\\
+       B=0\quad&\Longrightarrow\quad
+       W(\omega)\le
+       \frac{a^2}{\sqrt{2\pi}\sigma\cos\alpha}\,q
+       \quad\text{throughout the tile}.
+    \end{split}
+
+The speed of the turning point per radian is :math:`\rho`. A
+rotation preserves its length and taking the beam projection cannot
+increase it. Integrate over at most :math:`h`. The horizontal
+projection of a point in the square differs from its centre by
+at most :math:`a/\sqrt 2\le a`. If the test fails, subtracting
+the furthest box edge still leaves at least
+:math:`\sigma\sqrt{-2\log q}` in the Gaussian. Bound that density
+by its value there, average over the box (or use the point limit),
+integrate over the square, then apply :eq:`int-beam-weight`.
+The vertical fraction is at most one. For a nonnegative integrand
+the same bound times its integral without the beam bounds the
+omitted integral with the beam. No centre sampling of a frame is
+used for the predicted light.
+
+This is an absolute bound on the physical illumination only. The
+Lorentz factor need not stay bounded at a tangent. It does not bound
+rounding in the simulator, the fitted lattice error or a derivative.
+Use :math:`q` equal to float64 machine epsilon and repeat with its
+square as a wider support control. The original additive design
+remains available. Check it for nonfinite derivatives and report
+any failure. Only select between **source lists** before evaluating
+the objective. Never gate on the realised count, derivative or
+candidate step.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_pole_beam``
+(speed, projections, Gaussian bound and area),
+``tests/theory/test_refine_profile.py::test_profile_pole_beam_code``
+(frame edges, translations and union).
+
+**Code:** :func:`anri.refine._profile._pole_beam`,
+:func:`anri.refine._profile._pole_union`.
+
+**Restoring intersections.** Count the covered components
+:math:`m_p=\sum_j I_{pj}`, retaining counts and photons separately for
+:math:`m_p=0,1,\ldots`. Then :math:`\sum_j R_{pj}={\bf1}_{m_p=1}`.
+An uncovered recorded count has no prediction under these envelopes.
+A count with :math:`m_p>1` is deliberately left out of
+:eq:`rf-profile-disk`. To test its effect, restore its **one** term
+of :eq:`rf-profile-score` with the sum of all its covering components'
+light, keeping the support, the cell eligibility and each component's
+tile contributors fixed. Cells outside the union remain excluded.
+
+Write :math:`\vec j_{pj}` for the derivative of the logarithm of the
+**total** light with respect to the parameters of component :math:`j`.
+Use a zero row for an absent component. The numerator is the derivative
+of that component's light, the denominator the sum of all covering light.
+Concatenate these rows to form :math:`\vec j_p`. For a finite score and
+positive total at every recorded cell, define
+
+.. math::
+    :label: rf-profile-overlap
+
+    \begin{split}
+    \vec b_j &=\sum_{p:m_p>0}s_p\vec j_{pj},\qquad
+    \matr H=\sum_{p:m_p>0} w_p\vec j_p\vec j_p^T,\qquad
+    \matr H_{jj}=\sum_{p:m_p>0} w_p\vec j_{pj}\vec j_{pj}^T,\\
+    \matr B_j&=\sum_{p:m_p=1} w_p\vec j_{pj}\vec j_{pj}^T,\qquad
+    \matr P_j=\sum_{p:m_p>0}m_p w_p\vec j_{pj}\vec j_{pj}^T,\qquad
+    \matr B=\bigoplus_j\matr B_j\ \preceq\ \matr H\ \preceq\
+      \matr P=\bigoplus_j\matr P_j .
+    \end{split}
+
+Here the derivatives are column vectors. The first inequality adds
+positive semidefinite outer products, as the weights in
+:eq:`rf-profile-score` are nonnegative. For the second, apply both
+matrices to a trial displacement and set
+:math:`a_j=\vec j_{pj}^T\vec v_j` for each covering component. The
+difference on that cell, divided by its weight, is
+:math:`m_p\sum_j a_j^2-(\sum_j a_j)^2=\sum_{j<k}(a_j-a_k)^2`.
+Indeed each square on the right occurs :math:`m_p-1` times. Thus the
+independent measurements give a lower bound while separate products
+on shared cells alone can miss both signs of cross terms. When using
+separate component renders for a shared cell, combine all light before
+taking even one derivative of the loss.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_overlap``
+(mask counts, summation before differentiation and both quadratic bounds).
+
+**Shared detector addresses.** Number the shared cells before splitting
+their contributions. Each block :math:`T` of component :math:`j`
+selects a list of these cells by a matrix :math:`\matr E_{jT}` of
+distinct coordinate rows, with zero rows for padding. All sources of
+that component for one cell are in one block. Let :math:`\vec l_{jT}`
+be their summed light and :math:`\matr K_{jT}` its raw derivative.
+For shared cells with multiplicities :math:`m_p`, the joint calculation is
+
+.. math::
+    :label: rf-profile-address
+
+    \begin{split}
+    \sum_{j,T}\matr E_{jT}^T\matr E_{jT}
+      &=\operatorname{diag}(\vec m),\qquad
+    \vec\mu=\sum_{j,T}\matr E_{jT}^T\vec l_{jT},\qquad
+    \matr J_{jT}=\operatorname{diag}(\matr E_{jT}\vec\mu)^{-1}
+                  \matr K_{jT},\\
+    \sum_{j,T}\sum_{p\in(j,T)} \frac{\ell_p(\mu_p)}{m_p}
+      &=\sum_p\ell_p(\mu_p).
+    \end{split}
+
+Each coordinate occurs exactly :math:`m_p` times. Thus the product
+counts visits, the scatter adds the model light and the divided losses
+sum to the loss counted once. Differentiating the **total** log light
+on the selected coordinates gives the third identity. Use the full
+score and weight on every visit in :eq:`rf-profile-blocks`. Only the
+reported loss is divided between visits. Padding has no score, weight,
+light or loss. A dark missing cell with zero derivative may use denominator
+one. A dark recorded cell makes the trial invalid.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_address``
+(duplicate counts, joint differentiation and loss partition),
+``tests/theory/test_refine_profile.py::test_profile_address_code``
+(repeated sources, inactive slots and reordering).
+
+**Code:** :func:`anri.refine._profile._add_light`,
+:func:`anri.refine._profile._shared_terms`.
+
+**A second envelope for uncovered cells.** A scan can have cells
+outside the entire first design. For a simulation check, let
+:math:`\widetilde I_{pj}` use the same indexed populations and cuts
+with a wider omega margin. For a support of :math:`2k-1` frames,
+:func:`anri.fwd.render._select_margin` gives :math:`k` frame steps
+in omega. Use :math:`4k-1` frames for exactly twice this radius. Keep
+the other two detector widths unchanged. Use
+
+.. math::
+    :label: rf-profile-complete
+
+    Z_p=\prod_j(1-I_{pj}),\qquad
+    I^+_{pj}=I_{pj}+Z_p\widetilde I_{pj},\qquad
+    m_p^+=m_p+Z_p\widetilde m_p,\qquad
+    {\bf1}_{m_p^+=0}=Z_p\prod_j(1-\widetilde I_{pj}).
+
+The two terms are disjoint, since :math:`I_{pj}Z_p=0`.
+If the old design covers a cell nothing changes. Otherwise the new
+design applies there in full. Decide this **on coordinates** and include
+both recorded and eligible missing cells. Preserve the original
+whole-frame test and sum all covering light with the applicable width.
+Apply :eq:`rf-profile-address` to the added cells too, even a cell
+visited just once. The original :math:`\matr B` still bounds the
+joint sensitivity from below because the new terms are nonnegative
+outer products. Use :math:`r=\max_p m_p^+` in the upper bound.
+Check the uncovered count again. Coverage says nothing about a particular
+source assignment or the light beyond a finite envelope. This experiment
+cannot bound the bias on **already covered** cells from an omitted
+source. Counting the whole recorded file also does not turn a conditional
+score into a likelihood of every latent count.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_complete``
+(disjoint supports, doubled radius and single visits).
+The choice of envelope is a validation control.
+
+**Checking contributions to an address that is already covered.**
+Coverage alone can miss an entire population. For a finite simulation
+check work at one fixed lattice, including the intensity and spread,
+and one address :math:`p`. Enumerate the sources :math:`s` as the
+population, Miller index and crossing sign, within the sweep containing
+:math:`p`. A source may be listed at most once for this address.
+Let :math:`W_s` be the original selection and window indicator
+of :eq:`rf-profile-window`. Write :math:`G_s` for whether that source's
+group visits the address under the refinement rule, and :math:`T_s`
+for inclusion of that particular source by the group's list of tiles.
+The two tests can discard different contributions. Take the
+nonnegative, unwindowed light :math:`Y_s` from the same integral for
+every comparison. In particular use the same frame edges.
+
+.. math::
+    :label: rf-profile-support-audit
+
+    \begin{split}
+      L &= \sum_s W_sY_s,\qquad
+      A = \sum_s G_sT_sW_sY_s,\qquad U = \sum_s G_sT_sY_s,\\
+      H &= \sum_s(1-G_s)W_sY_s,\qquad
+      J = \sum_sG_s(1-T_s)W_sY_s,\qquad
+      B = \sum_sG_sT_s(1-W_s)Y_s,\\
+      L-A &= H+J\ge 0,\qquad U-L = B-H-J,\\
+      L=A &\iff G_sT_s=1\quad\text{for every }s\text{ with }W_sY_s>0 .
+    \end{split}
+
+For each source the indicator for a missing contribution is
+:math:`1-G_sT_s=(1-G_s)+G_s(1-T_s)`. These events are disjoint.
+Subtract the retained finite-window term from each of the two sums.
+Nonnegativity gives the equivalence. In particular equality of the
+**unwindowed** total and the original light does not imply a complete
+list. Contributions outside the original windows can cancel omissions.
+An address where the two simulated integers agree is an even weaker
+test. Two distinct means can give the same count under a common key.
+
+For a separate rounding check let :math:`r_s` be the ratio of the two
+positive intensity factors multiplying the same source integral.
+On any common list with positive total, the ratio of totals is a
+weighted average of the :math:`r_s`, with weights proportional to
+the original terms. It lies between their minimum and maximum. This
+bound on light gives no deterministic bound of one count on the change
+under a pseudo-random draw.
+
+Check a disputed address by starting from every source selected by the
+original sweep at the tested parameters. Intersect the actual sensor
+windows with the address, then look up the group and tile indicators
+by source identity. The comparison can be streamed in arbitrary batches
+by additivity. It certifies the finite list only at the tested state
+and coordinates. An audit using the simulated truth is restricted to
+validation. An expansion for fitting must use the index or a measured
+fit, and retain every previous source. Recompute the rank and the score
+on the new lists. Even adding positive light to an existing address
+can reduce a score derivative because the total in its denominator
+changes.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_support_audit``
+(indicator partition, positive terms, cancellation and strength ratios).
+The enumeration is a validation comparison of :eq:`rf-profile-window`
+and :eq:`rf-profile-address`.
+
+**Completing the list at a measured state.** Use this simulation
+check only for the increasing sweeps with fixed translation in
+:eq:`rf-profile-window`. Start with **all** the sources selected by
+the forward renderer on each sweep at one measured anchor, with the
+actual case's beam, window classes and exposure. For each of their
+active frames, including a class clipped by either end of a sweep,
+let :math:`q=(n,S_n,F_n)` and :math:`b=(0,s_0,f_0)`. Here :math:`n`
+is the absolute frame and the subscript refers to that frame. Obtain
+the detector centres from the same conditional integral on the sweep.
+For a sweep of length :math:`V` one can request :math:`2V+1`
+single-pixel origins, since :math:`-1\le c\le V` gives
+:math:`0\le i-c+V\le 2V` at every local frame :math:`0\le i<V`.
+Use the actual class to select the frames. A centre outside the sweep
+has insertion frame :math:`-1` or :math:`V` however far away it is.
+A fixed angular distance from the indexed crossing need not cover all
+these frames.
+
+Consider an occupied tile of odd sizes with integer centre :math:`m`
+and integer half widths :math:`a`. Overlap with the **full** tile
+is a sufficient test for inclusion, even at a sensor edge or when some
+of the addresses are ineligible. Define :math:`r_j=a_j+b_j` and take
+a positive integer :math:`D` divisible by each positive :math:`r_j`.
+Let :math:`w_j=D/r_j` when :math:`r_j>0` and :math:`w_j=D+1` otherwise.
+
+.. math::
+    :label: rf-profile-tile-cover
+
+    \begin{split}
+      &\exists p\in\mathbb Z^3:\quad
+        |p_j-m_j|\le a_j,\quad |p_j-q_j|\le b_j\quad(\text{all }j)\\
+      &\quad\iff |m_j-q_j|\le r_j\quad(\text{all }j)
+        \iff \max_j w_j|m_j-q_j| < D+\tfrac12,\\
+      E'_t &= E_t\cup\{s:\text{some active }q\text{ of }s
+                            \text{ meets tile }t\}.
+    \end{split}
+
+Interval intersection on one axis means that each lower end is no
+larger than the opposite upper end. Their larger lower end is itself
+an integer witness. Take the Cartesian product. Multiplication by
+:math:`w_j` preserves the closed endpoint when the radius is positive
+and excludes every nonzero displacement when it is zero. Integer
+coordinates permit the open half-unit guard in an exact maximum-norm
+query. Check that the scaled coordinates and their differences are
+exactly representable in binary64. The set union over the old
+source list :math:`E_t` and the new hits uses the pair (tile, source)
+as key, with the crossing sign part of the source. It neither drops
+an old pair nor multiplies a repeated hit. Give every eligible address
+in the tile a visit from each new group. Regroup addresses, retaining
+all the old visits as well. This must precede the common denominator
+and cross terms of :eq:`rf-profile-address`.
+
+For every eligible address with :math:`W_s=1` its own frame and
+detector indices witness the first line. Hence :math:`H=J=0` in
+:eq:`rf-profile-support-audit` **at that anchor**, even if another
+group already visited the address. No intensity cutoff is needed.
+A finite-window replay must still apply :math:`W_s` to the actual
+address. In an unwindowed fit one can instead hold the union fixed,
+retaining the excess :math:`B` at the anchor. Neither comparison
+guarantees coverage at another lattice. At the final state repeat the
+intersection test, add any new pairs, and refit if the lists change
+until the inclusion and stationarity checks both pass. On finite
+frames, a fixed finite set of populations, indices and signs gives
+only finitely many distinct additions. This proves termination of
+strict list growth, conditional on completing each solve. It gives
+no guarantee of convergence of any one solve. The parameters and
+measurements have not changed. Check the joint rank again on the
+completed lists with :eq:`rf-profile-shared-rank`.
+
+When a formerly isolated address becomes shared, its old source
+list must survive the move. For the indexed search keep the same
+tile centres, margins and pole search. Take the maximum first to
+last frame span for padding over **all** tiles of this row, including
+the empty ones. This dominates the maximum on each old subset by
+set inclusion. Use the same rule for previously unassigned cells
+with their wider angular search.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_tile_cover``
+(intervals, endpoint weights and idempotent union),
+``test_profile_tile_cover_code`` (direct address enumeration).
+**Code:** ``anri.refine._profile._window_hits`` and
+``anri.refine._profile._include_tiles``.
+
+**A certificate with shared measurements.** Suppose every
+:math:`\matr B_j` is positive definite at the candidate. Let
+:math:`\matr D_j^2=\operatorname{diag}\matr H_{jj}` with positive
+:math:`\matr D_j` and write :math:`\bar A_j=\matr D_j^{-1}\matr A_j\matr D_j^{-1}`
+for any of these blocks. The corresponding diagonal scaling of the full
+normal gives :math:`\matr C`. Then
+
+.. math::
+    :label: rf-profile-shared-rank
+
+    \begin{split}
+    \min_j\lambda_{\min}(\bar B_j)
+       &\le\lambda_{\min}(\matr C)
+        \le\min_j\lambda_{\min}(\bar H_{jj}),\\
+    \sum_j\vec b_j^T\matr P_j^{-1}\vec b_j
+       &\le\vec b^T\matr H^{-1}\vec b
+        \le\sum_j\vec b_j^T\matr B_j^{-1}\vec b_j .
+    \end{split}
+
+Minimise the scaled quadratic form over unit vectors. Restricting to
+a single block for the upper bound selects the corresponding principal
+matrix. Completing the square gives
+:math:`\vec b^T\matr A^{-1}\vec b=\max_v
+(2\vec b^T\vec v-\vec v^T\matr A\vec v)`, which reverses the order.
+The rightmost bound still holds for a gain restricted by feasibility,
+since a maximum over a subset cannot increase. No independence of the
+scores on separate components is required. In particular these bounds
+allow a full-rank and stationarity check without assembling all cross
+products. Report an interval as a bound, never as an exact eigenvalue.
+If a separated block is singular, the lower test is inconclusive, since
+a shared cell can supply its missing information. This proves neither
+global uniqueness nor the correctness of a chosen profile.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_shared_rank``
+(block restrictions, diagonal scaling and inverse variational formula).
+
+**A joint direction without storing all cross products.** Write
+:math:`\matr A=\bigoplus_j\matr H_{jj}` and :math:`r=\max_p m_p`.
+This is the principal block of the **joint** sensitivity in each
+component. In particular it includes the derivative of the shared
+light divided by the total, and uses the joint curvature of the cell.
+Each weight in :math:`\matr P` is at most :math:`r` times the
+corresponding weight of :math:`\matr A`. At a resolved interior point
+let :math:`\vec p=\matr A^{-1}\vec b`. For a common step across all
+components, the model then satisfies
+
+.. math::
+    :label: rf-profile-precondition
+
+    \begin{split}
+    \matr B &\preceq\matr H\preceq\matr P\preceq r\matr A,\\
+    2t\vec b^T\vec p-t^2\vec p^T\matr H\vec p
+      &\ge t(2-rt)\vec b^T\vec p,\qquad
+    \frac{\vec b^T\vec p}{r}\le
+       \vec b^T\matr H^{-1}\vec b
+       \le\sum_j\vec b_j^T\matr B_j^{-1}\vec b_j .
+    \end{split}
+
+Substitute :math:`\matr A\vec p=\vec b` and use
+:eq:`rf-profile-overlap`. The lower bound follows at :math:`t=1/r`
+by maximising over all steps. The upper bound is
+:eq:`rf-profile-shared-rank`. The undamped step on :math:`\matr A`
+is only a proposal. Halving from one eventually gives the required
+decrease for the quadratic. Check the actual objective and all
+constraints at every trial. A feasible starting point on a face
+requires a feasible direction, so the interior algorithm must stop
+and report that case. No interior lower bound on gain applies there.
+
+For the secant version of this comparison, substitute
+:math:`\matr A^{-1}=\bigoplus_j\matr H_{jj}^{-1}` for the initial
+inverse of :eq:`rf-secant`. The two scans still operate on the **whole**
+displacements and score differences. In particular a pair can introduce
+off-diagonal inverse entries. Its positive-form proof still holds.
+When using :eq:`rf-profile-scale`, substitute :math:`\matr A` in its
+norm too. The denominator in the scale is the sum of the quadratic
+forms of the blocks, and the numerator is a single dot product over
+all columns. Apply one scale. Trial shortening may use
+:eq:`rf-profile-shorter` on the total cost, using the full score in
+the directional derivative. Recompute the rank and upper certificate at every accepted
+point. A small step in the approximate inverse is insufficient.
+
+To evaluate the bounds, let :math:`\matr D_j^2=\operatorname{diag}
+\matr H_{jj}` and separately diagonalise :math:`\bar B_j` and
+:math:`\bar H_{jj}` as defined above. Apply the same diagonal on both
+sides of **both** inverses. The lower bound on the smallest joint
+eigenvalue is compared with the largest block eigenvalue of
+:math:`r\bar A` times the total number of columns and machine epsilon.
+Fail closed if that sufficient rank check is inconclusive.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_precondition``
+(majorisation and model gain), ``tests/theory/test_refine_profile.py::test_profile_precondition_code``
+(joint diagonal, principal inverses and certificate),
+``tests/theory/test_refine_iteration.py::test_secant_code``
+(whole-vector updates from a direct sum).
+
+**Code:** :func:`anri.refine._profile._principal`,
+:func:`anri.refine._iterate._secant`.
+
+**Comparing numerical bounds at equality.** A principal block can
+attain the smallest eigenvalue of the full correlation matrix. Two
+rounded spectra need not respect the order at a shared endpoint.
+For a real symmetric matrix :math:`C`, let :math:`Q` be the square
+array of computed eigenvectors and :math:`L` their diagonal array
+of reported eigenvalues. On a small verification problem measure
+
+.. math::
+    :label: rf-profile-endpoint
+
+    e=\|Q^TQ-I\|_F<1,\quad
+    R=CQ-QL,\quad
+    \big|\lambda_{\min}(C)-\min_j L_{jj}\big|
+    \le \frac{\|R\|_F}{\sqrt{1-e}} .
+
+The same bound holds at the upper end. For any vector :math:`v`,
+Cauchy--Schwarz on the entries of :math:`vv^T` gives
+:math:`\|Qv\|^2\ge(1-e)\|v\|^2`. Since
+:math:`\|QQ^T-I\|_F=\|Q^TQ-I\|_F` by cyclic permutation under
+the trace, the same is true of :math:`Q^T`. For a unit eigenvector
+:math:`Cv=\lambda v`,
+:math:`R^Tv=(\lambda I-L)Q^Tv`. Taking norms puts a reported
+value within the stated bound of :math:`\lambda`. Conversely,
+expanding :math:`(C-L_{jj}I)Q_{:j}=R_{:j}` in an exact orthonormal
+eigenbasis puts a true eigenvalue equally close to each reported
+one. Apply both inclusions at each endpoint.
+
+In the direct check use the independently assembled correlation
+matrix for the full residual and its exact principal slices for
+the block residuals, including any discrepancy in forming those
+blocks. The difference between the two reported minima can then
+exceed the corresponding exact difference by at most the sum of
+the two bounds. Report both residuals and the discrepancy. Compute
+the residuals with extended precision where available. This
+diagnoses the numerical comparison. It does not change the rank
+or stopping threshold, and the residual calculations themselves
+are subject to rounding.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_endpoint``
+(Gram errors, projected residuals and the two norm bounds).
+
+**A direct interval from the assembled matrix.** The previous
+residual check needs a whole basis of eigenvectors. For a large
+disk one can instead check the smallest eigenvalue of the
+**stored**, real symmetric correlation matrix :math:`C` of
+dimension :math:`n`. Let :math:`s\ge0`, let :math:`L` be any
+real square matrix, and :math:`v` any nonzero vector. In practice
+try a Cholesky factor of :math:`C-sI` and a few solves with that
+factor for the test vector. Define
+:math:`\|B\|_{\max}=\max_{ij}|B_{ij}|`. No accuracy assumption
+on the returned factor or the test vector is required.
+
+.. math::
+    :label: rf-profile-shift-check
+
+    \begin{split}
+       R &= L L^T+sI-C,\quad M=\|C\|_{\max},\quad r=\|R\|_{\max},\\
+       s-nr&\le\lambda_{\min}(C)\le
+              {v^TCv\over v^Tv},\qquad \|C\|_2\le nM,\\
+       \sum_j L_{ij}^2&=C_{ii}-s+R_{ii}\le M-s+r .
+    \end{split}
+
+For arbitrary :math:`x`, write
+:math:`x^TCx=\|L^Tx\|^2+s\|x\|^2-x^TRx`.
+Bound the absolute quadratic in :math:`R` by
+:math:`r(\sum_i|x_i|)^2\le nr\|x\|^2`. Apply the same argument
+to :math:`C` and use the minimum over unit vectors.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_shift_check``
+(quadratic bounds and diagonal identity).
+
+**Allowing for the operations of the check.** Use binary64
+multiplication and addition rounded to nearest, including fused
+multiply-add if used. Compute each residual entry directly,
+:math:`p=v^T(Cv)` as two products, and :math:`q=v^Tv`. Require
+each product to sum its ordinary terms, with at most :math:`n`
+roundings on each term's path including its multiplication.
+Do not use a reduced precision product. Use hats for the
+computed quantities, including the measured maximum
+:math:`\hat r=\|\hat R\|_{\max}`. Let
+:math:`u=2^{-53}` and :math:`\gamma_k=ku/(1-ku)`.
+For the following bound use :math:`1\le n\le2^{16}`,
+:math:`1=\|v\|_\infty` and
+:math:`\max(M,\|L\|_{\max},s)\le2^{16}`. Allow an absolute
+remainder :math:`\eta=2^{-800}` for tiny terms.
+
+.. math::
+    :label: rf-profile-shift-rounding
+
+    \begin{split}
+       r &\le B =
+          {\hat r+2\gamma_{n+2} M+\eta\over1-\gamma_{n+2}},\\
+       s-nB&\le \lambda_{\min}(C) \le
+          {\max(\hat p,0)(1+\gamma_n+\eta)\over\hat q}
+            + n M \gamma_{2n}+\eta,\qquad \hat q>0 .
+    \end{split}
+
+Each path through a sum multiplies a term by at most :math:`k`
+rounding factors. For :math:`ku<1` the lower product is at least
+:math:`1-ku` by induction and the upper is at most
+:math:`1/(1-ku)` by the same induction. The residual uses at
+most two more additions. Cauchy--Schwarz and the diagonal identity
+bound the sum of absolute products for a row pair by
+:math:`M-s+r`. The two remaining terms have sum of magnitudes at
+most :math:`s+M`. Thus
+:math:`r\le\hat r+\gamma_{n+2}(2M+r)+\eta`. For the two products
+in the numerator the absolute sum before rounding is at most
+:math:`M(\sum_i|v_i|)^2\le n M q`. Also
+:math:`\hat q\le(1+\gamma_n)q+\eta` and :math:`q\ge1`.
+Combining these inequalities gives the upper bound. Evaluate the
+scalar endpoints with outward rounding or exact rational arithmetic.
+
+For clarity about the absolute remainder, any subnormal input,
+intermediate or result rounded or flushed to zero contributes at
+most :math:`2^{-1022}` locally. With the stated caps all partial
+sums have magnitude below :math:`2^{70}` even for the double
+product. An absolute error from one operation can encounter at
+most two further multiplications by inputs, or one multiplication
+by a partial sum for a perturbed outer vector entry. Bounding
+the amplification by :math:`2^{80}` includes the rounding
+factors. Expanding one reported scalar into its terms has fewer
+than :math:`2^{40}` input occurrences and arithmetic operations
+even with repeated reads and the double product. Their combined
+bound is smaller than :math:`\eta`. Use an ordinary sum or a
+partition of the same terms with no duplicated products. The
+bounds concern the stored matrix and do not account for error
+in building its entries or uncertainty of the physical model.
+
+**Anri's rule:** Report the interval as such. A factorisation
+failure alone is inconclusive. Require a positive certified
+lower endpoint above the rank threshold using an upper bound on
+the greatest eigenvalue. No factor from the shifted comparison
+enters the fit or its covariance.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_shift_check``
+(quadratic bounds, diagonal identity, rounding factors and scalar
+endpoints). This is an independent matrix diagnostic.
+
+**Whole-frame covariance of a joint disk.** The principal blocks
+alone cannot propagate uncertainty through detector intersections.
+For an interior solution with the rank certificate above, form the
+other blocks once. Let :math:`\mathcal P` denote the restored cells
+(including the supplement) and :math:`s` index the sources of one
+population group :math:`j` at an address :math:`p`. Use the same
+:math:`\mu_p` and :math:`w_p` from the **total** light on every visit.
+Partition :math:`\mathcal P` into disjoint sets :math:`T` of
+addresses, in any common order for all groups. Write :math:`A_{Tj}`
+for a matrix whose rows are
+
+.. math::
+    :label: rf-profile-full-frame
+
+    \begin{split}
+       (A_{Tj})_{p,:} &=
+          \sum_{s\in(p,j)}\sqrt{w_p}\,\frac{\nabla_jY_{ps}^T}{\mu_p},
+          \qquad
+       H_{ij}=\sum_T A_{Ti}^T A_{Tj}\quad(i\ne j),\\
+       D^2&=\operatorname{diag}(H),\qquad D^{-1}HD^{-1}=LL^T,\\
+       X_r&=D^{-1}L^{-T}L^{-1}D^{-1}b_r,\qquad
+       b^TH^{-1}b=\|L^{-1}D^{-1}b\|^2 .
+    \end{split}
+
+Here :math:`D` is positive diagonal, :math:`L` lower triangular
+with positive diagonal. A row is zero for an absent group, or for
+zero total light with zero score and zero sensitivity. A dark recorded
+count remains a failure. The first identity follows by expanding the
+sum of outer products in :eq:`rf-profile-rank`: no exclusive cell
+contributes to a cross block. A common permutation cancels between
+the two factors. Summing **all** derivatives at the same population
+and address keeps cross terms even within a visit. Storage may omit
+rows of exact zeros. Take the full diagonal blocks of
+:eq:`rf-profile-precondition`, without replacing them by the
+exclusive blocks. Positive definiteness gives Cholesky pivots of
+positive sign by minimising the full quadratic over the eliminated
+coordinates. Multiplication by :math:`H` proves the response.
+
+Identify a frame by its acquisition row and its position in that
+row's sorted angles. Restore this identity **before** combining
+score arrays, because compressed frame indices in two masks can
+denote different frames. Include exclusive cells, intersections
+and the supplement, using :eq:`rf-profile-address`. Accumulate
+:math:`b_r` in the corresponding parameter columns, apply the
+two triangular solves, and use :math:`X_r` as the perturbation
+for :eq:`rf-profile-row` and :eq:`rf-profile-contrast-score`.
+For the spread comparison, uncertainty of a rotation covariance
+is part of this joint response, even though its differential is
+zero in the final polar readout. Use the full solve as a check of
+the bounds on the joint decrement. For the spectrum check, copy the
+lower triangle to its transpose, retaining the diagonal once. Both
+triangular and spectral solvers then use the same symmetric matrix.
+Evaluate **all** eigenvalues of :math:`\matr C` and compare the
+first with :eq:`rf-profile-shared-rank`. Their sum equals the
+parameter count by invariance of the trace under the orthogonal
+diagonalisation and the unit diagonal. A Cholesky pivot is not an
+eigenvalue. The dense factor is a diagnostic
+for a finite simulation and requires quadratic storage in the
+parameter count.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_full_frame``
+(total derivative, permutations, pivots, inverse and decrement),
+``tests/theory/test_refine_profile.py::test_profile_full_frame_code``
+(repeated addresses, constant columns, scales and triangular solves).
+
+**Code:** :func:`anri.refine._profile._weighted`,
+:func:`anri.refine._profile._columns`, :func:`anri.refine._profile._factor`,
+:func:`anri.refine._profile._response`.
+The covariance estimate and its comparison with simulated errors
+are validation diagnostics.
+
+**Applying the factor in blocks.** The factor and the right hand
+sides of :eq:`rf-profile-full-frame` need not fit together on
+the accelerator. Use the same normal, including *all* its cross
+blocks. Write :math:`B` for any batch of frame scores as columns
+(or the summed score for the decrement). Partition the parameter
+indices into successive ranges and use these same ranges for both
+axes of :math:`L`. With :math:`Q=D^{-1}B`, compute
+
+.. math::
+    :label: rf-profile-panels
+
+    \begin{split}
+       L_{ii}Y_i &= Q_i-\sum_{j<i}L_{ij}Y_j
+                    \qquad (i\ \text{increasing}),\\
+       L_{ii}^T Z_i &= Y_i-\sum_{j>i}L_{ji}^TZ_j
+                    \qquad (i\ \text{decreasing}),\\
+       X &= D^{-1}Z,\qquad HX=B.
+    \end{split}
+
+Subscript :math:`i` on a right hand side denotes rows. Each
+diagonal block of the triangular factor is triangular with
+positive diagonal, so each solve is unique. The first recursion
+is the block row of :math:`LY=Q` with all preceding terms moved
+to the right. The second follows from :math:`L^TZ=Y` in reverse
+order. Substitution gives :math:`HX=DLL^TZ=DQ=B`. In particular
+one can stream individual blocks of a factor held on the host.
+Only rows already solved are used and independent columns can be
+batched in any order. If zero rows pad a frame list, their
+response columns are zero and leave the sum of outer products
+unchanged. This is the same full solve in exact arithmetic.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_panels``
+(block substitution from the two triangular systems, including a
+zero score), ``tests/theory/test_refine_profile.py::test_profile_panels_code``
+(comparison with an exact inverse in physical units).
+
+**Code:** :func:`anri.refine._profile._panel_response`.
+
+**A sharp population is a boundary case.** A covariance must be positive semidefinite.
+A line search that merely refuses negative eigenvalues can stall against that boundary,
+even though other parameters still have large feasible steps. Project the **joint
+quadratic**, including changes to the other parameters. No change to a population's spread
+is forced by its neighbours. Let :math:`\mathcal K` be the product of the cones of symmetric
+positive semidefinite matrices, written as vectors in the metric order, with off-diagonal
+entries multiplied by :math:`\sqrt 2`. This makes the dot product the matrix trace product.
+Write :math:`\matr R\vec x` for these entries, optionally multiplying each *whole* matrix
+by a positive numerical scale. At full joint rank and positive intensities set
+:math:`\vec u=\matr N^{-1}\vec b`, :math:`\vec t=\matr R(\vec x+\vec u)`,
+:math:`\matr A=\matr R\matr N^{-1}\matr R^T`, :math:`\matr G=\matr A^{-1}`.
+For a proposed admissible :math:`\vec z`, put :math:`\vec l=\matr G(\vec z-\vec t)`.
+Completing the square in the full problem gives
+
+.. math::
+    :label: rf-profile-cone
+
+    \begin{aligned}
+    q(\vec p)&=\tfrac12\vec p^T\matr N\vec p-\vec b^T\vec p,\qquad
+    \vec p(\vec z)=\vec u+\matr N^{-1}\matr R^T\vec l,\quad
+    \matr R(\vec x+\vec p(\vec z))=\vec z,\\
+    q(\vec p(\vec z))&=-\tfrac12\vec b^T\vec u+
+         \tfrac12(\vec z-\vec t)^T\matr G(\vec z-\vec t),\\
+    0\le q(\vec p(\vec z))-q_*&\le
+    \vec y^T\vec z+\tfrac12(\vec l-\vec y)^T\matr A(\vec l-\vec y)=g
+    \qquad(\vec z,\vec y\in\mathcal K).
+    \end{aligned}
+
+Any other step reaching the same :math:`\vec z` differs by :math:`\vec v\in\ker\matr R`.
+Its additional cost is :math:`\vec v^T\matr N\vec v/2` since
+:math:`\matr N\vec p-\vec b=\matr R^T\vec l`. For any admissible target the product with
+:math:`\vec y` is nonnegative, by writing both matrices as sums of outer products.
+Subtract this product from the reduced objective and minimise the resulting quadratic
+without constraints. This gives a lower bound, whose difference from the proposed value
+is :math:`g`. At the minimum :math:`\vec l\in\mathcal K` and :math:`\vec l^T\vec z=0`:
+rank-one positive perturbations test the first condition, and scaling the target up
+and down tests the second. Conversely these conditions give zero gap with :math:`\vec y=\vec l`.
+Here :math:`q_*` constrains covariances only. Positive intensities and proper lattice
+matrices must also hold at the accepted point. A zero-intensity population has no
+identifiable deformation.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_cone`` (elimination, gap and
+stationarity), ``tests/theory/test_refine_profile.py::test_profile_cone_code`` (coupled stationary solution).
+
+**Code:** :func:`anri.refine._profile._cone`.
+
+To find the minimum, use Euclidean projection :math:`\Pi` onto :math:`\mathcal K`.
+In the eigenbasis of the input, dropping off-diagonal elements preserves feasibility and
+reduces squared distance. The nearest diagonal matrix retains each nonnegative eigenvalue
+and sets negative ones to zero. This applies only to physical covariances. The full data
+normal retains every mode. The optimality conditions above are equivalent to a fixed point
+of the following map. With :math:`a,b` the extreme eigenvalues of :math:`\matr G`,
+
+.. math::
+    :label: rf-profile-projection
+
+    T(\vec z)=\Pi\left(\vec z-\frac{2}{a+b}\matr G(\vec z-\vec t)\right),\qquad
+    \|T(\vec z)-T(\vec z')\|\le\frac{b-a}{b+a}\|\vec z-\vec z'\|,\qquad
+    -2q(\vec p)\le -2q_*\le -2q(\vec p)+2g.
+
+Indeed projection on a closed convex set satisfies
+:math:`(\vec v-\Pi\vec v)^T(\vec w-\Pi\vec v)\le0` for every feasible :math:`\vec w`
+by varying along their segment. Exchange the two projected points and add the inequalities.
+Cauchy-Schwarz proves nonexpansiveness. In the eigenbasis of :math:`\matr G` each linear
+factor of the step has modulus at most :math:`(b-a)/(b+a)`. Use
+:math:`\vec y=\Pi\vec l` for the bound. The upper endpoint tests convergence in the
+feasible tangent problem, with the same tolerance squared as for the unconstrained
+decrement. A zero endpoint implies stationarity because every feasible descent direction
+would decrease :math:`q` on a short segment. A step without sufficient decrease or without a
+resolved inner bound is a failure. Record the unrestricted decrement too. At a boundary
+the unconstrained covariance approximation of :eq:`rf-profile-frames` is inapplicable.
+
+For numerical scaling choose the inverse square root of the mean diagonal of each unscaled
+six-by-six block of :math:`\matr A`. The scale preserves the cone. Construct trial spreads
+as convex combinations with the feasible target. Use this constrained step if a spread
+is already on the boundary or a full secant step would leave the cone. Use the gap test
+of :eq:`rf-profile-work` with at most 2048 projections. Reaching the iteration budget
+without its certificate fails the fit. Use the absolute value of
+the computed trace product in the bound. Count a spread eigenvalue within 16 machine
+epsilons times its matrix spectral norm of zero as on the boundary, allowing for rounding
+in the two three-by-three products reconstructing a projected covariance and in its
+eigendecomposition. This is a numerical classification. The exact-arithmetic bounds above
+do not include eigensolver roundoff.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_projection`` (matrix scaling,
+projection and contraction), ``tests/theory/test_refine_profile.py::test_profile_cone_code``
+(coupled stationary solution at a rank-deficient spread).
+
+**Code:** :func:`anri.refine._profile._cone`.
+
+**Certifying a step far from convergence.** The tangent model changes after every accepted
+step. Requiring a fixed absolute accuracy on that intermediate quadratic can use the entire
+projection budget even for a decrease known to very high relative accuracy. Put
+:math:`D=-2q(\vec p(\vec z))`, :math:`D_*=-2q_*` and
+:math:`U=\max(0,D)+2g`. Then
+
+.. math::
+    :label: rf-profile-work
+
+    \begin{aligned}
+    D&=\vec b^T\vec u-\vec l^T(\vec z-\vec t),\qquad D\le D_*\le U,\\
+    0< U,\quad 18g\le U&\Longrightarrow
+       D\ge\tfrac89 U\ge\tfrac89 D_*,\qquad
+       \vec b^T\vec p=\tfrac12(D+\vec p^T\matr N\vec p)>0.
+    \end{aligned}
+
+The first line follows from :eq:`rf-profile-cone`. Under the second line's conditions,
+:math:`\max(0,D)=U-2g\ge8U/9>0`. Thus a relative gap can certify a descent direction
+before the model is updated. Require :math:`g\le\max(\tau^2/16,U/18)`, where
+:math:`\tau` is the requested convergence tolerance. If the absolute term wins and
+:math:`U>\tau^2`, then :math:`D>7\tau^2/8`, also a descent direction.
+Use the first line to stop inner work at :math:`g\le\max(\tau^2/16,D/32)`, leaving
+a factor of two for the relative test. Recompute the final bound with the full step
+in the original quadratic. The line search still requires sufficient decrease in the
+nonlinear objective. Convergence still requires :math:`U\le\tau^2`, which necessarily
+uses the absolute gap test. Failure to resolve the gap is reported separately.
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_work`` (gain and
+relative certificate), ``tests/theory/test_refine_profile.py::test_profile_cone_code``
+(coupled gain). The iteration's decisions are checked as software.
+
+**Weak spread directions.** The rate in :eq:`rf-profile-projection` can be slow for
+unequal intensities. Use the same projection with an accelerated search point. Write
+:math:`f(\vec z)=(\vec z-\vec t)^T\matr G(\vec z-\vec t)/2` and let :math:`\vec z_*`
+minimise it over the cone. Start at :math:`\vec z=\vec v=\Pi\vec t`. With
+:math:`\alpha=\sqrt{a/b}` define
+
+.. math::
+    :label: rf-profile-accelerate
+
+    \begin{aligned}
+    \vec u&=(\vec z+\alpha\vec v)/(1+\alpha),\quad
+    \vec z^+=\Pi(\vec u-\nabla f(\vec u)/b),\quad \vec r=b(\vec u-\vec z^+),\\
+    \vec v^+&=(1-\alpha)\vec v+\alpha(\vec u-\vec r/a),\\
+    E(\vec z,\vec v)&=f(\vec z)-f(\vec z_*)+\tfrac a2\|\vec v-\vec z_*\|^2,\quad
+    E(\vec z^+,\vec v^+)\le(1-\alpha)E(\vec z,\vec v).
+    \end{aligned}
+
+**Proof:** ``tests/theory/test_refine_profile.py::test_profile_accelerate`` (projection
+inequality and potential), ``tests/theory/test_refine_profile.py::test_profile_accelerate_code``
+(projected update at a boundary).
+
+**Code:** :func:`anri.refine._profile._accelerate`.
+
+For any admissible :math:`\vec w`, expand about :math:`\vec u`. Bound the quadratic
+remainder for :math:`\vec w` below using :math:`a`, and for :math:`\vec z^+` above
+using :math:`b`. The projection inequality gives
+:math:`(\nabla f(\vec u)-\vec r)^T(\vec w-\vec z^+)\ge0`. Thus
+
+.. math::
+
+    f(\vec w)-f(\vec z^+) \ge \vec r^T(\vec w-\vec u)+
+    \|\vec r\|^2/(2b)+a\|\vec w-\vec u\|^2/2.
+
+Add this for :math:`\vec w=\vec z,\vec z_*` with weights :math:`1-\alpha,\alpha`.
+After expanding the two squares in the energy difference, the terms in :math:`\vec r`
+cancel and the excess over the claimed upper bound is at most
+:math:`-a(1-\alpha)(\|\vec z-\vec u\|^2+\alpha\|\vec v-\vec u\|^2)/2`. Only
+:math:`\vec z` needs to be feasible. The actual stopping test still uses the computable
+gap of :eq:`rf-profile-cone`. This acceleration changes neither the feasible set nor
+the certificate.
+
 Cells with no data
 ------------------
 
@@ -1808,6 +6950,46 @@ of voxels), at one solve each. Which ones is the maintainer's choice.
 **Proof:** ``tests/theory/test_refiner.py::test_sign_probes`` (three blocks: the expectation and variance over the eight
 sign patterns; the bound).
 
+**Probes of the cells.** The block sandwich needs each block's residual, so a model of every (row, frame) block. The
+moments' model has none: a soft box's statistic sums its frames, and how a population's light divides between frames
+is its shape in omega, which the moments do not hold. Blocks the model can predict, connected components of
+overlapping windows in a row, are too few: on the undeformed phantom 12 823 of them for 20 112 unknowns, where the
+sandwich's leverage term dominates. The covariance the statistics actually have, :eq:`rf-box-cov`'s
+:math:`\matr{\Sigma} = \matr{F}\matr{C}\matr{F}^T`, can be probed instead, cell by cell. Read the cells with the
+values :math:`\zeta_p = z_p\sqrt{r_p}`, with signs :math:`z_p = \pm 1` independent of each other and of the data:
+
+.. math::
+    :label: rf-probe-cells
+
+    \operatorname{E}_z\big[\matr{A}\matr{F}\vec{\zeta}\,(\matr{A}\matr{F}\vec{\zeta})^T\big]
+    = \matr{A}\matr{F}\operatorname{diag}(\vec{r})\matr{F}^T\matr{A}^T, \qquad
+    \operatorname{E}\big[\operatorname{diag}(\vec{r})\big] = \operatorname{diag}\big(\operatorname{E}[\vec{r}]\big)
+    = \matr{C} \quad \text{(independent Poisson cells, no cut)},
+
+so the mean of :math:`n_p` probes' squared estimates is the estimate's covariance under :math:`\matr{C}`, every pair
+of windows that shares cells included, which the weights in use leave out. The relative sd of each variance is
+:math:`\sqrt{2/n_p}` at most, as for :eq:`rf-probe`, plus the plug-in's own noise. One probe is one reading of the
+cells and one solve. With the cut, :math:`\operatorname{Var}(r_p) - \operatorname{E}[r_p]` follows from
+:eq:`rec-expected` and vanishes for cells far above it, and the covariances of neighbours (:eq:`rec-cov-pair`), left
+out, are non-negative (:eq:`rf-harris`): the variances err small for the counts. It is a model of the noise, unlike
+the residual sandwich, and the residual's own test of it is :math:`\chi^2` (:eq:`rf-linear`). On the undeformed
+phantom (widen 2, the truth's start) the binomial split of the counts, which needs no model of the estimate, gives
+the noise one draw per voxel. **Measured:** with 100 probes, the rms of (split noise / probe sd) over the voxels is
+1.02-1.15 per component (1.09 for :math:`\matr{F}`, 1.12 for the metric; the weights' own sd were about 7 times too
+small), and 0.8% of the ratios exceed 3. Against the truth the rms of (error / probe sd) is 1.02-1.41 (1.21, 1.16): the
+excess over the noise, largest in the xy components, is the remainder's bias.
+
+**Proof:** ``tests/theory/test_refiner.py::test_probe_cells`` (the sign expectation over the patterns of three cells,
+symbolic; the Poisson plug-in's expectation).
+
+With a monitor the matrix :math:`\matr{F}` already contains the per-cell factor
+:math:`m_p=M_{\text{ref}}/M_j` of :eq:`rf-statistic`. Equivalently feed the reading routine
+:math:`m_p\zeta_p = z_p(m_p r_p)/\sqrt{r_p}` for a positive raw count and zero otherwise.
+The raw count stays attached to the reading.
+
+**Code:** :func:`anri.refine.solve.cell_probes`. It is a sampled statistic, so it has no level-2 check; it is checked
+against the binomial split above.
+
 Histograms
 ----------
 
@@ -2103,7 +7285,7 @@ The cost of the solve
 
 One iteration applies :math:`\matr{G}` and :math:`\matr{G}^T` once each. With regions, by the factorisation into
 scalar projections [Henningsson2023]_ that is :math:`2F` projections for :math:`F` moment components (16 with the
-metric, 61 with the second moments), each touching every voxel once per reflection it is in. Soft boxes break that
+metric, 46 with the observable second moments of :eq:`rf-second-rank`), each touching every voxel once per reflection it is in. Soft boxes break that
 factorisation, since a box weights each population's light by its own window; their cost is :eq:`rf-block-cost`. For example, 3000 × 3000 voxels
 seen in 300 reflections each with :math:`F = 16` is :math:`8.6 \times 10^{10}` voxel-ray weights per iteration, and
 :math:`1.7 \times 10^{12}` for 20.
@@ -3350,4 +8532,11 @@ What is left out
 - **A beam that is not Gaussian** (a slit-defined flat top, or a focused beam's tails) breaks (A7): the weight and
   its derivatives are then :eq:`int-profile`'s, and its tails' are not modelled.
 - **The count** (:eq:`rf-count`) is a necessary condition; the conditioning of a merged domain near it is not derived.
-- **Code**: none of the refiner is in anri yet.
+- **Code**. The private implementation in ``anri/refine`` includes the window reader,
+  moment equations, linear solves and the joint iteration. The analytic iteration tests
+  stationary dty rows with uniform omega spacing, a single Gaussian instrument core, full
+  detector support and unit transmission. Its censoring correction uses the indexed pilot,
+  with the limitations of :eq:`rf-frozen-loss`. The separate profile comparison fits
+  simulation counts including the cut and small groups. Both lack the fade and the bounds
+  needed to certify a general scan. Dense normal matrices limit these reference
+  implementations to small problems.

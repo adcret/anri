@@ -10,7 +10,7 @@ import numpy as np
 import sympy as sp
 from sympy.polys.matrices import DomainMatrix
 
-from tests.theory.common import cayley, gauss_integral, is_zero, rounds_to, rz, skew, vec
+from tests.theory.common import agree, cayley, gauss_integral, is_zero, rounds_to, rz, skew, tol, vec
 
 
 def _mat(name: str) -> sp.Matrix:
@@ -443,6 +443,25 @@ def test_sign_probes():
     assert is_zero(sp.expand(var - (2 * S2**2 - 2 * S4)))
     n = sp.Symbol("n_p", positive=True)
     assert is_zero(sp.sqrt(2 * S2**2 / n) / S2 - sp.sqrt(2 / n))
+
+
+def test_probe_cells():
+    """rf-probe-cells: for three cells read into two statistics by F (2 x 3, symbolic) and values zeta_p = z_p sqrt(r_p),
+    the mean over the 8 sign patterns of (F zeta)(F zeta)^T is F diag(r) F^T; and for a Poisson count the plug-in r has
+    expectation lambda, its variance."""
+    F = sp.Matrix(2, 3, sp.symbols("f0:6", real=True))
+    r = sp.symbols("r0:3", positive=True)
+    total = sp.zeros(2, 2)
+    for z in itertools.product((-1, 1), repeat=3):
+        zeta = sp.Matrix([z[i] * sp.sqrt(r[i]) for i in range(3)])
+        total += (F * zeta) * (F * zeta).T
+    assert all(is_zero(v) for v in (total / 8 - F * sp.diag(*r) * F.T))
+    lam = sp.Symbol("lambda", positive=True)
+    k = sp.Symbol("k", integer=True, nonnegative=True)
+    pmf = sp.exp(-lam) * lam**k / sp.factorial(k)
+    mean = sp.summation(k * pmf, (k, 0, sp.oo))
+    var = sp.summation(k**2 * pmf, (k, 0, sp.oo)) - mean**2
+    assert is_zero(sp.simplify(mean - lam)) and is_zero(sp.simplify(var - lam))
 
 
 def test_projected_estimator():
@@ -3372,3 +3391,264 @@ def test_mean_omega():
     assert is_zero(sp.diff(P, u) + u * P / sg**2)
     assert is_zero(sp.diff(P, u, 2) - (u**2 - sg**2) * P / sg**4)
     assert rounds_to(sp.pi / 180 * sp.Rational(1, 100) * 10**4, "1.7")
+
+
+def test_omega_slope():
+    """rf-omega-slope. (1) Each term of rf-omega-saw's damped series differentiates to 2 (-1)^(k+1) e_k cos(2 pi k
+    xb / h). (2) Stein's identity for x ~ N(xb, v): Cov(x, sin(t x)) = v t E[cos(t x)], so Cov(x, u) / v (rf-bin-cov's
+    kappa) is that derivative, term by term. (3) The periodised Gaussian's Fourier coefficients: (1 / h) int phi_v(y -
+    h / 2) e^(-2 pi i k y / h) dy = (-1)^k e_k / h, so h sum_n phi_v(xb - (n + 1/2) h) = 1 + 2 sum (-1)^k e_k cos(2 pi
+    k xb / h) = 1 - kappa >= 0."""
+    h, v, t, xb = sp.symbols("h v t xb", positive=True)
+    k = sp.symbols("k", positive=True, integer=True)
+    ek = sp.exp(-2 * sp.pi**2 * k**2 * v / h**2)
+    term = h / sp.pi * (-1) ** (k + 1) / k * ek * sp.sin(2 * sp.pi * k * xb / h)
+    assert is_zero(sp.simplify(sp.diff(term, xb) - 2 * (-1) ** (k + 1) * ek * sp.cos(2 * sp.pi * k * xb / h)))
+    d = sp.symbols("d", real=True)
+    gauss = sp.exp(-(d**2) / (2 * v)) / sp.sqrt(2 * sp.pi * v)  # x = xb + d
+    i_dsin = sp.integrate(d * sp.sin(t * d) * gauss, (d, -sp.oo, sp.oo))
+    i_cos = sp.integrate(sp.cos(t * d) * gauss, (d, -sp.oo, sp.oo))
+    assert sp.integrate(d * sp.cos(t * d) * gauss, (d, -sp.oo, sp.oo)) == 0  # odd
+    assert sp.integrate(sp.sin(t * d) * gauss, (d, -sp.oo, sp.oo)) == 0  # odd
+    # sin(t (xb + d)) = sin(t xb) cos(t d) + cos(t xb) sin(t d): Cov(x, sin t x) = E[d sin(t (xb + d))]
+    cov = sp.cos(t * xb) * i_dsin
+    ecos = sp.cos(t * xb) * i_cos  # E cos(t (xb + d)), the odd part gone
+    assert is_zero(sp.simplify(cov - v * t * ecos))
+    esin = sp.sin(t * xb) * i_cos
+    assert is_zero(sp.simplify(sp.diff(esin, xb) - t * ecos))  # the derivative of E sin is t E cos: (1) = (2)
+    # the periodised Gaussian's k-th coefficient, y = h / 2 + d: exp(-i pi k) times the even integral of cos
+    coef = sp.exp(-sp.I * sp.pi * k) * sp.integrate(sp.cos(2 * sp.pi * k * d / h) * gauss, (d, -sp.oo, sp.oo)) / h
+    assert is_zero(sp.simplify(coef - (-1) ** k * ek / h))
+    # (-1)^k e_k paired with its -k twin gives 2 (-1)^k e_k cos; 1 + that sum is 1 - kappa
+    kappa_k = 2 * (-1) ** (k + 1) * ek * sp.cos(2 * sp.pi * k * xb / h)
+    assert is_zero(sp.simplify(2 * (-1) ** k * ek * sp.cos(2 * sp.pi * k * xb / h) + kappa_k))
+
+
+def test_omega_response():
+    """rf-omega-response, rf-read-response. Differentiate the squared outgoing length at diffraction.
+
+    Work in coordinates with the instantaneous incident vector k in the sample and z along the scan axis.
+    This choice loses no geometry by frm-reduce. The detector reading has a fixed displacement p before
+    rotation. The metric is integrated over two arbitrary sub-volumes with independent displacements from g.
+    """
+    g, k, dg, p = map(vec, ("g", "k", "d", "p"))
+    s, om, u, kap = sp.symbols("s om u kappa", real=True)
+    z = sp.Matrix([0, 0, 1])
+    out = k + rz(om) * (g + s * dg)
+    ewald = (out.dot(out) - k.dot(k)) / 2
+    at = {s: 0, om: 0}
+    b, t = k + g, z.cross(g)
+    ds, dw = [sp.diff(ewald, q).subs(at) for q in (s, om)]
+    assert is_zero(ds - b.dot(dg)) and is_zero(dw - b.dot(t))
+    assert is_zero(b.dot(g) - g.dot(g) / 2 - ewald.subs(at))
+    slope = -ds / dw
+    assert is_zero(slope.subs(dict(zip(dg, t))) + 1)
+    # Compute the derivative before the common turn, avoiding trig expansions of a product of rotations.
+    x = rz(s * kap * slope) * (g + s * dg + p)
+    J = sp.eye(3) - kap * z.cross(g + p) * b.T / b.dot(t)
+    assert is_zero(x.diff(s).subs(s, 0) - J * dg)
+    assert is_zero(rz(u).T * rz(u) - sp.eye(3))
+    assert is_zero(rz(u) * z.cross(g + p) - z.cross(rz(u) * (g + p)))
+    assert is_zero((g + p).dot(J * dg) - g.dot(dg) - p.dot(dg))
+    # For p=0, J is the identity on the plane normal to b. Its other direction is t, outside that plane.
+    pure = J.subs(dict.fromkeys(p, 0))
+    assert is_zero(pure * t - (1 - kap) * t)
+    v = b.cross(vec("r"))
+    assert is_zero(pure * v - v)
+    assert is_zero(pure.det() - (1 - kap))
+    x1, x2, c = map(vec, ("x1", "x2", "c"))
+    v1, v2 = sp.symbols("v1 v2", positive=True)
+    V, y, q = v1 + v2, v1 * x1 + v2 * x2, v1 * x1.dot(x1) + v2 * x2.dot(x2)
+    m = y - V * g
+    feature = sum(a * ((r + p).dot(r + p) - c.dot(c)) for a, r in [(v1, x1), (v2, x2)])
+    assert is_zero(feature - q + V * g.dot(g) - V * ((g + p).dot(g + p) - c.dot(c)) - 2 * p.dot(m))
+    assert is_zero(v1 * (x1 - g) + v2 * (x2 - g) - m)
+    phi, w = sp.symbols("phi w")
+    dp, db = vec("dp"), vec("db")
+    weight = (w + s * db.dot(m)) * (phi + s * dp.dot(J * m))
+    assert is_zero(weight.diff(s).subs(s, 0) - w * dp.dot(J * m) - phi * db.dot(m))
+
+
+def test_omega_response_code():
+    """Differentiate the solved angles independently of the implicit derivative, then sum both sub-volumes.
+
+    A beam and an axis tilted on both sides of the scan, both branches. A scalar directional second derivative
+    gives the kernel contraction for a rank-one covariance. Errors in the trig functions, three rotations,
+    harmonic solution, length, dot products and the feature sum are bounded by 256 ulps on the largest input
+    term, times the conditioning of the Ewald crossing.
+    """
+    from anri.refine import boxes, model
+
+    ra = cayley(sp.Matrix([1, 2, -1]) / 13)
+    rl = cayley(sp.Matrix([-1, 1, 2]) / 19)
+    k = sp.Matrix([3, 1, 1])
+    g = sp.Matrix([2, -3, 4]) / 5
+    p = sp.Matrix([1, 2, -3]) / 1000
+    u, kap = sp.Rational(1, 4000), sp.Rational(3, 4)
+    d = vec("d")
+    a, b = ra * (g + d), rl.T * k
+    alpha, beta = b[0] * a[0] + b[1] * a[1], b[1] * a[0] - b[0] * a[1]
+    h = sp.asin((-a.dot(a) / 2 - a[2] * b[2]) / sp.sqrt(alpha**2 + beta**2))
+    zero = dict.fromkeys(d, 0)
+
+    def arr(v):
+        return np.array(sp.N(v, 30).tolist(), dtype=float).squeeze()
+
+    geom = {"k_in_lab": arr(k), "wavelength": 1 / np.sqrt(11), "frame": {"R_A": arr(ra), "R_L": arr(rl)}}
+    for sign in (-1, 1):
+        angle = sign * h - sp.atan2(alpha, beta) - (1 - sign) * sp.pi / 2
+        omega = angle.subs(zero)
+        turned = ra.T * rz(u + kap * (angle - omega)) * ra * (g + d + p)
+        light = arr(turned.subs(zero))
+        J = arr(turned.jacobian(d).subs(zero))
+        scale = np.linalg.norm(arr(k)) / float(sp.sqrt((alpha**2 + beta**2).subs(zero)) * sp.cos(h.subs(zero)))
+        agree(J, boxes._response, arr(g), light, float(omega * 180 / sp.pi), float(u * 180 / sp.pi),
+              float(kap), geom, **tol(max(1, scale)**2, n=256))
+        # Two sub-volumes have the same integrated mass and first moment as their centroid but a different q.
+        x1, x2 = arr(g) + np.array([0.03, -0.02, 0.01]), arr(g) - np.array([0.01, 0.02, 0.04])
+        cen, precision = np.array([0.6, -0.5, 0.7]), np.diag([2.0, 3.0, 4.0])
+        dw, w, f2 = np.array([0.4, -0.2, 0.1]), 0.7, 2.0
+        unit = np.linalg.norm(cen)
+        direction = np.array([0.01, -0.02, 0.03])
+        t = sp.Symbol("t", real=True)
+        l = sp.Matrix(light) + t * sp.Matrix(direction)
+        r = l - sp.Matrix(cen)
+        phi = sp.exp(-r.dot(sp.Matrix(precision) * r) / 2)
+        features = sp.Matrix([1, *(r / unit), l.dot(l) / unit**2 - 1])
+        kern = arr((phi * features).diff(t, 2).subs(t, 0)) / 2
+        expected = np.zeros(5)
+        for mass, x in [(1, x1), (2, x2)]:
+            dx = x - arr(g)
+            y = light - cen + J @ dx
+            metric = (x + arr(p)) @ (x + arr(p)) / unit**2 - 1
+            slope = dw @ dx - w * ((light - cen) @ precision @ (J @ dx))
+            expected += f2 * mass * (float(phi.subs(t, 0)) * (w * np.r_[1, y / unit, metric]
+                                     + slope * arr(features.subs(t, 0))) + w * kern)
+        values = np.r_[3, x1 + 2 * x2, x1 @ x1 + 2 * (x2 @ x2)]
+        agree(expected, model._pair, values, cen, precision, light, arr(g), w, dw, f2,
+              np.outer(direction, direction), J, **tol(3 * f2 * max(1, scale)**2, n=256))
+
+
+def test_omega_slope_code():
+    """rf-omega-slope: anri.refine.boxes.binning_moments' kappa against 1 - h sum_n phi_v(x - (n + 1/2) h), the
+    proved closed form (not the series the code sums), at 30 digits. Tolerance: the code sums 64 terms of size at most
+    2 e_k, each a cosine of 2 pi k x / h with k <= 64 and |x| <= h / 2, whose argument rounds by at most (pi 64 + 4) eps
+    and moves the term by twice that: 64 x 2 x (pi 64 + 4) < 27000 ulps of 1. The series is cut at k = 64, where
+    e_64 = exp(-2 pi^2 64^2 v / h^2) < 1e-50 for sd / h >= 0.04."""
+    from anri.refine.boxes import binning_moments
+
+    h = 0.05
+    pts = [(0.0, 0.002), (0.011, 0.003), (-0.024, 0.002), (0.0249, 0.005), (0.017, 0.012)]
+    off = np.array([p[0] for p in pts])
+    var = np.array([p[1] ** 2 for p in pts])
+    mpmath.mp.dps = 30
+    expected = []
+    for x, sd in pts:
+        dens = mpmath.fsum(mpmath.npdf(mpmath.mpf(x) - (n + mpmath.mpf(1) / 2) * h, 0, sd) for n in range(-40, 40))
+        expected.append(float(1 - h * dens))
+    agree(np.array(expected), lambda o, v: binning_moments(o, h, v, np.zeros_like(o))[1], off, var,
+          **tol(1.0, n=27000))
+
+
+def test_omega_mean_error():
+    """rf-omega-mean-error. (1) Product to sum: sin(A + k phi) sin(B + l phi) = (cos(A - B + (k - l) phi) - cos(A + B +
+    (k + l) phi)) / 2. (2) For phi ~ N(0, s^2): E cos(C + m phi) = cos(C) exp(-m^2 s^2 / 2) (the characteristic
+    function, symbolic). (3) So E over the mean's error of each sine of rf-omega-saw is damped by exp(-k^2 s^2 / 2) =
+    exp(-2 pi^2 k^2 e^2 / h^2) for phi = 2 pi d / h, d ~ N(0, e^2): the floor's variance plus e^2."""
+    A, B, phi, C = sp.symbols("A B phi C", real=True)
+    k, l, m = sp.symbols("k l m", integer=True)
+    s, h, e = sp.symbols("s h e", positive=True)
+    lhs = sp.sin(A + k * phi) * sp.sin(B + l * phi)
+    rhs = (sp.cos(A - B + (k - l) * phi) - sp.cos(A + B + (k + l) * phi)) / 2
+    assert is_zero(sp.simplify(sp.expand_trig(sp.expand(lhs - rhs))))
+    x = sp.symbols("x", real=True)
+    gauss = sp.exp(-(x**2) / (2 * s**2)) / sp.sqrt(2 * sp.pi * s**2)
+    ec = sp.integrate(sp.cos(C + m * x) * gauss, (x, -sp.oo, sp.oo))
+    assert is_zero(sp.simplify(ec - sp.cos(C) * sp.exp(-(m**2) * s**2 / 2)))
+    assert is_zero((k**2 * s**2 / 2).subs(s, 2 * sp.pi * e / h) - 2 * sp.pi**2 * k**2 * e**2 / h**2)
+
+
+def test_omega_mean_error_code():
+    """rf-omega-mean-error: anri.refine.boxes.binning_spread against the variance over d ~ N(0, e^2) of rf-omega-saw's
+    damped series, integrated by mpmath at 30 digits (not the code's double sum). Tolerance: the code's double sum has
+    24^2 terms of size at most (h / pi)^2, each with a cosine of argument up to 48 pi rounding by (48 pi + 4) eps: well
+    under 1e5 ulps of (h / pi)^2; and its series is cut at k = 24, where e_24 < 1e-50 for floor sd / h >= 0.13."""
+    from anri.refine.boxes import binning_spread
+
+    h = 0.05
+    pts = [(0.0, 0.0067, 0.01), (0.02, 0.0067, 0.01), (-0.011, 0.008, 0.003), (0.024, 0.0067, 0.05)]
+    mpmath.mp.dps = 30
+
+    def eu(x: mpmath.mpf, sd: float) -> mpmath.mpf:
+        return h / mpmath.pi * mpmath.fsum((-1) ** (q + 1) / mpmath.mpf(q) * mpmath.exp(-2 * mpmath.pi**2 * q**2 * sd**2 / h**2)
+                                           * mpmath.sin(2 * mpmath.pi * q * x / h) for q in range(1, 40))
+
+    expected = []
+    for x0, sd, e in pts:
+        def moment(power: int, x0: float = x0, sd: float = sd, e: float = e) -> mpmath.mpf:
+            return mpmath.quad(lambda d: eu(x0 + d, sd) ** power * mpmath.npdf(d, 0, e),
+                               [-12 * e, -h / 2, 0, h / 2, 12 * e])  # fmt: skip
+
+        m1, m2 = moment(1), moment(2)
+        expected.append(float(m2 - m1**2))
+    off = np.array([p[0] for p in pts])
+    var = np.array([p[1] ** 2 for p in pts])
+    mv = np.array([p[2] ** 2 for p in pts])
+    agree(np.array(expected), lambda o, v, w: binning_spread(o, h, v, w), off, var, mv, **tol((h / np.pi) ** 2, n=100000))
+
+
+def test_turn_search():
+    """rf-turn-search. (1) R(q) = R_L R_z(q) R_A: R(omega - delta) T_delta = R(omega) for T_delta = R_A^T R_z(delta)
+    R_A, any rotation R_A, so the turned population's reflection diffracts at omega - delta with the same lab vector.
+    (2) For any orthogonal T: (T Y1 T^T)(T g0) = T (Y1 g0) and (T g0)^T (T YC T^T)(T g0) = g0^T YC g0, YC symmetric.
+    (3) |r - L D|^2 - |r|^2 = (L D).(L D - 2 r): the change of chi^2, with D the window's summed change."""
+    om, de = sp.symbols("omega delta", real=True)
+    ra = cayley(sp.Matrix(sp.symbols("a1 a2 a3", real=True)))
+    rl = sp.Matrix(3, 3, sp.symbols("l0:9", real=True))
+    T = ra.T * rz(de) * ra
+    lhs = rl * rz(om - de) * ra * T
+    assert is_zero(sp.simplify(sp.expand_trig(lhs - rl * rz(om) * ra)))
+    t = cayley(sp.Matrix(sp.symbols("b1 b2 b3", real=True)))
+    assert is_zero(sp.simplify(t.T * t - sp.eye(3)))
+    y1 = sp.Matrix(3, 3, sp.symbols("y0:9", real=True))
+    c = sp.symbols("c0:6", real=True)
+    yc = sp.Matrix([[c[0], c[5], c[4]], [c[5], c[1], c[3]], [c[4], c[3], c[2]]])
+    g = sp.Matrix(sp.symbols("g1 g2 g3", real=True))
+    assert is_zero(sp.simplify(t * y1 * t.T * (t * g) - t * (y1 * g)))
+    assert is_zero(sp.simplify(((t * g).T * (t * yc * t.T) * (t * g))[0] - (g.T * yc * g)[0]))
+    r = sp.Matrix(sp.symbols("r0:5", real=True))
+    ld = sp.Matrix(sp.symbols("d0:5", real=True))
+    assert is_zero(sp.expand((r - ld).dot(r - ld) - r.dot(r) - ld.dot(ld - 2 * r)))
+
+
+def test_turn_search_code():
+    """rf-turn-search: anri.refine.boxes.axis_turn against the scan's rotation (anri.geom.gonio.scan_rotation), R(omega
+    - delta) T = R(omega), for a tilted stage; anri.refine.model.turn_unknowns against (V, T y, q) from the unknowns
+    (anri.refine.model.reduce_unknowns at T g0). Tolerance: chains of three or four 3 x 3 products of unit-sized
+    rotations (64 ulps of 1); the moments' chains scaled by their largest entry."""
+    from anri.geom.gonio import scan_rotation
+    from anri.refine.boxes import axis_turn
+    from anri.refine.model import reduce_unknowns, turn_unknowns
+
+    rng = np.random.default_rng(7)
+    from anri.maths.utils import float64
+
+    q = [np.linalg.qr(rng.normal(size=(3, 3)))[0] for _ in range(2)]
+    frame = {"R_L": q[0] * np.sign(np.linalg.det(q[0])), "R_A": q[1] * np.sign(np.linalg.det(q[1]))}
+    for om, de in ((31.0, 0.02), (-170.5, -0.37), (89.99, 3.0)):
+        with float64():
+            expected = np.asarray(scan_rotation(frame, np.float64(om)))
+        agree(expected, lambda o, d: np.asarray(scan_rotation(frame, np.float64(o - d))) @ axis_turn(frame, d),
+              om, de, **tol(1.0, n=64))
+    x = rng.normal(size=(4, 16))
+    T = axis_turn(frame, rng.normal(size=4))
+    g0 = rng.normal(size=(4, 3))
+    scale = float(np.max(np.abs(x))) * float(np.max(np.abs(g0))) ** 2
+    with float64():
+        expected = []
+        for k in range(4):
+            u = np.asarray(reduce_unknowns(x[k], g0[k]))
+            expected.append(np.r_[u[0], T[k] @ u[1:4], u[4]])
+    agree(np.array(expected), lambda xx, tt: np.stack([np.asarray(reduce_unknowns(r, tt[k] @ g0[k]))
+                                                      for k, r in enumerate(turn_unknowns(xx, tt))]),
+          x, T, **tol(scale, n=64))
