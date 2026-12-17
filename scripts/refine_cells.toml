@@ -1,0 +1,33 @@
+[beam]
+wavelength = { value = 0.28438687835690285, unit = "angstrom", source = "set" }
+bandwidth = { value = 0.0009419280180123798, unit = "1", source = "set" }
+profile = "gaussian"
+fwhm = { value = 0.5, unit = "um", source = "set" }
+polarisation = { value = 0.9, unit = "1", source = "set" }
+
+[optics.synthetic]
+convergence = { value = [8e-05, 8e-05], unit = "rad", source = "set" }
+
+[detector.synthetic]
+shape = [2162, 2068]
+orientation = [-1, 0, 0, -1]
+pixel_size = { value = [75.0, 75.0], unit = "um", source = "simulation" }
+
+[detector.synthetic.pose]
+distance = { value = 135434.75266402867, unit = "um", source = "simulation" }
+centre = { value = [1114.204256031303, 1065.9427577513065], unit = "px", source = "simulation" }
+tilts = { value = [-0.000605799074538657, -0.0007444215181082387, 0.0031699223764745476], unit = "rad", source = "simulation" }
+
+[detector.synthetic.psf]
+core = { value = 0.6, unit = "px", source = "set" }
+
+[gonio]
+instrument = "ESRF_ID11_NSCOPE"
+omega = "rot"
+dty = "dty"
+
+[gonio.offsets]
+dty = { value = -0.0, unit = "um", source = "set" }
+
+[phases]
+Al = "tests/data/cif/Al.cif"
